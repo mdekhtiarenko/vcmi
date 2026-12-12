@@ -25,6 +25,9 @@
 #ifdef ENABLE_MMAI
 #  include "../../AI/MMAI/MMAI.h"
 #endif
+#ifdef ENABLE_MCTS_AI
+#  include "../../AI/MCTSBattleAI/MCTSBattleAI.h"
+#endif
 #include "../../AI/EmptyAI/CEmptyAI.h"
 
 std::shared_ptr<CGlobalAI> AIFactory::createAdventureAI(const std::string & name)
@@ -72,6 +75,13 @@ std::shared_ptr<CBattleGameInterface> AIFactory::createBattleAI(const std::strin
 		throw std::runtime_error("MMAI is not available in this build!");
 #endif
 
+	if(name == "MCTSBattleAI")
+#ifdef ENABLE_MCTS_AI
+		return std::make_shared<CMCTSBattleAI>();
+#else
+		throw std::runtime_error("MCTSBattleAI is not available in this build!");
+#endif
+
 	return std::make_shared<CEmptyAI>();
 }
 
@@ -95,6 +105,10 @@ bool AIFactory::isAvailableBattleAI(const std::string & name)
 #endif
 #ifdef ENABLE_MMAI
 	if(name == "MMAI")
+		return true;
+#endif
+#ifdef ENABLE_MCTS_AI
+	if(name == "MCTSBattleAI")
 		return true;
 #endif
 	return false;
