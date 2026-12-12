@@ -247,6 +247,7 @@ if(ENABLE_BATTLE_AI)
 		${BATTLE_AI_TEST_SRCS}
 		battleAI/BattleEvaluatorTest.cpp
 		battleAI/SpellTargetsEvaluatorTest.cpp
+		battleAI/AIDuelTest.cpp
 	)
 endif()
 
