@@ -15,6 +15,10 @@ if(ENABLE_MMAI)
 	add_subdirectory(MMAI)
 endif()
 
+if(ENABLE_MCTS_AI)
+	add_subdirectory(MCTSBattleAI)
+endif()
+
 # Adventure AI's
 add_subdirectory(EmptyAI)
 

@@ -64,6 +64,7 @@ option(ENABLE_NULLKILLER2_AI "Enable compilation of Nullkiller2AI library" ON)
 option(ENABLE_STUPID_AI "Enable compilation of StupidAI library" ON)
 option(ENABLE_BATTLE_AI "Enable compilation of BattleAI library" ON)
 option(ENABLE_MMAI "Enable compilation of MMAI AI library" ON)
+option(ENABLE_MCTS_AI "Enable compilation of MCTSBattleAI library (needs BattleAI)" ON)
 
 # Compilation options
 
@@ -440,6 +441,13 @@ if(ENABLE_BATTLE_AI)
 endif()
 if(ENABLE_MMAI)
 	add_definitions(-DENABLE_MMAI)
+endif()
+if(ENABLE_MCTS_AI AND NOT ENABLE_BATTLE_AI)
+	message(STATUS "MCTSBattleAI needs BattleAI: ENABLE_MCTS_AI is turned off")
+	set(ENABLE_MCTS_AI OFF)
+endif()
+if(ENABLE_MCTS_AI)
+	add_definitions(-DENABLE_MCTS_AI)
 endif()
 
 

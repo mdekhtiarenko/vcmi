@@ -1,0 +1,123 @@
+/*
+ * MCTSBattleAI.h, part of VCMI engine (coursework experiment, not for upstream)
+ *
+ * A deliberately simple Monte Carlo Tree Search battle AI used to validate the
+ * experimental setup: UCT over HypotheticBattle, a reduced action set
+ * (one attack or one move per enemy, plus defend), random rollouts and an
+ * army-value evaluation.
+ *
+ * Settings come from environment variables:
+ *   VCMI_MCTS_ITERS   iterations per decision (default 100)
+ *   VCMI_MCTS_DEPTH   rollout depth in unit turns (default 6)
+ *   VCMI_MCTS_SEED    rollout RNG seed (default 1)
+ *   VCMI_MCTS_MAX_MS  safety time cap per decision in ms (default 2000)
+ *   VCMI_MCTS_STATS   file to append one line per decision to (default: none)
+ *
+ * License: GNU General Public License v2.0 or later
+ */
+#pragma once
+
+#include "../../lib/battle/BattleHex.h"
+#include "../../lib/callback/CBattleGameInterface.h"
+
+#include <random>
+
+class HypotheticBattle;
+class DamageCache;
+class BattleAction;
+class CBattleInfoCallback;
+
+namespace battle
+{
+class Unit;
+}
+
+/// One action of the reduced action set, stored as a description so that it can be replayed on a fresh state
+struct MCTSAction
+{
+	enum class Kind : uint8_t { ATTACK, MOVE, DEFEND };
+
+	Kind kind = Kind::DEFEND;
+	uint32_t unitId = 0;
+	uint32_t targetId = 0; // attack target, or the enemy a move goes towards
+	bool shooting = false;
+	BattleHex from = BattleHex::INVALID; // melee: hex to attack from; move: destination
+	BattleHex defenderPos = BattleHex::INVALID;
+	int distance = 0; // movement distance for melee attacks, as PotentialTargets computes it
+
+	std::string toString() const;
+};
+
+/// Predicted state of every unit after an action, used to compare the search model with the server
+struct MCTSPrediction
+{
+	bool valid = false;
+	std::map<uint32_t, std::pair<int, int64_t>> units; // id -> (count, total health)
+	int32_t nextActiveUnit = -1;
+};
+
+class CMCTSBattleAI : public CBattleGameInterface
+{
+public:
+	struct Settings
+	{
+		int iterations = 100;
+		int rolloutDepth = 6;
+		uint32_t seed = 1;
+		int maxMs = 2000;
+		std::string statsFile;
+		std::string label; // free text written to every stats line (e.g. the duel seed)
+
+		static Settings fromEnvironment();
+	};
+
+	struct DecisionStats
+	{
+		int actions = 0;
+		int iterations = 0;
+		double ms = 0;
+		int nodes = 0;
+		int maxDepth = 0;
+		bool timedOut = false;
+		std::string chosen;
+		int chosenVisits = 0;
+		double chosenMean = 0;
+	};
+
+	CMCTSBattleAI();
+	explicit CMCTSBattleAI(const Settings & settings);
+	~CMCTSBattleAI() override;
+
+	void initBattleInterface(std::shared_ptr<Environment> ENV, std::shared_ptr<CBattleCallback> CB) override;
+	void initBattleInterface(std::shared_ptr<Environment> ENV, std::shared_ptr<CBattleCallback> CB, AutocombatPreferences autocombatPreferences) override;
+
+	void activeStack(const BattleID & battleID, const CStack * stack) override;
+	void yourTacticPhase(const BattleID & battleID, int distance) override;
+	void battleStart(const BattleID & battleID, const CCreatureSet * army1, const CCreatureSet * army2, int3 tile, const CGHeroInstance * hero1, const CGHeroInstance * hero2, BattleSide side, bool replayAllowed) override;
+
+	/// Statistics of every decision made so far
+	std::vector<DecisionStats> decisions;
+	/// Prediction for the last action this AI sent, filled in every decision
+	MCTSPrediction lastPrediction;
+
+	// The pieces below are public so that the duel harness and tests can use the same model
+
+	/// The reduced action set for the active unit of hb, in a fixed order: attacks, moves, defend
+	static std::vector<MCTSAction> generateActions(std::shared_ptr<HypotheticBattle> hb, const battle::Unit * unit, DamageCache & cache);
+	/// Applies an action of the active unit and passes the turn to the next unit (starting a new round if needed)
+	static void applyAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & action, DamageCache & cache);
+	/// Sum over alive units of a side: value of one creature * health left / health of one creature
+	static double armyValue(const CBattleInfoCallback & battle, BattleSide side, const DamageCache & cache);
+	static MCTSPrediction snapshot(const CBattleInfoCallback & battle);
+	BattleAction toBattleAction(const BattleID & battleID, const CStack * stack, const MCTSAction & action) const;
+
+private:
+	Settings settings;
+	BattleSide side = BattleSide::NONE;
+	std::shared_ptr<CBattleCallback> cb;
+	std::shared_ptr<Environment> env;
+	std::mt19937 rng;
+
+	MCTSAction search(const BattleID & battleID, const CStack * stack, DecisionStats & stats);
+	void writeStats(const BattleID & battleID, const CStack * stack, const DecisionStats & stats) const;
+};
