@@ -29,6 +29,7 @@
 #include "../lib/AsyncRunner.h"
 #include "../lib/CConsoleHandler.h"
 #include "../lib/CConfigHandler.h"
+#include "../lib/callback/AIFactory.h"
 #include "../lib/CThreadHelper.h"
 #include "../lib/ExceptionsCommon.h"
 #include "../lib/filesystem/Filesystem.h"
@@ -152,6 +153,9 @@ int main(int argc, char * argv[])
 		("help,h", "display help and exit")
 		("version,v", "display version information and exit")
 		("testmap", po::value<std::string>(), "")
+		("human", "with --testmap, the first player is controlled by a human")
+		("attacker-ai", po::value<std::string>(), "with --testmap, battle AI of the attacking side")
+		("defender-ai", po::value<std::string>(), "with --testmap, battle AI of the defending side")
 		("testsave", po::value<std::string>(), "")
 		("logLocation", po::value<std::string>(), "new location for log files")
 		("spectate,s", "enable spectator interface for AI-only games")
@@ -201,6 +205,28 @@ int main(int argc, char * argv[])
 #else
 		return 0;
 #endif
+	}
+
+	for(const auto & option : {"human", "attacker-ai", "defender-ai"})
+	{
+		if(vm.count(option) && !vm.count("testmap"))
+		{
+			std::cerr << "--" << option << " requires --testmap" << std::endl;
+			return 1;
+		}
+	}
+	if(vm.count("human") && vm.count("headless"))
+	{
+		std::cerr << "--human can not be used with --headless" << std::endl;
+		return 1;
+	}
+	for(const auto & option : {"attacker-ai", "defender-ai"})
+	{
+		if(vm.count(option) && !AIFactory::isAvailableBattleAI(vm[option].as<std::string>()))
+		{
+			std::cerr << "--" << option << ": unknown battle AI " << vm[option].as<std::string>() << std::endl;
+			return 1;
+		}
 	}
 
 	// Init old logging system and new (temporary) logging system
@@ -369,7 +395,11 @@ int main(int argc, char * argv[])
 		if(vm.count("testmap"))
 		{
 			session["testmap"].String() = vm["testmap"].as<std::string>();
-			session["onlyai"].Bool() = true;
+			session["onlyai"].Bool() = !vm.count("human");
+			if(vm.count("attacker-ai"))
+				session["attackerAI"].String() = vm["attacker-ai"].as<std::string>();
+			if(vm.count("defender-ai"))
+				session["defenderAI"].String() = vm["defender-ai"].as<std::string>();
 			GAME->server().debugStartTest(session["testmap"].String(), false);
 		}
 		else if(vm.count("testsave"))

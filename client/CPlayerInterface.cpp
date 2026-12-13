@@ -652,7 +652,7 @@ void CPlayerInterface::battleStart(const BattleID & battleID, const CCreatureSet
 {
 	EVENT_HANDLER_CALLED_BY_CLIENT;
 
-	bool useQuickCombat = settings["adventure"]["quickCombat"].Bool() || GAME->map().getMap()->battleOnly;
+	bool useQuickCombat = settings["adventure"]["quickCombat"].Bool() || (GAME->map().getMap()->battleOnly && settings["session"]["testmap"].isNull());
 	bool forceQuickCombat = settings["adventure"]["forceQuickCombat"].Bool();
 
 	// a replayed battle is shown as recorded, so there is nothing for quick combat to fight
@@ -2118,7 +2118,7 @@ bool CPlayerInterface::capturedAllEvents()
 
 void CPlayerInterface::prepareAutoFightingAI(const BattleID &bid, const CCreatureSet *army1, const CCreatureSet *army2, int3 tile, const CGHeroInstance *hero1, const CGHeroInstance *hero2, BattleSide side)
 {
-	autofightingAI = AIFactory::createBattleAI(settings["ai"]["combatAlliedAI"].String());
+	autofightingAI = AIFactory::createBattleAI(AIFactory::battleAINameForSide(side, settings["ai"]["combatAlliedAI"].String()));
 
 	AutocombatPreferences autocombatPreferences = AutocombatPreferences();
 	autocombatPreferences.enableSpellsUsage = settings["battle"]["enableAutocombatSpells"].Bool();

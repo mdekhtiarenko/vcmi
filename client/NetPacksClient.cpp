@@ -453,6 +453,12 @@ void ApplyClientNetPackVisitor::visitPlayerEndsGame(PlayerEndsGame & pack)
 	bool localHumanWinsGame = vstd::contains(cl.playerint, pack.player) && cl.gameInfo().getPlayerState(pack.player)->human && pack.victoryLossCheckResult.victory();
 	bool lastHumanEndsGame = GAME->server().howManyPlayerInterfaces() == 1 && vstd::contains(cl.playerint, pack.player) && cl.gameInfo().getPlayerState(pack.player)->human && !settings["session"]["spectate"].Bool();
 
+	// computed before endGameplay, which destroys gs
+	bool allPlayersEndedGame = pack.silentEnd || std::none_of(gs.players.begin(), gs.players.end(), [](const auto & player)
+	{
+		return player.second.status == EPlayerStatus::INGAME;
+	});
+
 	if(lastHumanEndsGame || localHumanWinsGame || pack.silentEnd)
 	{
 		assert(adventureInt);
@@ -474,15 +480,15 @@ void ApplyClientNetPackVisitor::visitPlayerEndsGame(PlayerEndsGame & pack)
 	if(!settings["session"]["testmap"].isNull())
 	{
 		// In auto testing mode close client once game is over for all players
-		bool allPlayersEndedGame = std::none_of(gs.players.begin(), gs.players.end(), [](const auto & player)
-		{
-			return player.second.status == EPlayerStatus::INGAME;
-		});
 		if (allPlayersEndedGame)
 		{
-		logAi->info("All players have ended the game. Ending game.");
+			logAi->info("All players have ended the game. Ending game.");
 
-		GAME->onShutdownRequested(settings["session"]["spectate"].Bool()); // if spectator is active ask to close client or not
+			// GameShutdownException is only caught on the main thread
+			if(ENGINE)
+				ENGINE->dispatchMainThread([](){ GAME->onShutdownRequested(false); });
+			else
+				GAME->onShutdownRequested(false);
 		}
 	}
 }
