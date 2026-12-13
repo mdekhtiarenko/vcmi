@@ -11,6 +11,7 @@
 #include "AIFactory.h"
 
 #include "CGlobalAI.h"
+#include "../CConfigHandler.h"
 
 #ifdef ENABLE_NULLKILLER2_AI
 #  include "../../AI/Nullkiller2/AIGateway.h"
@@ -72,6 +73,31 @@ std::shared_ptr<CBattleGameInterface> AIFactory::createBattleAI(const std::strin
 #endif
 
 	return std::make_shared<CEmptyAI>();
+}
+
+std::string AIFactory::battleAINameForSide(BattleSide side, const std::string & fallback)
+{
+	const auto & name = settings["session"][side == BattleSide::ATTACKER ? "attackerAI" : "defenderAI"].String();
+	return name.empty() ? fallback : name;
+}
+
+bool AIFactory::isAvailableBattleAI(const std::string & name)
+{
+	if(name == "EmptyAI")
+		return true;
+#ifdef ENABLE_BATTLE_AI
+	if(name == "BattleAI")
+		return true;
+#endif
+#ifdef ENABLE_STUPID_AI
+	if(name == "StupidAI")
+		return true;
+#endif
+#ifdef ENABLE_MMAI
+	if(name == "MMAI")
+		return true;
+#endif
+	return false;
 }
 
 bool AIFactory::isAvailableAdventureAI(const std::string & name)
