@@ -153,6 +153,12 @@ public:
 	/// Sum over alive units of a side: value of one creature * health left / health of one creature
 	static double armyValue(const CBattleInfoCallback & battle, BattleSide side, const DamageCache & cache);
 	static MCTSPrediction snapshot(const CBattleInfoCallback & battle);
+	/// for tests: the actions the search considers for the active unit, and the model's outcome of one of them drawn
+	/// `samples` times with chance seeds seed, seed+1, ...
+	std::vector<MCTSAction> currentActions(const BattleID & battleID, const CStack * stack) const;
+	std::vector<MCTSPrediction> sampleOutcomes(const BattleID & battleID, const MCTSAction & action, int samples, uint64_t seed) const;
+	/// damage range of one strike as the search model computes it, from the current battle (for tests)
+	DamageEstimation modelDamageRange(const BattleID & battleID, uint32_t attackerId, uint32_t defenderId, bool ranged) const;
 	BattleAction toBattleAction(const BattleID & battleID, const CStack * stack, const MCTSAction & action) const;
 
 private:
