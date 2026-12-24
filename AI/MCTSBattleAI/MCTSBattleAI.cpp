@@ -13,6 +13,8 @@
 #include "../BattleAI/StackWithBonuses.h"
 
 #include "../../lib/CStack.h"
+#include "../../lib/IGameSettings.h"
+#include "../../lib/callback/IGameInfoCallback.h"
 #include "../../lib/battle/BattleAction.h"
 #include "../../lib/battle/actions/BattleActionType.h"
 #include "../../lib/battle/CPlayerBattleCallback.h"
@@ -45,7 +47,20 @@ struct Node
 	int depth = 0;
 };
 
-void finishTurn(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved)
+/// The server's AutomaticActions::chooseBadMoraleAction: a unit with negative morale may lose its turn
+bool rollBadMorale(const StackWithBonuses & unit, const MCTSChance & chance)
+{
+	if(!chance.luckMorale || !chance.rng)
+		return false;
+	const int morale = unit.moraleVal();
+	if(unit.hadMorale || unit.waited() || morale >= 0)
+		return false;
+	return chance.rollTable(chance.badMoraleChance, chance.moraleDice, -morale);
+}
+
+void finishTurn(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved, const MCTSChance & chance);
+
+void finishTurnOnce(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved)
 {
 	hb->resetActiveUnit();
 
@@ -72,6 +87,24 @@ void finishTurn(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved)
 	hb->nextTurn(next->unitId(), BattleUnitTurnReason::TURN_QUEUE);
 }
 
+void finishTurn(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved, const MCTSChance & chance)
+{
+	finishTurnOnce(hb, sideThatMoved);
+
+	// units that lose their turn to bad morale; bounded, every unit can lose at most one turn per round
+	for(int guard = 0; guard < 64 && !hb->battleIsFinished(); ++guard)
+	{
+		const battle::Unit * active = hb->battleActiveUnit();
+		if(!active)
+			return;
+		auto state = hb->getForUpdate(active->unitId());
+		if(!rollBadMorale(*state, chance))
+			return;
+		state->setTurnStatus(battle::UnitTurnStatus::ACTED);
+		finishTurnOnce(hb, state->unitSide());
+	}
+}
+
 /// One attack of attackerId on defenderId with rolled damage, as BattleActionProcessor::makeAttack does it:
 /// the primary target and every secondary target of a multi-hex attack get their own damage roll.
 /// Returns false if the attack did not happen because one of the two units is dead.
@@ -90,11 +123,31 @@ bool strike(HypotheticBattle & hb, uint32_t attackerId, uint32_t defenderId, Bat
 		if(u->unitId() != attackerId && u->unitId() != defenderId && u->alive())
 			victims.emplace_back(hb.getForUpdate(u->unitId()), true);
 
+	// BattleActionProcessor::rollAttackFlags
+	bool lucky = false;
+	bool unlucky = false;
+	bool deathBlow = false;
+	bool doubleDamage = false;
+	if(chance.luckMorale)
+	{
+		const int luck = attacker->luckVal();
+		lucky = luck > 0 && chance.rollTable(chance.goodLuckChance, chance.luckDice, luck);
+		unlucky = luck < 0 && chance.rollTable(chance.badLuckChance, chance.luckDice, -luck);
+		deathBlow = chance.rollPercent(attacker->valOfBonuses(BonusType::DOUBLE_DAMAGE_CHANCE));
+		// hero artillery skill doubles ballista damage
+		if(const auto * hero = hb.battleGetOwnerHero(attacker.get()))
+			doubleDamage = chance.rollPercent(hero->valOfBonuses(BonusType::BONUS_DAMAGE_CHANCE, BonusSubtypeID(attacker->creatureId())));
+	}
+
 	for(auto & [victim, secondary] : victims)
 	{
 		if(!victim->alive())
 			continue;
 		BattleAttackInfo bai(attacker.get(), victim.get(), distance, ranged);
+		bai.deathBlow = deathBlow;
+		bai.doubleDamage = doubleDamage;
+		bai.luckyStrike = lucky && (!secondary || chance.luckyStrikeAffectsAll);
+		bai.unluckyStrike = unlucky;
 		const DamageEstimation range = hb.calculateDmgRange(bai);
 		int64_t damage = CMCTSBattleAI::rollDamage(range.damage, attacker->getCount(), *chance.rng);
 		victim->damage(damage);
@@ -179,6 +232,40 @@ void resolveAttack(HypotheticBattle & hb, const MCTSAction & action, DamageCache
 
 }
 
+void MCTSChance::loadTables(const IGameSettings & settings)
+{
+	goodMoraleChance = settings.getVector(EGameSettings::COMBAT_GOOD_MORALE_CHANCE);
+	badMoraleChance = settings.getVector(EGameSettings::COMBAT_BAD_MORALE_CHANCE);
+	goodLuckChance = settings.getVector(EGameSettings::COMBAT_GOOD_LUCK_CHANCE);
+	badLuckChance = settings.getVector(EGameSettings::COMBAT_BAD_LUCK_CHANCE);
+	moraleDice = settings.getInteger(EGameSettings::COMBAT_MORALE_DICE_SIZE);
+	luckDice = settings.getInteger(EGameSettings::COMBAT_LUCK_DICE_SIZE);
+	luckyStrikeAffectsAll = settings.getBoolean(EGameSettings::COMBAT_LUCKY_STRIKE_AFFECTS_ALL_TARGETS);
+}
+
+bool MCTSChance::rollTable(const std::vector<int> & chances, int dice, int value) const
+{
+	// GameRandomizer::rollMoraleLuck, with the expected chance in place of the server's hidden per-army bias
+	if(value <= 0 || chances.empty() || dice <= 0)
+		return false;
+	const int success = chances[std::min<size_t>(chances.size(), value) - 1];
+	if(success <= 0)
+		return false;
+	if(success >= dice)
+		return true;
+	return std::uniform_int_distribution<int>(1, dice)(*rng) <= success;
+}
+
+bool MCTSChance::rollPercent(int percentageChance) const
+{
+	// GameRandomizer::rollCombatAbility, without its bias
+	if(percentageChance <= 0)
+		return false;
+	if(percentageChance >= 100)
+		return true;
+	return std::uniform_int_distribution<int>(1, 100)(*rng) <= percentageChance;
+}
+
 int64_t CMCTSBattleAI::rollDamage(const DamageRange & range, int32_t attackerCount, std::mt19937_64 & rng)
 {
 	// same as BattleInfo::getActualDamage on the server
@@ -228,6 +315,7 @@ CMCTSBattleAI::Settings CMCTSBattleAI::Settings::fromEnvironment()
 	s.statsFile = envOr("VCMI_MCTS_STATS", "");
 	s.label = "duelseed=" + envOr("VCMI_DUEL_SEED", "?");
 	s.randomDamage = envOr("VCMI_MCTS_DAMAGE", "random") != "average";
+	s.luckMorale = envOr("VCMI_MCTS_LUCK_MORALE", "1") != "0";
 	s.predictSamples = std::stoi(envOr("VCMI_MCTS_PREDICT_SAMPLES", "0"));
 	return s;
 }
@@ -398,7 +486,21 @@ void CMCTSBattleAI::applyAction(std::shared_ptr<HypotheticBattle> hb, const MCTS
 		break;
 	}
 
-	finishTurn(hb, moverSide);
+	// BattleFlowProcessor::onActionMade: after a unit action, good morale gives the same unit another turn
+	if(chance.luckMorale && chance.rng && action.kind != MCTSAction::Kind::DEFEND && !hb->battleIsFinished())
+	{
+		auto state = hb->getForUpdate(action.unitId);
+		const int morale = state->moraleVal();
+		if(!state->hadMorale && !state->defended() && !state->waited() && !state->fear && state->alive() && state->canMove() && morale > 0
+			&& chance.rollTable(chance.goodMoraleChance, chance.moraleDice, morale))
+		{
+			hb->resetActiveUnit();
+			hb->nextTurn(action.unitId, BattleUnitTurnReason::MORALE);
+			return;
+		}
+	}
+
+	finishTurn(hb, moverSide, chance);
 }
 
 double CMCTSBattleAI::armyValue(const CBattleInfoCallback & battle, BattleSide armySide, const DamageCache & cache)
@@ -489,7 +591,12 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 	std::mt19937_64 chanceRng;
 	MCTSChance chance;
 	if(settings.randomDamage)
+	{
 		chance.rng = &chanceRng;
+		chance.luckMorale = settings.luckMorale;
+		if(chance.luckMorale)
+			chance.loadTables(env->game()->getSettings());
+	}
 
 	for(int it = 0; it < settings.iterations; ++it)
 	{
