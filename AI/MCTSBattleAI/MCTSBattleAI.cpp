@@ -24,6 +24,10 @@
 #include "../../lib/mapObjects/CGHeroInstance.h"
 #include "../../lib/spells/CSpellHandler.h"
 #include "../../lib/spells/ISpellMechanics.h"
+#include "../../lib/entities/hero/CHeroClass.h"
+#include "../../lib/gameState/InfoAboutArmy.h"
+#include "../../lib/networkPacks/PacksForClientBattle.h"
+#include "../../lib/networkPacks/SetStackEffect.h"
 
 #include <vstd/RNG.h>
 
@@ -99,6 +103,77 @@ std::optional<spells::Target> spellTarget(const HypotheticBattle & hb, const MCT
 size_t spellEffects(const battle::Unit & u)
 {
 	return u.getBonuses(Selector::sourceTypeSel(BonusSource::SPELL_EFFECT))->size();
+}
+
+/// The enemy hero as the AI guesses it: a caster with the school level, power, duration and damage of
+/// MCTSAction::GuessedHero, on the side whose hero this view does not see. It pays its mana in the model it casts
+/// in (none when it only evaluates a cast on a view of the battle).
+class GuessedHeroCaster final : public spells::Caster
+{
+public:
+	GuessedHeroCaster(PlayerColor owner_, BattleSide side_, HypotheticBattle * battle_, const MCTSAction::GuessedHero & guess_)
+		: owner(owner_), side(side_), battle(battle_), guess(guess_)
+	{
+	}
+
+	int32_t getCasterUnitId() const override { return -1; }
+	int32_t getSpellSchoolLevel(const spells::Spell * spell, SpellSchool * outSelectedSchool) const override
+	{
+		if(outSelectedSchool)
+			*outSelectedSchool = SpellSchool::ANY;
+		return guess.level;
+	}
+	int32_t getEffectLevel(const spells::Spell * spell) const override { return guess.level; }
+	int64_t getSpellBonus(const spells::Spell * spell, int64_t base, const battle::Unit * affectedStack) const override
+	{
+		return std::llround(static_cast<double>(base) * guess.damageScale);
+	}
+	int64_t getSpecificSpellBonus(const spells::Spell * spell, int64_t base) const override { return base; }
+	int32_t getEffectPower(const spells::Spell * spell) const override { return guess.power; }
+	int32_t getEnchantPower(const spells::Spell * spell) const override { return guess.duration; }
+	int64_t getEffectValue(const spells::Spell * spell) const override { return 0; }
+	int64_t getEffectRange(const spells::Spell * spell) const override { return 0; }
+	PlayerColor getCasterOwner() const override { return owner; }
+	std::string getCasterNameTextID() const override { return {}; }
+	void getCastDescription(const spells::Spell * spell, const battle::Units & attacked, MetaString & text) const override {}
+	void spendMana(ServerCallback * server, const int32_t spellCost) const override
+	{
+		if(battle)
+			battle->spendHiddenHeroMana(side, spellCost);
+	}
+	int32_t manaLimit() const override { return std::numeric_limits<int32_t>::max(); }
+	const CGHeroInstance * getHeroCaster() const override { return nullptr; }
+
+private:
+	PlayerColor owner;
+	BattleSide side;
+	HypotheticBattle * battle;
+	MCTSAction::GuessedHero guess;
+};
+
+/// The hero who casts a hero spell of a side in a model: our own hero, or the guess of the enemy's
+struct SideCaster
+{
+	const CGHeroInstance * hero = nullptr;
+	std::optional<GuessedHeroCaster> guessed;
+
+	const spells::Caster * get() const { return hero ? static_cast<const spells::Caster *>(hero) : guessed ? &*guessed : nullptr; }
+};
+
+/// The hero of a side, when this view of the battle may know its spellbook (our own side, as a player sees it)
+const CGHeroInstance * knownHero(const HypotheticBattle & hb, BattleSide heroSide);
+
+SideCaster sideCaster(HypotheticBattle & hb, BattleSide heroSide, const std::optional<MCTSAction::GuessedHero> & guess)
+{
+	SideCaster result;
+	if(guess)
+	{
+		if(heroSide != BattleSide::NONE && !seesSide(hb, heroSide))
+			result.guessed.emplace(hb.sideToPlayer(heroSide), heroSide, &hb, *guess);
+	}
+	else
+		result.hero = knownHero(hb, heroSide);
+	return result;
 }
 
 /// Node of the search tree. Rewards are stored from the searching side's point of view.
@@ -459,7 +534,9 @@ std::string MCTSAction::toString() const
 		return "move " + std::to_string(from.toInt()) + " towards " + std::to_string(targetId);
 	case Kind::HERO_SPELL:
 	{
-		std::string text = "hero spell " + spell.toSpell()->getJsonKey();
+		std::string text = (guessedHero ? "enemy hero spell " : "hero spell ") + spell.toSpell()->getJsonKey();
+		if(guessedHero)
+			text += " level " + std::to_string(guessedHero->level);
 		for(const auto & [id, hex] : aims)
 			text += id >= 0 ? " unit " + std::to_string(id) : " hex " + std::to_string(hex.toInt());
 		return text;
@@ -482,6 +559,7 @@ CMCTSBattleAI::Settings CMCTSBattleAI::Settings::fromEnvironment()
 	s.luckMorale = envOr("VCMI_MCTS_LUCK_MORALE", "1") != "0";
 	s.predictSamples = std::stoi(envOr("VCMI_MCTS_PREDICT_SAMPLES", "0"));
 	s.heroSpells = envOr("VCMI_MCTS_SPELLS", "1") != "0";
+	s.enemyHeroSpells = envOr("VCMI_MCTS_ENEMY_SPELLS", "1") != "0";
 	s.spellCandidates = std::stoi(envOr("VCMI_MCTS_SPELL_CANDIDATES", "4"));
 	return s;
 }
@@ -514,9 +592,217 @@ void CMCTSBattleAI::yourTacticPhase(const BattleID & battleID, int)
 	cb->battleMakeTacticAction(battleID, BattleAction::makeEndTacticsPhase(cb->getBattle(battleID)->battleGetTacticsSide()));
 }
 
-void CMCTSBattleAI::battleStart(const BattleID &, const CCreatureSet *, const CCreatureSet *, int3, const CGHeroInstance *, const CGHeroInstance *, BattleSide Side, bool)
+void CMCTSBattleAI::battleStart(const BattleID & battleID, const CCreatureSet *, const CCreatureSet *, int3, const CGHeroInstance *, const CGHeroInstance *, BattleSide Side, bool)
 {
 	side = Side;
+	enemyHero = MCTSEnemyHero();
+	pendingEnemyCast.reset();
+	// the enemy hero's mana at the start, so that the cost of a cast before any of our turns is seen too
+	try
+	{
+		if(cb)
+			refreshEnemyHero(battleID);
+	}
+	catch(const std::exception &)
+	{
+		// the battle is not open to this AI yet: the first turn looks
+	}
+}
+
+MCTSEnemyHero::KnownSpell & MCTSEnemyHero::spell(SpellID id)
+{
+	for(auto & known : spells)
+		if(known.id == id)
+			return known;
+	KnownSpell known;
+	known.id = id;
+	spells.push_back(known);
+	return spells.back();
+}
+
+MCTSAction::GuessedHero MCTSEnemyHero::guessFor(const KnownSpell & known) const
+{
+	MCTSAction::GuessedHero guess;
+	guess.level = std::clamp(typicalLevel, known.minLevel, std::max(known.minLevel, known.maxLevel));
+	guess.power = power;
+	guess.duration = known.duration > 0 ? known.duration : std::max(1, power);
+	guess.damageScale = known.damageScale;
+	return guess;
+}
+
+int32_t MCTSEnemyHero::typicalSchoolLevel(int32_t heroLevel)
+{
+	if(heroLevel < 5)
+		return 0;
+	if(heroLevel < 10)
+		return 1;
+	if(heroLevel < 15)
+		return 2;
+	return 3;
+}
+
+int32_t MCTSEnemyHero::massLevel(const SpellID & id)
+{
+	const CSpell * spell = id.toSpell();
+	if(!spell)
+		return -1;
+	for(int32_t level = 0; level <= 3; ++level)
+		if(CSpell::TargetInfo(spell, level, spells::Mode::HERO).massive)
+			return level;
+	return -1;
+}
+
+void CMCTSBattleAI::refreshEnemyHero(const BattleID & battleID)
+{
+	auto battle = cb->getBattle(battleID);
+	const BattleSide enemySide = side == BattleSide::ATTACKER ? BattleSide::DEFENDER : BattleSide::ATTACKER;
+	const InfoAboutHero info = battle->battleGetHeroInfo(enemySide);
+	if(!settings.enemyHeroSpells || !info.details || info.details->primskills.size() < 4)
+	{
+		enemyHero.side = BattleSide::NONE;
+		return;
+	}
+	enemyHero.side = enemySide;
+	enemyHero.power = info.details->primskills[static_cast<int>(PrimarySkill::SPELL_POWER)];
+	enemyHero.mana = info.details->mana;
+
+	// the hero's level from its window: a hero gains one primary skill point a level, over what its class starts with
+	int32_t skills = 0;
+	for(auto value : info.details->primskills)
+		skills += value;
+	int32_t initial = 0;
+	if(info.hclass)
+		for(auto value : info.hclass->primarySkillInitial)
+			initial += value;
+	enemyHero.typicalLevel = MCTSEnemyHero::typicalSchoolLevel(1 + std::max(0, skills - initial));
+
+	// every spell the hero cast in this battle is in the battle log, also one whose cast this AI did not hear about
+	for(const auto & id : battle->getBattle()->getUsedSpells(enemySide))
+		enemyHero.spell(id);
+}
+
+void CMCTSBattleAI::battleSpellCast(const BattleID & battleID, const BattleSpellCast * sc)
+{
+	const BattleSide enemySide = side == BattleSide::ATTACKER ? BattleSide::DEFENDER : BattleSide::ATTACKER;
+	// any other cast ends the window in which the effects and the damage seen belong to the enemy hero's last one
+	pendingEnemyCast.reset();
+	if(side == BattleSide::NONE)
+		return;
+	// the hero's window shows the mana before and after: the cost of an enemy hero's cast is seen
+	const int32_t manaBefore = enemyHero.mana;
+	refreshEnemyHero(battleID);
+	if(!sc || !sc->castByHero || sc->side != enemySide || enemyHero.side == BattleSide::NONE)
+		return;
+	auto & known = enemyHero.spell(sc->spellID);
+	auto battle = cb->getBattle(battleID);
+
+	// the levels whose cost is the mana the cast took (a spell costs less at higher levels, so they are a range)
+	const CSpell * spell = sc->spellID.toSpell();
+	if(spell && manaBefore >= 0)
+	{
+		const int32_t spent = manaBefore - enemyHero.mana;
+		int32_t manaReduction = 0;
+		int32_t manaIncrease = 0;
+		for(const auto * unit : battle->battleGetAllUnits())
+		{
+			if(unit->unitSide() == enemySide)
+				vstd::amax(manaReduction, unit->valOfBonuses(BonusType::CHANGES_SPELL_COST_FOR_ALLY));
+			else
+				vstd::amax(manaIncrease, unit->valOfBonuses(BonusType::CHANGES_SPELL_COST_FOR_ENEMY));
+		}
+		int32_t lowest = 4;
+		int32_t highest = -1;
+		for(int32_t level = known.minLevel; level <= known.maxLevel; ++level)
+			if(std::max(0, spell->getCost(level) - manaReduction + manaIncrease) == spent)
+			{
+				lowest = std::min(lowest, level);
+				highest = std::max(highest, level);
+			}
+		// none fits when something else changed the mana or the cost (an artifact): the cost then shows nothing
+		if(highest >= 0)
+		{
+			known.minLevel = lowest;
+			known.maxLevel = highest;
+		}
+	}
+
+	// a mass spell at some school level: a cast on a whole army shows that level at least, a cast on one unit of
+	// several shows a level below it
+	const int32_t mass = MCTSEnemyHero::massLevel(sc->spellID);
+	if(mass > 0)
+	{
+		if(sc->affectedCres.size() > 1)
+			known.minLevel = std::max(known.minLevel, mass);
+		else if(sc->affectedCres.size() == 1)
+		{
+			const auto * target = battle->battleGetUnitByID(sc->affectedCres.front());
+			const auto sideUnits = target ? battle->battleGetUnitsIf([&](const battle::Unit * u) { return u->alive() && !u->isGhost() && u->unitSide() == target->unitSide(); }) : battle::Units();
+			if(sideUnits.size() > 1)
+				known.maxLevel = std::min(known.maxLevel, mass - 1);
+		}
+		known.maxLevel = std::max(known.maxLevel, known.minLevel);
+	}
+	pendingEnemyCast = EnemyCast{sc->spellID, enemyHero.guessFor(known).level, std::vector<uint32_t>(sc->affectedCres.begin(), sc->affectedCres.end()), false};
+}
+
+void CMCTSBattleAI::battleStacksEffectsSet(const BattleID & battleID, const SetStackEffect & sse)
+{
+	if(!pendingEnemyCast)
+		return;
+	auto & known = enemyHero.spell(pendingEnemyCast->spell);
+	for(const auto * list : {&sse.toAdd, &sse.toUpdate})
+		for(const auto & [unitId, bonuses] : *list)
+			for(const auto & bonus : bonuses)
+				if(bonus.source == BonusSource::SPELL_EFFECT && bonus.sid == BonusSourceID(pendingEnemyCast->spell) && bonus.turnsRemain > 0)
+					known.duration = std::max<int32_t>(known.duration, bonus.turnsRemain);
+}
+
+void CMCTSBattleAI::battleStacksAttacked(const BattleID & battleID, const std::vector<BattleStackAttacked> & bsa, bool)
+{
+	if(!pendingEnemyCast || pendingEnemyCast->damageSeen || enemyHero.side == BattleSide::NONE)
+		return;
+	const CSpell * spell = pendingEnemyCast->spell.toSpell();
+	if(!spell || !spell->isDamage())
+		return;
+	auto battle = cb->getBattle(battleID);
+	auto & known = enemyHero.spell(pendingEnemyCast->spell);
+
+	// the damage of the guessed level and the visible power, before the hero's own bonuses, on each unit hit
+	MCTSAction::GuessedHero plain = enemyHero.guessFor(known);
+	plain.level = pendingEnemyCast->level;
+	plain.damageScale = 1.0;
+	const GuessedHeroCaster caster(battle->sideToPlayer(enemyHero.side), enemyHero.side, nullptr, plain);
+	spells::BattleCast cast(battle.get(), &caster, spells::Mode::HERO, spell);
+	const auto mechanics = spell->battleMechanics(&cast);
+
+	// the unit the spell hit first takes the full damage (a chain's next ones less): the highest ratio is the hero's;
+	// a unit killed took less than the spell's damage, so it only shows a lower bound
+	double seen = 0;
+	bool exact = false;
+	for(const auto & hit : bsa)
+	{
+		// the damage a spell script deals carries no spell mark: the cast's own units tell it apart
+		if(!vstd::contains(pendingEnemyCast->affected, hit.stackAttacked) || (hit.isSpell() && hit.spellID != pendingEnemyCast->spell))
+			continue;
+		const auto * unit = battle->battleGetUnitByID(hit.stackAttacked);
+		if(!unit)
+			continue;
+		const int64_t expected = mechanics->adjustEffectValue(unit);
+		if(expected <= 0)
+			continue;
+		const double ratio = static_cast<double>(hit.damageAmount) / static_cast<double>(expected);
+		if(!hit.killed())
+		{
+			seen = exact ? std::max(seen, ratio) : ratio;
+			exact = true;
+		}
+		else if(!exact)
+			seen = std::max(seen, ratio);
+	}
+	if(seen <= 0)
+		return;
+	pendingEnemyCast->damageSeen = true;
+	known.damageScale = std::clamp(exact ? seen : std::max(known.damageScale, seen), 0.5, 4.0);
 }
 
 std::vector<MCTSAction> CMCTSBattleAI::generateActions(std::shared_ptr<HypotheticBattle> hb, const battle::Unit * unit, DamageCache & cache)
@@ -597,16 +883,38 @@ std::vector<MCTSAction> CMCTSBattleAI::generateActions(std::shared_ptr<Hypotheti
 	return result;
 }
 
-std::vector<MCTSAction> CMCTSBattleAI::generateSpellActions(std::shared_ptr<HypotheticBattle> hb, const battle::Unit * unit, DamageCache & cache, int limit)
+std::vector<MCTSAction> CMCTSBattleAI::generateSpellActions(std::shared_ptr<HypotheticBattle> hb, const battle::Unit * unit, DamageCache & cache, int limit, const MCTSEnemyHero * enemyHero)
 {
 	std::vector<MCTSAction> result;
 	if(limit <= 0 || !unit || hb->battleIsFinished())
 		return result;
 
-	// the hero casts in a turn of a unit of its side (BattleActionType hero spell: the active unit's side)
+	// the hero casts in a turn of a unit of its side (BattleActionType hero spell: the active unit's side):
+	// our hero with every spell of its book, the enemy's with the spells it is known to have
 	const BattleSide casterSide = unit->unitSide();
-	const CGHeroInstance * hero = knownHero(*hb, casterSide);
-	if(!hero || hb->battleCanCastSpell(hero, spells::Mode::HERO) != ESpellCastProblem::OK)
+	std::vector<std::pair<const CSpell *, std::optional<MCTSAction::GuessedHero>>> candidates;
+	if(const CGHeroInstance * hero = knownHero(*hb, casterSide))
+	{
+		if(hb->battleCanCastSpell(hero, spells::Mode::HERO) != ESpellCastProblem::OK)
+			return result;
+		for(const auto * s : LIBRARY->spellh->getObjects())
+			if(s->isCombat() && s->canBeCast(hb.get(), spells::Mode::HERO, hero))
+				candidates.emplace_back(s, std::nullopt);
+	}
+	else if(enemyHero && enemyHero->side == casterSide && !seesSide(*hb, casterSide))
+	{
+		for(const auto & known : enemyHero->spells)
+		{
+			const CSpell * s = known.id.toSpell();
+			if(!s || !s->isCombat())
+				continue;
+			const auto guess = enemyHero->guessFor(known);
+			const auto caster = sideCaster(*hb, casterSide, guess);
+			if(caster.get() && s->canBeCast(hb.get(), spells::Mode::HERO, caster.get()))
+				candidates.emplace_back(s, guess);
+		}
+	}
+	if(candidates.empty())
 		return result;
 
 	const BattleSide enemySide = casterSide == BattleSide::ATTACKER ? BattleSide::DEFENDER : BattleSide::ATTACKER;
@@ -615,12 +923,10 @@ std::vector<MCTSAction> CMCTSBattleAI::generateSpellActions(std::shared_ptr<Hypo
 	auto units = hb->battleGetUnitsIf([](const battle::Unit * u) { return u->alive() && !u->isGhost(); });
 	std::ranges::sort(units, [](const battle::Unit * a, const battle::Unit * b) { return a->unitId() < b->unitId(); });
 
-	for(const auto * s : LIBRARY->spellh->getObjects())
+	for(const auto & [s, guess] : candidates)
 	{
-		if(!s->isCombat() || !s->canBeCast(hb.get(), spells::Mode::HERO, hero))
-			continue;
-
-		spells::BattleCast temp(hb.get(), hero, spells::Mode::HERO, s);
+		const auto caster = sideCaster(*hb, casterSide, guess);
+		spells::BattleCast temp(hb.get(), caster.get(), spells::Mode::HERO, s);
 		const auto mechanics = s->battleMechanics(&temp);
 		const auto aimTypes = mechanics->getTargetTypes();
 		if(aimTypes.size() > 1)
@@ -635,6 +941,7 @@ std::vector<MCTSAction> CMCTSBattleAI::generateSpellActions(std::shared_ptr<Hypo
 			a.kind = MCTSAction::Kind::HERO_SPELL;
 			a.unitId = unit->unitId();
 			a.spell = s->getId();
+			a.guessedHero = guess;
 			a.aims.emplace_back(id, hex);
 			const auto target = spellTarget(*hb, a);
 			if(target && mechanics->canBeCastAt(*target))
@@ -647,6 +954,7 @@ std::vector<MCTSAction> CMCTSBattleAI::generateSpellActions(std::shared_ptr<Hypo
 			a.kind = MCTSAction::Kind::HERO_SPELL;
 			a.unitId = unit->unitId();
 			a.spell = s->getId();
+			a.guessedHero = guess;
 			if(mechanics->canBeCastAt(spells::Target()))
 				aims.push_back(a);
 		}
@@ -680,7 +988,8 @@ std::vector<MCTSAction> CMCTSBattleAI::generateSpellActions(std::shared_ptr<Hypo
 				effectsBefore[u->unitId()] = spellEffects(*u);
 			try
 			{
-				spells::BattleCast cast(inner.get(), hero, spells::Mode::HERO, s);
+				const auto innerCaster = sideCaster(*inner, casterSide, guess);
+				spells::BattleCast cast(inner.get(), innerCaster.get(), spells::Mode::HERO, s);
 				cast.castEval(inner->getServerCallback(), *target);
 			}
 			catch(const std::exception &)
@@ -725,15 +1034,15 @@ namespace
 bool castHeroSpell(HypotheticBattle & hb, const MCTSAction & action, const MCTSChance & chance)
 {
 	const auto * unit = hb.battleGetUnitByID(action.unitId);
-	const CGHeroInstance * hero = unit ? knownHero(hb, unit->unitSide()) : nullptr;
+	const auto caster = sideCaster(hb, unit ? unit->unitSide() : BattleSide::NONE, action.guessedHero);
 	const CSpell * spell = action.spell.toSpell();
-	if(!hero || !spell || !spell->canBeCast(&hb, spells::Mode::HERO, hero))
+	if(!caster.get() || !spell || !spell->canBeCast(&hb, spells::Mode::HERO, caster.get()))
 		return false;
 	const auto target = spellTarget(hb, action);
 	if(!target)
 		return false;
 
-	spells::BattleCast cast(&hb, hero, spells::Mode::HERO, spell);
+	spells::BattleCast cast(&hb, caster.get(), spells::Mode::HERO, spell);
 	if(!spell->battleMechanics(&cast)->canBeCastAt(*target))
 		return false;
 
@@ -877,6 +1186,11 @@ std::shared_ptr<HypotheticBattle> CMCTSBattleAI::modelBattle(const BattleID & ba
 	return std::make_shared<HypotheticBattle>(env.get(), cb->getBattle(battleID));
 }
 
+bool CMCTSBattleAI::modelHeroSpell(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & action)
+{
+	return castHeroSpell(*hb, action, MCTSChance());
+}
+
 void CMCTSBattleAI::modelFinishTurn(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved)
 {
 	// without chance: no morale or fear rolls, but a berserk unit still attacks the nearest unit
@@ -984,7 +1298,7 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 		auto actions = generateActions(state, unit, cache);
 		if(settings.heroSpells)
 		{
-			auto spells = generateSpellActions(state, unit, cache, settings.spellCandidates);
+			auto spells = generateSpellActions(state, unit, cache, settings.spellCandidates, enemyHero.side != BattleSide::NONE ? &enemyHero : nullptr);
 			actions.insert(actions.end(), spells.begin(), spells.end());
 		}
 		return actions;
@@ -1223,6 +1537,9 @@ void CMCTSBattleAI::activeStack(const BattleID & battleID, const CStack * stack)
 		cb->battleMakeUnitAction(battleID, BattleAction::makeDefend(stack));
 		return;
 	}
+
+	refreshEnemyHero(battleID);
+	pendingEnemyCast.reset();
 
 	DecisionStats stats;
 	const auto started = std::chrono::steady_clock::now();

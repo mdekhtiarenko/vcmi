@@ -133,12 +133,18 @@ ESpellCastProblem CBattleInfoCallback::battleCanCastSpell(const spells::Caster *
 	const auto side = playerToSide(player);
 	if(side == BattleSide::NONE)
 		return ESpellCastProblem::INVALID;
-	// a hero's spell needs that hero's spellbook; a unit's or an obstacle's spell needs only what this view sees
-	if(mode == spells::Mode::HERO && !battleDoWeKnowAbout(side))
+	// a hero's spell needs that hero's spellbook; a unit's or an obstacle's spell needs only what this view sees.
+	// A caster with no hero behind it, cast as a hero of a side this view does not see, is a guess of that hidden
+	// hero (an AI's model of the battle): it is checked only against what a player sees, its side's casts this round
+	const bool guessedHero = mode == spells::Mode::HERO && !battleDoWeKnowAbout(side);
+	if(guessedHero && caster->getHeroCaster())
 		THROW_INVALID_CALL();
 
 	if(battleTacticDist())
 		return ESpellCastProblem::ONGOING_TACTIC_PHASE;
+
+	if(guessedHero)
+		return battleCastSpells(side) >= 1 ? ESpellCastProblem::CASTS_PER_TURN_LIMIT : ESpellCastProblem::OK;
 
 	switch(mode)
 	{

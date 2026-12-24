@@ -48,6 +48,8 @@ void RecordingGameServer::applyPack(CPackForClient & pack)
 {
 	record(pack);
 	gameState->apply(pack);
+	if(afterApply)
+		afterApply(pack);
 }
 
 /// A cast arrives as an announcement, then the damage it did, then the log it printed. Anything
