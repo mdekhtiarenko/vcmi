@@ -14,6 +14,7 @@
 
 #include "../../lib/battle/BattleLayout.h"
 #include "../../lib/CStack.h"
+#include "../../lib/mapObjects/CGHeroInstance.h"
 #include "../../lib/gameState/GameStatePackVisitor.h"
 #include "../../lib/networkPacks/PacksForClient.h"
 #include "../../lib/networkPacks/PacksForClientBattle.h"
@@ -330,6 +331,9 @@ int32_t HypotheticBattle::getActiveStackID() const
 void HypotheticBattle::nextRound()
 {
 	//TODO:HypotheticBattle::nextRound
+	// as BattleInfo::nextRound: each side may cast again in the new round
+	castCountersReset = true;
+	castSpellsInModel.clear();
 	for(auto unit : battleAliveUnits())
 	{
 		auto forUpdate = getForUpdate(unit->unitId());
@@ -466,8 +470,47 @@ int64_t HypotheticBattle::getActualDamage(const DamageRange & damage, int32_t at
 
 std::vector<SpellID> HypotheticBattle::getUsedSpells(BattleSide side) const
 {
-	// TODO
-	return {};
+	std::vector<SpellID> used = subject->getBattle()->getUsedSpells(side);
+	if(auto it = usedSpellsInModel.find(side); it != usedSpellsInModel.end())
+		used.insert(used.end(), it->second.begin(), it->second.end());
+	return used;
+}
+
+int32_t HypotheticBattle::getCastSpells(BattleSide side) const
+{
+	// the server sets the counter to 0 at every new round (BattleInfo::nextRound)
+	const int32_t real = castCountersReset ? 0 : BattleProxy::getCastSpells(side);
+	return real + vstd::find_or(castSpellsInModel, side, 0);
+}
+
+int32_t HypotheticBattle::getHeroMana(BattleSide side) const
+{
+	return std::max(0, BattleProxy::getHeroMana(side) - vstd::find_or(heroManaSpent, side, 0));
+}
+
+void HypotheticBattle::recordPack(CPackForClient & pack)
+{
+	// the hero's own state, as GameStatePackVisitor::visitSetMana and visitBattleSpellCast change it on the server
+	if(auto * setMana = dynamic_cast<SetMana *>(&pack))
+	{
+		for(auto side : {BattleSide::ATTACKER, BattleSide::DEFENDER})
+		{
+			const auto * hero = getSideHero(side);
+			if(!hero || hero->id != setMana->hid)
+				continue;
+			const int32_t before = getHeroMana(side);
+			const int32_t after = std::max(0, setMana->mode == ChangeValueMode::ABSOLUTE ? setMana->val : before + setMana->val);
+			heroManaSpent[side] += before - after;
+		}
+	}
+	else if(auto * spellCast = dynamic_cast<BattleSpellCast *>(&pack))
+	{
+		if(spellCast->castByHero && spellCast->side != BattleSide::NONE)
+		{
+			castSpellsInModel[spellCast->side]++;
+			usedSpellsInModel[spellCast->side].push_back(spellCast->spellID);
+		}
+	}
 }
 
 int3 HypotheticBattle::getLocation() const
@@ -535,6 +578,12 @@ void HypotheticBattle::HypotheticServerCallback::apply(CPackForClient & pack)
 	// battle-wide bonuses from battle event scripts rely on limiters, which hypothetical units do not evaluate
 	if(dynamic_cast<GiveBonus *>(&pack))
 		return;
+
+	if(dynamic_cast<SetMana *>(&pack) || dynamic_cast<BattleSpellCast *>(&pack))
+	{
+		owner->recordPack(pack);
+		return;
+	}
 
 	logAi->error("Package of type %s is not allowed in battle evaluation", typeid(pack).name());
 }

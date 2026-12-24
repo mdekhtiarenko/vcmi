@@ -84,6 +84,8 @@ public:
 	TownFortifications battleGetFortifications() const;
 	bool battleHasHero(BattleSide side) const;
 	int32_t battleCastSpells(BattleSide side) const; //how many spells has given side cast
+	/// Mana the hero has in this battle (a hypothetical battle may have spent some); for a hero not in the battle, its own mana
+	int32_t battleGetHeroMana(const CGHeroInstance * hero) const;
 	const CGHeroInstance * battleGetFightingHero(BattleSide side) const; //deprecated for players callback, easy to get wrong
 	const CArmedInstance * battleGetArmyObject(BattleSide side) const;
 	InfoAboutHero battleGetHeroInfo(BattleSide side) const;

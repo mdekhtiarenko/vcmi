@@ -120,6 +120,14 @@ class HypotheticBattle final : public BattleProxy, public battle::IUnitEnvironme
 public:
 	std::map<uint32_t, std::shared_ptr<StackWithBonuses>> stackStates;
 
+	/// hero casts made in the model: mana spent, casts this round (on top of the real battle's unless a round passed), spells used
+	std::map<BattleSide, int32_t> heroManaSpent;
+	std::map<BattleSide, int32_t> castSpellsInModel;
+	std::map<BattleSide, std::vector<SpellID>> usedSpellsInModel;
+	bool castCountersReset = false;
+
+	void recordPack(CPackForClient & pack);
+
 	const Environment * env;
 
 	HypotheticBattle(const Environment * ENV, Subject realBattle);
@@ -158,6 +166,8 @@ public:
 
 	int64_t getActualDamage(const DamageRange & damage, int32_t attackerCount, vstd::RNG & rng) const override;
 	std::vector<SpellID> getUsedSpells(BattleSide side) const override;
+	int32_t getCastSpells(BattleSide side) const override;
+	int32_t getHeroMana(BattleSide side) const override;
 	int3 getLocation() const override;
 	BattleLayout getLayout() const override;
 
