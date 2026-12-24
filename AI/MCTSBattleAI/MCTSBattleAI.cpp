@@ -517,6 +517,48 @@ double CMCTSBattleAI::armyValue(const CBattleInfoCallback & battle, BattleSide a
 	return value;
 }
 
+std::vector<MCTSAction> CMCTSBattleAI::currentActions(const BattleID & battleID, const CStack * stack) const
+{
+	auto hb = std::make_shared<HypotheticBattle>(env.get(), cb->getBattle(battleID));
+	DamageCache cache;
+	cache.buildDamageCache(hb, side);
+	return generateActions(hb, stack, cache);
+}
+
+std::vector<MCTSPrediction> CMCTSBattleAI::sampleOutcomes(const BattleID & battleID, const MCTSAction & action, int samples, uint64_t seed) const
+{
+	std::vector<MCTSPrediction> result;
+	auto root = std::make_shared<HypotheticBattle>(env.get(), cb->getBattle(battleID));
+	DamageCache cache;
+	cache.buildDamageCache(root, side);
+	std::mt19937_64 chanceRng;
+	MCTSChance chance;
+	if(settings.randomDamage)
+	{
+		chance.rng = &chanceRng;
+		chance.luckMorale = settings.luckMorale;
+		if(chance.luckMorale)
+			chance.loadTables(env->game()->getSettings());
+	}
+	for(int k = 0; k < samples; ++k)
+	{
+		chanceRng.seed(seed + k);
+		auto hb = std::make_shared<HypotheticBattle>(env.get(), cb->getBattle(battleID));
+		applyAction(hb, action, cache, chance);
+		result.push_back(snapshot(*hb));
+	}
+	return result;
+}
+
+DamageEstimation CMCTSBattleAI::modelDamageRange(const BattleID & battleID, uint32_t attackerId, uint32_t defenderId, bool ranged) const
+{
+	auto hb = std::make_shared<HypotheticBattle>(env.get(), cb->getBattle(battleID));
+	auto attacker = hb->getForUpdate(attackerId);
+	auto defender = hb->getForUpdate(defenderId);
+	BattleAttackInfo bai(attacker.get(), defender.get(), 0, ranged);
+	return hb->calculateDmgRange(bai);
+}
+
 MCTSPrediction CMCTSBattleAI::snapshot(const CBattleInfoCallback & battle)
 {
 	MCTSPrediction p;
