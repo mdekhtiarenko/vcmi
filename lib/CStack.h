@@ -45,6 +45,9 @@ public:
 	CStack(const CStackInstance * base, const PlayerColor & O, int I, BattleSide Side, const SlotID & S);
 	CStack(const CStackBasicDescriptor * stack, const PlayerColor & O, int I, BattleSide Side, const SlotID & S = SlotID(255));
 	CStack();
+	/// a stack outside the battle's bonus tree, for an AI's model of the battle: it takes bonuses from its side's
+	/// army and its creature type as a summoned stack does (see localInit), but changes neither of them
+	CStack(const CStackBasicDescriptor * stack, const PlayerColor & O, int I, BattleSide Side, const CArmedInstance & army, TerrainId battleTerrain);
 	~CStack();
 
 	std::string nodeName() const override;
@@ -105,5 +108,6 @@ public:
 	}
 
 private:
-	const BattleInfo * battle; //do not serialize
+	const BattleInfo * battle = nullptr; //do not serialize
+	TerrainId modelTerrain; // the battle's terrain for a stack of an AI's model, which has no battle
 };
