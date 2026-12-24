@@ -15,6 +15,9 @@
  *   VCMI_MCTS_DAMAGE  "random" (default): every attack in the model rolls its damage the way the
  *                     server does, from a seeded generator; "average": the old deterministic model
  *                     that always takes the middle of the damage range
+ *   VCMI_MCTS_LUCK_MORALE  1 (default): with random damage, the model also rolls luck and death blow
+ *                     for every attack, good morale (an extra turn) after a unit acts and bad morale
+ *                     (a lost turn) when a unit gets its turn, with the chances of the game settings; 0: off
  *   VCMI_MCTS_PREDICT_SAMPLES  how many model outcomes of the chosen action to sample for the
  *                     model-vs-server comparison of the duel harness (default 0: none)
  *
@@ -30,6 +33,7 @@
 #include <random>
 
 class HypotheticBattle;
+class IGameSettings;
 class DamageCache;
 class BattleAction;
 class CBattleInfoCallback;
@@ -59,6 +63,22 @@ struct MCTSAction
 struct MCTSChance
 {
 	std::mt19937_64 * rng = nullptr;
+
+	/// luck, death blow and morale rolls; need rng
+	bool luckMorale = false;
+	std::vector<int> goodMoraleChance;
+	std::vector<int> badMoraleChance;
+	std::vector<int> goodLuckChance;
+	std::vector<int> badLuckChance;
+	int moraleDice = 24;
+	int luckDice = 24;
+	bool luckyStrikeAffectsAll = false;
+
+	/// Chance tables as the server's GameRandomizer reads them
+	void loadTables(const IGameSettings & settings);
+	/// One roll of a morale or luck value against a chance table, without the server's per-army bias
+	bool rollTable(const std::vector<int> & chances, int dice, int value) const;
+	bool rollPercent(int percentageChance) const;
 };
 
 /// Predicted state of every unit after an action, used to compare the search model with the server
@@ -81,6 +101,7 @@ public:
 		std::string statsFile;
 		std::string label; // free text written to every stats line (e.g. the duel seed)
 		bool randomDamage = true;
+		bool luckMorale = true;
 		int predictSamples = 0;
 
 		static Settings fromEnvironment();

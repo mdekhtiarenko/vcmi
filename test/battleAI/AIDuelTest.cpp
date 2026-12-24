@@ -24,6 +24,7 @@
 #include "lib/callback/AIFactory.h"
 #include "lib/callback/CBattleGameInterface.h"
 #include "lib/battle/BattleAction.h"
+#include "lib/bonuses/Bonus.h"
 #include "lib/battle/CPlayerBattleCallback.h"
 #include "lib/callback/CBattleCallback.h"
 #include "lib/callback/IClient.h"
@@ -164,10 +165,21 @@ TEST_F(AIDuelTest, WholeBattleBetweenTwoAIs)
 	battle()->stacks.clear(); // drop the fixture's token armies
 	armies();
 
+	// optional extra luck, morale and death blow chance on every unit, to exercise those rolls in the model
+	for(const auto & [envName, type] : std::vector<std::pair<const char *, BonusType>>{
+			{"VCMI_DUEL_LUCK", BonusType::LUCK}, {"VCMI_DUEL_MORALE", BonusType::MORALE}, {"VCMI_DUEL_DEATH_BLOW", BonusType::DOUBLE_DAMAGE_CHANCE}})
+	{
+		const int value = std::stoi(envOr(envName, "0"));
+		if(value != 0)
+			for(const auto & s : battle()->stacks)
+				s->addNewBonus(std::make_shared<Bonus>(BonusDuration::PERMANENT, type, BonusSource::OTHER, value, BonusSourceID()));
+	}
+
 	*out << "=== VCMI headless AI duel, seed " << seed << ": "
 		 << sides[BattleSide::ATTACKER].aiName << " (L) vs " << sides[BattleSide::DEFENDER].aiName << " (R) ===\n";
 	for(const auto & s : battle()->stacks)
-		*out << "  " << describe(s.get()) << " x" << s->getCount() << " at hex " << s->getPosition().toInt() << "\n";
+		*out << "  " << describe(s.get()) << " x" << s->getCount() << " at hex " << s->getPosition().toInt()
+			 << " morale " << s->moraleVal() << " luck " << s->luckVal() << "\n";
 
 	for(auto side : {BattleSide::ATTACKER, BattleSide::DEFENDER})
 	{
@@ -255,6 +267,12 @@ TEST_F(AIDuelTest, WholeBattleBetweenTwoAIs)
 				for(const auto & smp : samples)
 					nextHits += smp.nextActiveUnit == real.nextActiveUnit ? 1 : 0;
 				predict << " samples=" << samples.size() << " next_p=" << static_cast<double>(nextHits) / samples.size();
+				std::map<uint32_t, int> nextDist;
+				for(const auto & smp : samples)
+					nextDist[smp.nextActiveUnit]++;
+				predict << " actor=" << active->unitId() << " next_dist=";
+				for(const auto & [id, n] : nextDist)
+					predict << id << ":" << n << ";";
 				for(const auto & [id, before] : mcts->lastBefore.units)
 				{
 					if(!real.units.count(id))
