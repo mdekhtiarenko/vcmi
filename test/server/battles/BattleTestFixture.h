@@ -49,6 +49,8 @@ public:
 	std::vector<RecordedCast> casts;
 	std::vector<CatapultAttack> catapultAttacks;
 	std::vector<BattleResult> battleResults;
+	/// called with every pack after the game state applied it, as a client's interfaces hear of them
+	std::function<void(CPackForClient &)> afterApply;
 
 	void setState(EServerState value) override { state = value; }
 	EServerState getState() const override { return state; }
