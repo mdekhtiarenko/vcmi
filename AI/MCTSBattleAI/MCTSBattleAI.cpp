@@ -163,7 +163,7 @@ bool strike(HypotheticBattle & hb, uint32_t attackerId, uint32_t defenderId, Bat
 
 /// A whole attack action with rolled damage, in the order of BattleActionProcessor::performAttackSequence
 /// (melee) and makeRangedAttack (shooting): first strike, the attacks, one retaliation, double attacks.
-void resolveAttack(HypotheticBattle & hb, const MCTSAction & action, DamageCache & cache, const MCTSChance & chance)
+void resolveAttack(HypotheticBattle & hb, const MCTSAction & action, [[maybe_unused]] DamageCache & cache, const MCTSChance & chance)
 {
 	const uint32_t attackerId = action.unitId;
 	const uint32_t defenderId = action.targetId;
@@ -171,23 +171,27 @@ void resolveAttack(HypotheticBattle & hb, const MCTSAction & action, DamageCache
 	if(!action.shooting)
 	{
 		auto attacker = hb.getForUpdate(attackerId);
-		if(action.from.isValid() && action.from != attacker->getPosition())
-		{
-			hb.moveUnit(attackerId, action.from);
-			int64_t obstacleDamage = cache.getObstacleDamage(action.from, attacker.get());
-			if(obstacleDamage > 0)
-				attacker->damage(obstacleDamage);
-		}
+		auto defender = hb.getForUpdate(defenderId);
+		const bool moves = action.from.isValid() && action.from != attacker->getPosition();
+		// an action planned in another state of the battle may no longer reach its target here; the server
+		// would refuse such an attack, so nothing happens
+		if(!hb.isMeleeAttackPossible(attacker.get(), defender.get(), moves ? action.from : attacker->getPosition(), defender->getPosition()))
+			return;
+		// the unit walks as on the server (meleeAttack.lua): an obstacle on the way, such as quicksand or a mine,
+		// stops it, and then the attack is cancelled while the action still counts as made
+		if(moves && !hb.moveUnitAlongPath(attackerId, action.from))
+			return;
+		if(!hb.isMeleeAttackPossible(attacker.get(), defender.get(), attacker->getPosition(), defender->getPosition()))
+			return;
 
 		static const auto firstStrikeSelector = Selector::typeSubtype(BonusType::FIRST_STRIKE, BonusCustomSubtype::damageTypeAll)
 			.Or(Selector::typeSubtype(BonusType::FIRST_STRIKE, BonusCustomSubtype::damageTypeMelee));
 
-		auto defender = hb.getForUpdate(defenderId);
 		const int totalAttacks = attacker->getTotalAttacks(false);
 		const bool firstStrike = defender->hasBonus(firstStrikeSelector) && !defender->hasBonusOfType(BonusType::NOT_ACTIVE);
 		const bool retaliationAllowed = !attacker->hasBonusOfType(BonusType::BLOCKS_RETALIATION) && !attacker->isInvincible();
 		// the server attacks the hex the defender stands on (makeAutomaticAttack is given defenderPos)
-		const BattleHex targetHex = action.defenderPos.isValid() ? action.defenderPos : defender->getPosition();
+		const BattleHex targetHex = action.defenderPos.isValid() && defender->coversPos(action.defenderPos) ? action.defenderPos : defender->getPosition();
 
 		for(int i = 0; i < totalAttacks; ++i)
 		{
@@ -200,6 +204,9 @@ void resolveAttack(HypotheticBattle & hb, const MCTSAction & action, DamageCache
 			if(attacker->alive() && retaliationAllowed && i == 0 && !firstStrike && defender->alive() && defender->ableToRetaliate())
 				strike(hb, defenderId, attackerId, attacker->getPosition(), 0, false, true, chance);
 		}
+		// attacking without moving triggers the obstacle under the attacker; a unit that moved was charged on the way
+		if(!moves)
+			hb.triggerObstaclesUnder(attackerId);
 		return;
 	}
 
@@ -228,6 +235,9 @@ void resolveAttack(HypotheticBattle & hb, const MCTSAction & action, DamageCache
 	for(int i = firstStrike ? 0 : 1; i < totalRangedAttacks; ++i)
 		if(attacker->alive() && defender->alive() && attacker->shots.canUse())
 			strike(hb, attackerId, defenderId, targetHex, 0, true, false, chance);
+
+	// rangedAttack.lua: the obstacle under the shooter triggers after the shot
+	hb.triggerObstaclesUnder(attackerId);
 }
 
 }
@@ -478,11 +488,14 @@ void CMCTSBattleAI::applyAction(std::shared_ptr<HypotheticBattle> hb, const MCTS
 		break;
 	}
 	case MCTSAction::Kind::MOVE:
-		hb->moveUnit(action.unitId, action.from);
+		// tile by tile as on the server: quicksand or a mine on the way stops the unit
+		hb->moveUnitAlongPath(action.unitId, action.from);
 		hb->getForUpdate(action.unitId)->setTurnStatus(battle::UnitTurnStatus::ACTED);
 		break;
 	case MCTSAction::Kind::DEFEND:
 		hb->getForUpdate(action.unitId)->setTurnStatus(battle::UnitTurnStatus::DEFENDED);
+		// defend.lua: the obstacle under the unit triggers
+		hb->triggerObstaclesUnder(action.unitId);
 		break;
 	}
 
