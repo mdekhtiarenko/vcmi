@@ -11,3 +11,13 @@
 
 #include "IBattleState.h"
 
+#include "../mapObjects/CGHeroInstance.h"
+
+
+
+int32_t IBattleInfo::getHeroMana(BattleSide side) const
+{
+	const auto * hero = getSideHero(side);
+	return hero ? hero->mana : 0;
+}
+

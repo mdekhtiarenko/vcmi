@@ -64,6 +64,8 @@ public:
 
 	virtual int32_t getCastSpells(BattleSide side) const = 0;
 	virtual int32_t getEnchanterCounter(BattleSide side) const = 0;
+	/// Mana of the side's hero as this battle sees it; a hypothetical battle may have spent some of it
+	virtual int32_t getHeroMana(BattleSide side) const;
 
 	virtual ui8 getTacticDist() const = 0;
 	virtual BattleSide getTacticsSide() const = 0;
