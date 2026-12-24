@@ -71,6 +71,11 @@ public:
 	bool counteringSelector(const Bonus * bonus) const;
 
 private:
+	/// mana that the opponent hero gets from its familiars when this spell costs spellCost
+	int manaChannelled(int spellCost) const;
+	/// the opponent hero who gets that mana, if this view of the battle sees that hero
+	const CGHeroInstance * manaChannelReceiver() const;
+
 	std::shared_ptr<effects::Effects> effects;
 	std::shared_ptr<IReceptiveCheck> targetCondition;
 

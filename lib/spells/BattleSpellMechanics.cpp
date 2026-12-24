@@ -347,6 +347,32 @@ std::vector<const CStack *> BattleSpellMechanics::getAffectedStacks(const Target
 	return res;
 }
 
+int BattleSpellMechanics::manaChannelled(int spellCost) const
+{
+	const BattleSide otherSide = battle()->otherSide(casterSide);
+	if(!battle()->battleHasHero(otherSide))
+		return 0;
+
+	const PlayerColor otherPlayer = battle()->sideToPlayer(otherSide);
+	int manaChannel = 0;
+	for(const auto * stack : battle()->battleGetAllStacks(true)) //TODO: shouldn't bonus system handle it somehow?
+	{
+		// a hypnotized familiar channels mana to the player controlling it
+		if(battle()->battleGetOwner(stack) == otherPlayer && stack->alive())
+			vstd::amax(manaChannel, stack->valOfBonuses(BonusType::MANA_CHANNELING));
+	}
+	return (manaChannel * spellCost) / 100;
+}
+
+const CGHeroInstance * BattleSpellMechanics::manaChannelReceiver() const
+{
+	const BattleSide otherSide = battle()->otherSide(casterSide);
+	const BattleSide viewSide = battle()->battleGetMySide();
+	if(viewSide != BattleSide::ALL_KNOWING && viewSide != otherSide)
+		return nullptr;
+	return battle()->battleGetFightingHero(otherSide);
+}
+
 void BattleSpellMechanics::cast(ServerCallback * server, const Target & target)
 {
 	BattleSpellCast sc;
@@ -366,35 +392,19 @@ void BattleSpellMechanics::cast(ServerCallback * server, const Target & target)
 	sc.activeCast = false;
 	affectedUnits.clear();
 
+	// the opponent hero gets the mana its familiars channel. A view of the battle that may not see that hero
+	// (an AI model) still knows the familiars and the hero's mana, so it learns the gain from the BattleSpellCast
 	const CGHeroInstance * otherHero = nullptr;
-	// the opponent hero matters only for mana channel of a hero cast, so a view that does not see that hero
-	// (an AI model of the battle) can still run passive casts such as obstacle triggers
-	if(mode == Mode::HERO)
-	{
-		//check it there is opponent hero
-		const BattleSide otherSide = battle()->otherSide(casterSide);
-
-		if(battle()->battleHasHero(otherSide))
-			otherHero = battle()->battleGetFightingHero(otherSide);
-	}
 
 	//calculate spell cost
 	if(mode == Mode::HERO)
 	{
 		const auto * casterHero = dynamic_cast<const CGHeroInstance *>(caster);
 		spellCost = battle()->battleGetSpellCost(owner, casterHero);
+		sc.manaGained = manaChannelled(spellCost);
 
-		if(nullptr != otherHero) //handle mana channel
-		{
-			int manaChannel = 0;
-			for(const auto * stack : battle()->battleGetAllStacks(true)) //TODO: shouldn't bonus system handle it somehow?
-			{
-				// a hypnotized familiar channels mana to the player controlling it
-				if(battle()->battleGetOwner(stack) == otherHero->tempOwner && stack->alive())
-					vstd::amax(manaChannel, stack->valOfBonuses(BonusType::MANA_CHANNELING));
-			}
-			sc.manaGained = (manaChannel * spellCost) / 100;
-		}
+		if(sc.manaGained > 0)
+			otherHero = manaChannelReceiver();
 		sc.activeCast = true;
 	}
 	else if(mode == Mode::CREATURE_ACTIVE || mode == Mode::ENCHANTER)
@@ -441,11 +451,8 @@ void BattleSpellMechanics::cast(ServerCallback * server, const Target & target)
 	{
 		caster->spendMana(server, spellCost);
 
-		if(sc.manaGained > 0)
-		{
-			assert(otherHero);
+		if(sc.manaGained > 0 && otherHero)
 			otherHero->spendMana(server, -sc.manaGained);
-		}
 	}
 
 	doRemoveEffects(server, affectedUnits, std::bind(&BattleSpellMechanics::counteringSelector, this, _1));
@@ -591,12 +598,13 @@ void BattleSpellMechanics::castEval(ServerCallback * server, const Target & targ
 
 	// the caster's side of a hero cast, as cast() does it: the hero pays the mana and the cast is counted
 	// for the round, so an evaluation that goes on after it does not let the hero cast again for free
-	// (mana channelling is left out: it needs the enemy hero, which a player's view may not know)
+	// (the opponent's mana channelling goes in the BattleSpellCast, as cast() reports it to a view without that hero)
 	if(mode == Mode::HERO)
 	{
 		const auto * casterHero = dynamic_cast<const CGHeroInstance *>(caster);
+		const int spellCost = casterHero ? battle()->battleGetSpellCost(owner, casterHero) : 0;
 		if(casterHero)
-			caster->spendMana(server, battle()->battleGetSpellCost(owner, casterHero));
+			caster->spendMana(server, spellCost);
 
 		BattleSpellCast sc;
 		sc.battleID = battle()->getBattle()->getBattleID();
@@ -604,8 +612,10 @@ void BattleSpellMechanics::castEval(ServerCallback * server, const Target & targ
 		sc.spellID = getSpellId();
 		sc.castByHero = true;
 		sc.activeCast = true;
-		sc.manaGained = 0;
+		sc.manaGained = manaChannelled(spellCost);
 		server->apply(sc);
+		if(const auto * receiver = sc.manaGained > 0 ? manaChannelReceiver() : nullptr)
+			receiver->spendMana(server, -sc.manaGained);
 	}
 
 	Target spellTarget = transformSpellTarget(target);
