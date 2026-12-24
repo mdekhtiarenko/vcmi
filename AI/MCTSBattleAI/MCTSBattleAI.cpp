@@ -72,6 +72,137 @@ void finishTurn(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved)
 	hb->nextTurn(next->unitId(), BattleUnitTurnReason::TURN_QUEUE);
 }
 
+/// One attack of attackerId on defenderId with rolled damage, as BattleActionProcessor::makeAttack does it:
+/// the primary target and every secondary target of a multi-hex attack get their own damage roll.
+/// Returns false if the attack did not happen because one of the two units is dead.
+bool strike(HypotheticBattle & hb, uint32_t attackerId, uint32_t defenderId, BattleHex targetHex, int distance, bool ranged, bool counter, const MCTSChance & chance)
+{
+	auto attacker = hb.getForUpdate(attackerId);
+	auto defender = hb.getForUpdate(defenderId);
+	if(!attacker->alive() || !defender->alive())
+		return false;
+
+	const battle::Units attacked = hb.getAttackedBattleUnits(attacker.get(), defender.get(), targetHex, ranged, attacker->getPosition(), defender->getPosition());
+
+	std::vector<std::pair<std::shared_ptr<StackWithBonuses>, bool>> victims; // state, secondary
+	victims.emplace_back(defender, false);
+	for(const auto * u : attacked)
+		if(u->unitId() != attackerId && u->unitId() != defenderId && u->alive())
+			victims.emplace_back(hb.getForUpdate(u->unitId()), true);
+
+	for(auto & [victim, secondary] : victims)
+	{
+		if(!victim->alive())
+			continue;
+		BattleAttackInfo bai(attacker.get(), victim.get(), distance, ranged);
+		const DamageEstimation range = hb.calculateDmgRange(bai);
+		int64_t damage = CMCTSBattleAI::rollDamage(range.damage, attacker->getCount(), *chance.rng);
+		victim->damage(damage);
+		victim->removeUnitBonus(Bonus::UntilBeingAttacked);
+	}
+
+	attacker->afterAttack(ranged, counter);
+	attacker->removeUnitBonus(Bonus::UntilAttack);
+	if(!counter)
+		attacker->removeUnitBonus(Bonus::UntilOwnAttack);
+	return true;
+}
+
+/// A whole attack action with rolled damage, in the order of BattleActionProcessor::performAttackSequence
+/// (melee) and makeRangedAttack (shooting): first strike, the attacks, one retaliation, double attacks.
+void resolveAttack(HypotheticBattle & hb, const MCTSAction & action, DamageCache & cache, const MCTSChance & chance)
+{
+	const uint32_t attackerId = action.unitId;
+	const uint32_t defenderId = action.targetId;
+
+	if(!action.shooting)
+	{
+		auto attacker = hb.getForUpdate(attackerId);
+		if(action.from.isValid() && action.from != attacker->getPosition())
+		{
+			hb.moveUnit(attackerId, action.from);
+			int64_t obstacleDamage = cache.getObstacleDamage(action.from, attacker.get());
+			if(obstacleDamage > 0)
+				attacker->damage(obstacleDamage);
+		}
+
+		static const auto firstStrikeSelector = Selector::typeSubtype(BonusType::FIRST_STRIKE, BonusCustomSubtype::damageTypeAll)
+			.Or(Selector::typeSubtype(BonusType::FIRST_STRIKE, BonusCustomSubtype::damageTypeMelee));
+
+		auto defender = hb.getForUpdate(defenderId);
+		const int totalAttacks = attacker->getTotalAttacks(false);
+		const bool firstStrike = defender->hasBonus(firstStrikeSelector) && !defender->hasBonusOfType(BonusType::NOT_ACTIVE);
+		const bool retaliationAllowed = !attacker->hasBonusOfType(BonusType::BLOCKS_RETALIATION) && !attacker->isInvincible();
+		// the server attacks the hex the defender stands on (makeAutomaticAttack is given defenderPos)
+		const BattleHex targetHex = action.defenderPos.isValid() ? action.defenderPos : defender->getPosition();
+
+		for(int i = 0; i < totalAttacks; ++i)
+		{
+			if(i == 0 && firstStrike && defender->ableToRetaliate() && retaliationAllowed)
+				strike(hb, defenderId, attackerId, attacker->getPosition(), 0, false, true, chance);
+
+			if(attacker->alive() && !attacker->hasBonusOfType(BonusType::NOT_ACTIVE) && defender->alive())
+				strike(hb, attackerId, defenderId, targetHex, i ? 0 : action.distance, false, false, chance);
+
+			if(attacker->alive() && retaliationAllowed && i == 0 && !firstStrike && defender->alive() && defender->ableToRetaliate())
+				strike(hb, defenderId, attackerId, attacker->getPosition(), 0, false, true, chance);
+		}
+		return;
+	}
+
+	auto attacker = hb.getForUpdate(attackerId);
+	auto defender = hb.getForUpdate(defenderId);
+	const BattleHex targetHex = defender->getPosition();
+
+	static const auto firstStrikeRangedSelector = Selector::typeSubtype(BonusType::FIRST_STRIKE, BonusCustomSubtype::damageTypeAll)
+		.Or(Selector::typeSubtype(BonusType::FIRST_STRIKE, BonusCustomSubtype::damageTypeRanged));
+	const bool firstStrike = defender->hasBonus(firstStrikeRangedSelector) && !defender->hasBonusOfType(BonusType::NOT_ACTIVE);
+
+	if(!firstStrike && attacker->shots.canUse())
+		strike(hb, attackerId, defenderId, targetHex, 0, true, false, chance);
+
+	if(defender->alive()
+		&& defender->hasBonusOfType(BonusType::RANGED_RETALIATION)
+		&& !attacker->hasBonusOfType(BonusType::BLOCKS_RANGED_RETALIATION)
+		&& defender->ableToRetaliate()
+		&& hb.battleCanShoot(defender.get(), attacker->getPosition())
+		&& attacker->alive())
+	{
+		strike(hb, defenderId, attackerId, attacker->getPosition(), 0, true, true, chance);
+	}
+
+	const int totalRangedAttacks = attacker->getTotalAttacks(true);
+	for(int i = firstStrike ? 0 : 1; i < totalRangedAttacks; ++i)
+		if(attacker->alive() && defender->alive() && attacker->shots.canUse())
+			strike(hb, attackerId, defenderId, targetHex, 0, true, false, chance);
+}
+
+}
+
+int64_t CMCTSBattleAI::rollDamage(const DamageRange & range, int32_t attackerCount, std::mt19937_64 & rng)
+{
+	// same as BattleInfo::getActualDamage on the server
+	if(range.min == range.max)
+		return range.min;
+	std::uniform_int_distribution<int64_t> roll(range.min, range.max);
+	const int32_t howMany = std::clamp<int32_t>(attackerCount, 1, 10);
+	int64_t sum = 0;
+	for(int32_t i = 0; i < howMany; ++i)
+		sum += roll(rng);
+	return sum / howMany;
+}
+
+uint64_t CMCTSBattleAI::iterationSeed(uint32_t seed, uint64_t decision, uint64_t iteration)
+{
+	// splitmix64 over the three numbers
+	auto mix = [](uint64_t z)
+	{
+		z += 0x9e3779b97f4a7c15ULL;
+		z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+		z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+		return z ^ (z >> 31);
+	};
+	return mix(mix(mix(seed) ^ decision) ^ iteration);
 }
 
 std::string MCTSAction::toString() const
@@ -96,6 +227,8 @@ CMCTSBattleAI::Settings CMCTSBattleAI::Settings::fromEnvironment()
 	s.maxMs = std::stoi(envOr("VCMI_MCTS_MAX_MS", "2000"));
 	s.statsFile = envOr("VCMI_MCTS_STATS", "");
 	s.label = "duelseed=" + envOr("VCMI_DUEL_SEED", "?");
+	s.randomDamage = envOr("VCMI_MCTS_DAMAGE", "random") != "average";
+	s.predictSamples = std::stoi(envOr("VCMI_MCTS_PREDICT_SAMPLES", "0"));
 	return s;
 }
 
@@ -210,7 +343,7 @@ std::vector<MCTSAction> CMCTSBattleAI::generateActions(std::shared_ptr<Hypotheti
 	return result;
 }
 
-void CMCTSBattleAI::applyAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & action, DamageCache & cache)
+void CMCTSBattleAI::applyAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & action, DamageCache & cache, const MCTSChance & chance)
 {
 	const auto * unit = hb->battleGetUnitByID(action.unitId);
 	const BattleSide moverSide = unit->unitSide();
@@ -219,6 +352,13 @@ void CMCTSBattleAI::applyAction(std::shared_ptr<HypotheticBattle> hb, const MCTS
 	{
 	case MCTSAction::Kind::ATTACK:
 	{
+		if(chance.rng)
+		{
+			resolveAttack(*hb, action, cache, chance);
+			hb->getForUpdate(action.unitId)->setTurnStatus(battle::UnitTurnStatus::ACTED);
+			break;
+		}
+
 		const auto * defender = hb->battleGetUnitByID(action.targetId);
 		BattleAttackInfo bai(unit, defender, action.distance, action.shooting);
 		AttackPossibility ap = AttackPossibility::evaluate(bai, action.shooting ? BattleHex::INVALID : action.from, cache, hb);
@@ -345,9 +485,16 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 	};
 
 	const double C = 1.4;
+	const uint64_t decision = decisionCounter++;
+	std::mt19937_64 chanceRng;
+	MCTSChance chance;
+	if(settings.randomDamage)
+		chance.rng = &chanceRng;
 
 	for(int it = 0; it < settings.iterations; ++it)
 	{
+		// every iteration replays its path from the root with its own rolls, so node values average over them
+		chanceRng.seed(iterationSeed(settings.seed, decision, it));
 		const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
 		if(elapsed > settings.maxMs)
 		{
@@ -392,7 +539,7 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 			{
 				const MCTSAction action = n.actions[untried];
 				const int depth = n.depth + 1;
-				applyAction(hb, action, cache);
+				applyAction(hb, action, cache, chance);
 				Node child;
 				child.parent = node;
 				child.action = action;
@@ -422,7 +569,7 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 					best = n.children[i];
 				}
 			}
-			applyAction(hb, tree[best].action, cache);
+			applyAction(hb, tree[best].action, cache, chance);
 			node = best;
 		}
 
@@ -436,7 +583,7 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 				break;
 			auto actions = generateActions(hb, active, cache);
 			std::uniform_int_distribution<size_t> pick(0, actions.size() - 1);
-			applyAction(hb, actions[pick(rng)], cache);
+			applyAction(hb, actions[pick(rng)], cache, chance);
 		}
 
 		const double reward = evaluate(*hb);
@@ -473,9 +620,23 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 	stats.chosenMean = chosenNode < 0 ? 0 : tree[chosenNode].total / std::max(1, tree[chosenNode].visits);
 
 	// prediction of the model for the chosen action, compared with the server by the duel harness
+	// (with random damage this is one draw; the duel harness can ask for many draws to compare distributions)
+	chanceRng.seed(iterationSeed(settings.seed, decision, 1000000000ULL));
 	auto predicted = std::make_shared<HypotheticBattle>(env.get(), cb->getBattle(battleID));
-	applyAction(predicted, tree[0].actions[bestIndex], cache);
+	applyAction(predicted, tree[0].actions[bestIndex], cache, chance);
 	lastPrediction = snapshot(*predicted);
+
+	if(settings.predictSamples > 0)
+	{
+		lastBefore = snapshot(*root);
+		for(int k = 0; k < settings.predictSamples; ++k)
+		{
+			chanceRng.seed(iterationSeed(settings.seed, decision, 2000000000ULL + k));
+			auto sample = std::make_shared<HypotheticBattle>(env.get(), cb->getBattle(battleID));
+			applyAction(sample, tree[0].actions[bestIndex], cache, chance);
+			lastSamples.push_back(snapshot(*sample));
+		}
+	}
 
 	return tree[0].actions[bestIndex];
 }
@@ -502,6 +663,8 @@ void CMCTSBattleAI::writeStats(const BattleID & battleID, const CStack * stack, 
 void CMCTSBattleAI::activeStack(const BattleID & battleID, const CStack * stack)
 {
 	lastPrediction = MCTSPrediction();
+	lastBefore = MCTSPrediction();
+	lastSamples.clear();
 	auto battle = cb->getBattle(battleID);
 
 	// war machines are not searched: behave like StupidAI

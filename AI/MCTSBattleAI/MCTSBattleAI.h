@@ -12,6 +12,11 @@
  *   VCMI_MCTS_SEED    rollout RNG seed (default 1)
  *   VCMI_MCTS_MAX_MS  safety time cap per decision in ms (default 2000)
  *   VCMI_MCTS_STATS   file to append one line per decision to (default: none)
+ *   VCMI_MCTS_DAMAGE  "random" (default): every attack in the model rolls its damage the way the
+ *                     server does, from a seeded generator; "average": the old deterministic model
+ *                     that always takes the middle of the damage range
+ *   VCMI_MCTS_PREDICT_SAMPLES  how many model outcomes of the chosen action to sample for the
+ *                     model-vs-server comparison of the duel harness (default 0: none)
  *
  * License: GNU General Public License v2.0 or later
  */
@@ -19,6 +24,8 @@
 
 #include "../../lib/battle/BattleHex.h"
 #include "../../lib/callback/CBattleGameInterface.h"
+
+#include "../../lib/battle/IBattleInfoCallback.h"
 
 #include <random>
 
@@ -48,6 +55,12 @@ struct MCTSAction
 	std::string toString() const;
 };
 
+/// Randomness of the search model. Without a generator the model is the old deterministic one.
+struct MCTSChance
+{
+	std::mt19937_64 * rng = nullptr;
+};
+
 /// Predicted state of every unit after an action, used to compare the search model with the server
 struct MCTSPrediction
 {
@@ -67,6 +80,8 @@ public:
 		int maxMs = 2000;
 		std::string statsFile;
 		std::string label; // free text written to every stats line (e.g. the duel seed)
+		bool randomDamage = true;
+		int predictSamples = 0;
 
 		static Settings fromEnvironment();
 	};
@@ -99,13 +114,21 @@ public:
 	std::vector<DecisionStats> decisions;
 	/// Prediction for the last action this AI sent, filled in every decision
 	MCTSPrediction lastPrediction;
+	/// State before the last action and model outcomes of it, sampled when predictSamples > 0
+	MCTSPrediction lastBefore;
+	std::vector<MCTSPrediction> lastSamples;
 
 	// The pieces below are public so that the duel harness and tests can use the same model
 
 	/// The reduced action set for the active unit of hb, in a fixed order: attacks, moves, defend
 	static std::vector<MCTSAction> generateActions(std::shared_ptr<HypotheticBattle> hb, const battle::Unit * unit, DamageCache & cache);
-	/// Applies an action of the active unit and passes the turn to the next unit (starting a new round if needed)
-	static void applyAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & action, DamageCache & cache);
+	/// Applies an action of the active unit and passes the turn to the next unit (starting a new round if needed).
+	/// With a generator in chance, attacks roll their damage like the server; without one, damage is the average.
+	static void applyAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & action, DamageCache & cache, const MCTSChance & chance = {});
+	/// Damage the server deals for a damage range and a number of attackers: the mean of min(10, count) uniform rolls
+	static int64_t rollDamage(const DamageRange & range, int32_t attackerCount, std::mt19937_64 & rng);
+	/// Seed of the generator for one iteration of one decision, so that every rollout can be replayed
+	static uint64_t iterationSeed(uint32_t seed, uint64_t decision, uint64_t iteration);
 	/// Sum over alive units of a side: value of one creature * health left / health of one creature
 	static double armyValue(const CBattleInfoCallback & battle, BattleSide side, const DamageCache & cache);
 	static MCTSPrediction snapshot(const CBattleInfoCallback & battle);
@@ -117,6 +140,7 @@ private:
 	std::shared_ptr<CBattleCallback> cb;
 	std::shared_ptr<Environment> env;
 	std::mt19937 rng;
+	uint64_t decisionCounter = 0;
 
 	MCTSAction search(const BattleID & battleID, const CStack * stack, DecisionStats & stats);
 	void writeStats(const BattleID & battleID, const CStack * stack, const DecisionStats & stats) const;
