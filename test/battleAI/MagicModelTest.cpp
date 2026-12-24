@@ -485,7 +485,7 @@ public:
 			else
 				cast.castEval(hb->getServerCallback(), buildTarget(*hb, *targetSteps));
 			modelSnaps.push_back(snapshot(*hb, knownIds));
-			// HypotheticBattle::nextRound does not advance the round number, so the rounds are counted here
+			// rounds are counted here from the turn queue, the same way on the model and on the server
 			int roundsPassed = 0;
 			for(int step = 0; step < 200 && !hb->battleIsFinished(); ++step)
 			{

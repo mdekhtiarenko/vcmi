@@ -225,6 +225,55 @@ void StackWithBonuses::removeUnitBonus(const CSelector & selector)
 	treeVersionLocal++;
 }
 
+void StackWithBonuses::reduceDurations()
+{
+	bool changed = false;
+
+	// a spell's update keeps the longer of the two durations (see actualizeEffect), so the stack's own
+	// timed effect is folded into its update before both are counted down
+	const auto * node = dynamic_cast<const CBonusSystemNode *>(origBearer);
+	if(node)
+	{
+		for(const auto & b : node->getExportedBonusList())
+		{
+			if(!Bonus::NTurns(b.get()) || vstd::contains(bonusesToRemove, b))
+				continue;
+
+			auto update = std::find_if(bonusesToUpdate.begin(), bonusesToUpdate.end(), [&b](const Bonus & u)
+			{
+				// the same match as BattleInfo::addOrUpdateUnitBonus
+				return b->source == BonusSource::SPELL_EFFECT && u.source == b->source && u.sid == b->sid
+					&& u.type == b->type && u.subtype == b->subtype && u.valType == b->valType;
+			});
+
+			bonusesToRemove.insert(b);
+			if(update != bonusesToUpdate.end())
+				vstd::amax(update->turnsRemain, b->turnsRemain);
+			else
+				bonusesToAdd.push_back(*b);
+			changed = true;
+		}
+	}
+
+	auto countDown = [&changed](std::vector<Bonus> & list)
+	{
+		for(auto & b : list)
+		{
+			if(Bonus::NTurns(&b))
+			{
+				b.turnsRemain--;
+				changed = true;
+			}
+		}
+		vstd::erase_if(list, [](const Bonus & b){ return Bonus::NTurns(&b) && b.turnsRemain <= 0; });
+	};
+	countDown(bonusesToAdd);
+	countDown(bonusesToUpdate);
+
+	if(changed)
+		treeVersionLocal++;
+}
+
 std::string StackWithBonuses::getDescription() const
 {
 	std::ostringstream oss;
@@ -330,16 +379,43 @@ int32_t HypotheticBattle::getActiveStackID() const
 
 void HypotheticBattle::nextRound()
 {
-	//TODO:HypotheticBattle::nextRound
 	// as BattleInfo::nextRound: each side may cast again in the new round
 	castCountersReset = true;
 	castSpellsInModel.clear();
-	for(auto unit : battleAliveUnits())
+
+	// the first round starts right after pre-battle effects, which keep their full duration
+	const bool isFirstRound = getRound() == 0;
+	roundsInModel++;
+
+	std::vector<uint32_t> ids;
+	for(auto unit : getUnitsIf([](const battle::Unit *) { return true; }))
+		if(unit->alive() || (!isFirstRound && !unit->getBonuses(Bonus::NTurns)->empty()))
+			ids.push_back(unit->unitId());
+
+	for(auto id : ids)
 	{
-		auto forUpdate = getForUpdate(unit->unitId());
-		//TODO: update Bonus::NTurns effects
-		forUpdate->afterNewRound();
+		auto forUpdate = getForUpdate(id);
+		if(!isFirstRound)
+			forUpdate->reduceDurations();
+		if(forUpdate->alive())
+			forUpdate->afterNewRound();
 	}
+	//TODO: obstacles (battleTurnPassed)
+
+	// as BattleFlowProcessor::removeGhosts before the next unit acts: an expired clone leaves the battle
+	for(auto id : ids)
+		if(getForUpdate(id)->ghostPending)
+			removeUnit(id);
+}
+
+int32_t HypotheticBattle::getRound() const
+{
+	return BattleProxy::getRound() + roundsInModel;
+}
+
+int32_t HypotheticBattle::getEnchanterCounter(BattleSide side) const
+{
+	return std::max(0, BattleProxy::getEnchanterCounter(side) - roundsInModel);
 }
 
 void HypotheticBattle::nextTurn(uint32_t unitId, BattleUnitTurnReason reason)
@@ -403,12 +479,9 @@ void HypotheticBattle::removeUnit(uint32_t id)
 				toRemove->cloneID = -1;
 			}
 
-			//TODO: cleanup remaining clone links if any
-//			for(auto s : stacks)
-//			{
-//				if(s->cloneID == toRemoveId)
-//					s->cloneID = -1;
-//			}
+			//cleanup remaining clone links if any
+			for(auto unit : getUnitsIf([toRemoveId](const battle::Unit * u) { return u->acquireState()->cloneID == toRemoveId; }))
+				getForUpdate(unit->unitId())->cloneID = -1;
 		}
 
 		ids.erase(toRemoveId);
