@@ -806,11 +806,20 @@ bool HypotheticBattle::HypotheticServerCallback::describeChanges() const
 
 vstd::RNG * HypotheticBattle::HypotheticServerCallback::getRNG()
 {
-	return &rngStub;
+	return owner->externalRng ? owner->externalRng : &rngStub;
 }
 
 bool HypotheticBattle::HypotheticServerCallback::rollCombatAbility(const IBattleInfoCallback &, const battle::Unit &, int percentageChance)
 {
+	if(owner->externalRng)
+	{
+		// GameRandomizer::rollCombatAbility, without its per-army bias
+		if(percentageChance <= 0)
+			return false;
+		if(percentageChance >= 100)
+			return true;
+		return owner->externalRng->nextInt(1, 100) <= percentageChance;
+	}
 	// same averaging the RNG stub does - the hypothetical battle must stay deterministic
 	return percentageChance >= 50;
 }

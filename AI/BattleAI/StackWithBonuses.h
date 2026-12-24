@@ -202,6 +202,13 @@ public:
 		activeUnitId = -1;
 	}
 
+	/// Random rolls of spells played on this model (resistance, random placement): a generator makes them like the
+	/// server does; without one (the default) they take the middle value, as before
+	void setRandomGenerator(vstd::RNG * generator)
+	{
+		externalRng = generator;
+	}
+
 	ServerCallback * getServerCallback();
 	const scripting::Pool & getScriptContextPool() const override;
 
@@ -255,6 +262,7 @@ private:
 
 	int32_t bonusTreeVersion;
 	int32_t activeUnitId;
+	vstd::RNG * externalRng = nullptr;
 	mutable uint32_t nextId;
 
 	std::unique_ptr<HypotheticServerCallback> serverCallback;

@@ -10,6 +10,10 @@
  *   VCMI_DUEL_SEED                    - battle RNG seed (default 1337)
  *   VCMI_DUEL_LOG                     - file to write the log to (default: stdout)
  *   VCMI_DUEL_PREDICT_LOG             - file to append MCTS model-vs-server comparisons to (default: none)
+ *   VCMI_DUEL_SPELLS                  - spells both heroes know, comma separated (e.g. "core:slow,core:lightningBolt");
+ *                                       default none: no spellbook, no hero spells
+ *   VCMI_DUEL_MANA / VCMI_DUEL_POWER / VCMI_DUEL_MASTERY - with spells: mana (default 40), spell power (default 3)
+ *                                       and level of all four magic schools, 0-3 (default 1) of both heroes
  *   (MCTSBattleAI also reads VCMI_MCTS_* variables, see AI/MCTSBattleAI/MCTSBattleAI.h)
  *
  * License: GNU General Public License v2.0 or later
@@ -24,6 +28,9 @@
 #include "lib/callback/AIFactory.h"
 #include "lib/callback/CBattleGameInterface.h"
 #include "lib/battle/BattleAction.h"
+#include "lib/GameLibrary.h"
+#include "lib/mapObjects/CGHeroInstance.h"
+#include "lib/spells/CSpellHandler.h"
 #include "lib/bonuses/Bonus.h"
 #include "lib/battle/CPlayerBattleCallback.h"
 #include "lib/callback/CBattleCallback.h"
@@ -103,6 +110,8 @@ public:
 			{8,"melee"},{9,"shoot"},{10,"catapult"},{11,"unit spell"},{12,"bad morale"},{13,"heal"},{15,"melee+return"},{16,"long weapon"}};
 		const int t = a.actionType.getNum();
 		std::string text = kinds.count(t) ? kinds.at(t) : "action " + std::to_string(t);
+		if(a.spell.hasValue())
+			text += " " + a.spell.toSpell()->getJsonKey();
 		std::string targets;
 		for(const auto & d : a.target)
 			targets += (targets.empty() ? "" : ",") + std::to_string(d.hexValue.toInt());
@@ -173,6 +182,28 @@ TEST_F(AIDuelTest, WholeBattleBetweenTwoAIs)
 		if(value != 0)
 			for(const auto & s : battle()->stacks)
 				s->addNewBonus(std::make_shared<Bonus>(BonusDuration::PERMANENT, type, BonusSource::OTHER, value, BonusSourceID()));
+	}
+
+	const std::string spellList = envOr("VCMI_DUEL_SPELLS", "");
+	if(!spellList.empty())
+	{
+		std::vector<std::string> names;
+		boost::split(names, spellList, boost::is_any_of(","));
+		for(auto * hero : {attackerSideHero, defenderSideHero})
+		{
+			for(const auto & name : names)
+			{
+				const CSpell * spell = nullptr;
+				for(const auto * s : LIBRARY->spellh->getObjects())
+					if(s->getJsonKey() == name)
+						spell = s;
+				ASSERT_NE(spell, nullptr) << "unknown spell " << name;
+				teachSpell(hero, spell->getId());
+			}
+			setMagicMastery(hero, std::stoi(envOr("VCMI_DUEL_MASTERY", "1")));
+			hero->setPrimarySkill(PrimarySkill::SPELL_POWER, std::stoi(envOr("VCMI_DUEL_POWER", "3")), ChangeValueMode::ABSOLUTE);
+			hero->mana = std::stoi(envOr("VCMI_DUEL_MANA", "40"));
+		}
 	}
 
 	*out << "=== VCMI headless AI duel, seed " << seed << ": "
