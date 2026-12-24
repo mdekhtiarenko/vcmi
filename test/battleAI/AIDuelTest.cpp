@@ -245,7 +245,43 @@ TEST_F(AIDuelTest, WholeBattleBetweenTwoAIs)
 			predict << "seed=" << seed << " action=" << actions << " ai_side=" << (side == BattleSide::ATTACKER ? "L" : "R")
 				<< " units_count_diff=" << countDiff << " units_health_diff=" << healthDiff
 				<< " next_pred=" << mcts->lastPrediction.nextActiveUnit << " next_real=" << real.nextActiveUnit
-				<< " next_match=" << (mcts->lastPrediction.nextActiveUnit == real.nextActiveUnit ? 1 : 0) << details << "\n";
+				<< " next_match=" << (mcts->lastPrediction.nextActiveUnit == real.nextActiveUnit ? 1 : 0) << details;
+
+			// distribution of the model's outcomes against the one outcome of the server, per unit whose health changed
+			if(!mcts->lastSamples.empty())
+			{
+				const auto & samples = mcts->lastSamples;
+				int nextHits = 0;
+				for(const auto & smp : samples)
+					nextHits += smp.nextActiveUnit == real.nextActiveUnit ? 1 : 0;
+				predict << " samples=" << samples.size() << " next_p=" << static_cast<double>(nextHits) / samples.size();
+				for(const auto & [id, before] : mcts->lastBefore.units)
+				{
+					if(!real.units.count(id))
+						continue;
+					const int64_t actual = real.units.at(id).second;
+					bool changed = actual != before.second;
+					int64_t lo = std::numeric_limits<int64_t>::max();
+					int64_t hi = std::numeric_limits<int64_t>::min();
+					double sum = 0;
+					int below = 0;
+					int equal = 0;
+					for(const auto & smp : samples)
+					{
+						const int64_t h = smp.units.count(id) ? smp.units.at(id).second : 0;
+						changed = changed || h != before.second;
+						lo = std::min(lo, h);
+						hi = std::max(hi, h);
+						sum += static_cast<double>(h);
+						below += h < actual ? 1 : 0;
+						equal += h == actual ? 1 : 0;
+					}
+					if(changed)
+						predict << " d" << id << ":before=" << before.second << ",real=" << actual << ",lo=" << lo << ",hi=" << hi
+							<< ",mean=" << sum / samples.size() << ",below=" << below << ",eq=" << equal;
+				}
+			}
+			predict << "\n";
 		}
 #endif
 
