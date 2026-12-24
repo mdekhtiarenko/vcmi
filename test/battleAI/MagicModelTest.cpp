@@ -1,0 +1,626 @@
+/*
+ * MagicModelTest.cpp, part of VCMI engine (local experiment, not for upstream)
+ *
+ * Checks how the search model of the battle (BattleAI's HypotheticBattle, as MCTSBattleAI uses it)
+ * handles hero spells, against the real server. Each case starts from the same position, the hero
+ * casts one spell at one mastery, then every unit defends for a few rounds. The model plays the
+ * same sequence first (HypotheticBattle reads through to the live battle, so the model has to run
+ * before the server changes it) and the two are compared after every action: each unit's count,
+ * health, position, turn state, attack, defence, damage, speed, morale, luck, temporary bonuses
+ * and reachable hexes; the obstacles; the turn order; whether the hero may cast again.
+ * Differences are printed; the test fails only when the setup itself breaks.
+ *
+ * Needs the stub data with spell levels and schools: XDG_DATA_HOME=stubdata-magic.
+ *
+ * Env vars:
+ *   VCMI_MAGIC_SPELLS   - comma separated spell identifiers to test (default: every hero combat spell)
+ *   VCMI_MAGIC_ROUNDS   - rounds to play after the cast (default 3)
+ *   VCMI_MAGIC_LEVELS   - masteries to test, e.g. "0,3" (default "0,1,2,3")
+ *   VCMI_MAGIC_MODE     - "eval" (castEval, what BattleAI uses, default) or "cast" (full cast on the model)
+ *   VCMI_DUEL_SEED      - battle RNG seed (default 1)
+ *
+ * License: GNU General Public License v2.0 or later
+ */
+#include "StdInc.h"
+
+#include "../server/battles/BattleTestFixture.h"
+
+#ifdef ENABLE_MCTS_AI
+#include "AI/MCTSBattleAI/MCTSBattleAI.h"
+#include "AI/BattleAI/StackWithBonuses.h"
+#include "lib/callback/AIFactory.h"
+#include "lib/callback/CBattleGameInterface.h"
+#include "lib/callback/CBattleCallback.h"
+#include "lib/callback/IClient.h"
+#include "lib/callback/GameRandomizer.h"
+#include "lib/battle/BattleAction.h"
+#include "lib/battle/CPlayerBattleCallback.h"
+#include "lib/battle/CObstacleInstance.h"
+#include "lib/battle/CUnitState.h"
+#include "lib/bonuses/Bonus.h"
+#include "lib/bonuses/BonusList.h"
+#include "lib/bonuses/BonusSelector.h"
+#include "lib/json/JsonNode.h"
+#include "lib/mapObjects/CGHeroInstance.h"
+#include "lib/networkPacks/PacksForServer.h"
+#include "lib/spells/CSpellHandler.h"
+#include "lib/spells/ISpellMechanics.h"
+#include "lib/GameLibrary.h"
+#include "server/CGameHandler.h"
+#include "server/activities/ActivityProcessor.h"
+#include "server/activities/BattleActivities.h"
+
+namespace test
+{
+
+namespace
+{
+class SilentClient : public IClient
+{
+public:
+	std::optional<BattleAction> makeSurrenderRetreatDecision(PlayerColor, const BattleID &, const BattleStateInfoForRetreat &) override { return std::nullopt; }
+	int sendRequest(const CPackForServer &, PlayerColor, bool) override { return 0; }
+};
+
+std::string envOr(const char * name, const std::string & fallback)
+{
+	const char * value = std::getenv(name);
+	return value && *value ? std::string(value) : fallback;
+}
+
+std::vector<std::string> splitList(const std::string & text)
+{
+	std::vector<std::string> result;
+	std::stringstream ss(text);
+	std::string item;
+	while(std::getline(ss, item, ','))
+		if(!item.empty())
+			result.push_back(item);
+	return result;
+}
+
+using Snapshot = std::map<std::string, std::string>;
+
+/// A step of a spell target: a unit by id, or a hex
+struct TargetStep
+{
+	int32_t unitId = -1;
+	int16_t hex = -1;
+};
+}
+
+class MagicModelTest : public BattleTestFixture
+{
+public:
+	SilentClient client;
+	std::shared_ptr<CBattleCallback> callback;
+	std::shared_ptr<CBattleGameInterface> ai;
+	CMCTSBattleAI * mcts = nullptr;
+	std::vector<std::shared_ptr<CObstacleInstance>> initialObstacles;
+	std::ostream & out = std::cout;
+
+	int cases = 0, casesWithDiffs = 0, casesRejectedByServer = 0, casesWithoutTarget = 0, modelCrashes = 0;
+
+	std::shared_ptr<CPlayerBattleCallback> serverView() const
+	{
+		return callback->getBattle(BattleID(0));
+	}
+
+	/// Mirrored Castle armies, neutral morale and luck so that no turn depends on a roll
+	void resetArmies()
+	{
+		battle()->stacks.clear();
+		battle()->obstacles = initialObstacles;
+		for(auto side : {BattleSide::ATTACKER, BattleSide::DEFENDER})
+		{
+			battle()->getSide(side).castSpellsCount = 0;
+			battle()->getSide(side).usedSpellsHistory.clear();
+		}
+		struct Slot { const char * creature; int y; int count; };
+		const std::vector<Slot> army = {
+			{"core:archer", 2, 20},
+			{"core:griffin", 5, 8},
+			{"core:swordsman", 8, 6},
+			{"core:pikeman", 10, 25},
+		};
+		CStack * first = nullptr;
+		for(const auto & slot : army)
+		{
+			for(auto side : {BattleSide::ATTACKER, BattleSide::DEFENDER})
+			{
+				// as BattleInfo::addUnit does it, but with a garrison slot of its own like a real army has; units added
+				// through BattleInfo::addUnit all share one slot, and then every tie in the turn queue depends on the order units are listed in
+				CStackBasicDescriptor base(creatureByName(slot.creature), slot.count);
+				const uint32_t id = battle()->battleNextUnitId();
+				auto created = std::make_unique<CStack>(&base, battle()->getSidePlayer(side), id, side, SlotID(static_cast<int>(&slot - army.data())));
+				created->initialPosition = BattleHex(side == BattleSide::ATTACKER ? 2 : 14, slot.y);
+				battle()->stacks.push_back(std::move(created));
+				battle()->stacks.back()->localInit(battle());
+				CStack * st = battle()->stacks.back().get();
+				const int morale = st->moraleVal();
+				if(morale != 0)
+					st->addNewBonus(std::make_shared<Bonus>(BonusDuration::PERMANENT, BonusType::MORALE, BonusSource::OTHER, -morale, BonusSourceID()));
+				const int luck = st->luckVal();
+				if(luck != 0)
+					st->addNewBonus(std::make_shared<Bonus>(BonusDuration::PERMANENT, BonusType::LUCK, BonusSource::OTHER, -luck, BonusSourceID()));
+				if(!first && side == BattleSide::ATTACKER)
+					first = st;
+			}
+		}
+		// the first attacking unit in the queue starts: a hero casts only on a turn of its own side
+		std::vector<battle::Units> queue;
+		serverView()->battleGetTurnOrder(queue, 20, 0);
+		const battle::Unit * starter = first;
+		if(!queue.empty())
+			for(const auto * u : queue.front())
+				if(u->unitSide() == BattleSide::ATTACKER)
+				{
+					starter = u;
+					break;
+				}
+		battle()->activeStack = starter->unitId();
+		for(auto * hero : {attackerSideHero, defenderSideHero})
+			hero->mana = 999;
+	}
+
+	static std::string bonusText(const Bonus & b)
+	{
+		std::string text = b.toJsonNode().toCompactString();
+		std::replace_if(text.begin(), text.end(), [](char c) { return c == '\n' || c == '\t'; }, ' ');
+		return text;
+	}
+
+	Snapshot snapshot(const CBattleInfoCallback & cb, const std::set<uint32_t> & knownIds) const
+	{
+		Snapshot s;
+		const auto units = cb.battleGetUnitsIf([](const battle::Unit *) { return true; });
+		for(const auto * u : units)
+		{
+			// units that did not exist before the cast get other ids in the model; name them by what they are
+			const std::string key = knownIds.count(u->unitId())
+				? "unit" + std::to_string(u->unitId())
+				: "new(" + u->creatureId().toEntity(LIBRARY)->getJsonKey() + "," + std::string(u->unitSide() == BattleSide::ATTACKER ? "L" : "R") + ")";
+			auto state = u->acquireState();
+			JsonNode saved = state->save();
+			for(const auto & [field, value] : saved["state"].Struct())
+			{
+				JsonNode v = value;
+				if(v.isStruct())
+					v.Struct().erase("totalCache"); // a cached sum, filled in whenever someone asked for it
+				if(field == "cloneID" && v.isNumber() && v.Integer() >= 0)
+					v = JsonNode(knownIds.count(v.Integer()) ? std::to_string(v.Integer()) : std::string("new"));
+				s[key + ".state." + field] = v.toCompactString();
+			}
+			s[key + ".alive"] = std::to_string(u->alive());
+			s[key + ".count"] = std::to_string(u->getCount());
+			s[key + ".health"] = std::to_string(u->getAvailableHealth());
+			s[key + ".side"] = std::to_string(static_cast<int>(u->unitSide()));
+			s[key + ".owner"] = std::to_string(u->unitOwner().getNum());
+			s[key + ".effectiveOwner"] = std::to_string(cb.battleGetOwner(u).getNum());
+			if(!u->alive())
+				continue;
+			s[key + ".attack"] = std::to_string(u->getAttack(false)) + "/" + std::to_string(u->getAttack(true));
+			s[key + ".defence"] = std::to_string(u->getDefense(false)) + "/" + std::to_string(u->getDefense(true));
+			// the same defence summed straight from the unit's bonuses, without any cache
+			s[key + ".defenceFromBonuses"] = std::to_string(u->getAllBonuses(Selector::typeSubtype(BonusType::PRIMARY_SKILL, BonusSubtypeID(PrimarySkill::DEFENSE)), "")->totalValue());
+			s[key + ".damage"] = std::to_string(u->getMinDamage(false)) + "-" + std::to_string(u->getMaxDamage(false));
+			s[key + ".speed"] = std::to_string(u->getMovementRange(0));
+			s[key + ".initiative"] = std::to_string(u->getInitiative(0));
+			s[key + ".morale"] = std::to_string(u->moraleVal());
+			s[key + ".luck"] = std::to_string(u->luckVal());
+			s[key + ".canMove"] = std::to_string(u->canMove());
+			s[key + ".canShoot"] = std::to_string(cb.battleCanShoot(u));
+			s[key + ".canCast"] = std::to_string(u->canCast());
+			s[key + ".retaliate"] = std::to_string(u->ableToRetaliate());
+			s[key + ".reachable"] = std::to_string(cb.battleGetAvailableHexes(u, true).size());
+
+			std::vector<std::string> bonuses;
+			auto list = u->getBonuses(Selector::all);
+			for(const auto & b : *list)
+				if(b->source == BonusSource::SPELL_EFFECT || b->duration != BonusDuration::PERMANENT)
+					bonuses.push_back(bonusText(*b));
+			std::sort(bonuses.begin(), bonuses.end());
+			std::string joined;
+			for(const auto & b : bonuses)
+				joined += (joined.empty() ? "" : " ") + b;
+			s[key + ".bonuses"] = joined;
+		}
+
+		std::vector<std::string> obstacles;
+		for(const auto & o : cb.battleGetAllObstacles())
+		{
+			std::string text = "type" + std::to_string(static_cast<int>(o->obstacleType)) + "@" + std::to_string(o->pos.toInt());
+			if(const auto * sco = dynamic_cast<const SpellCreatedObstacle *>(o.get()))
+				text += " spell=" + std::to_string(sco->trigger.getNum()) + " turns=" + std::to_string(sco->turnsRemaining)
+					+ " side=" + std::to_string(static_cast<int>(sco->casterSide)) + " hidden=" + std::to_string(sco->hidden)
+					+ " level=" + std::to_string(sco->spellLevel) + " power=" + std::to_string(sco->casterSpellPower);
+			std::string tiles;
+			for(const auto & h : o->getAffectedTiles())
+				tiles += (tiles.empty() ? "" : ",") + std::to_string(h.toInt());
+			obstacles.push_back(text + " tiles=" + tiles);
+		}
+		std::sort(obstacles.begin(), obstacles.end());
+		for(size_t i = 0; i < obstacles.size(); ++i)
+			s["obstacle" + std::to_string(i)] = obstacles[i];
+		s["obstacles"] = std::to_string(obstacles.size());
+
+		std::vector<battle::Units> queue;
+		cb.battleGetTurnOrder(queue, 40, 2);
+		std::string order;
+		for(const auto & turn : queue)
+		{
+			order += "|";
+			for(const auto * u : turn)
+				order += (knownIds.count(u->unitId()) ? std::to_string(u->unitId()) : "new") + " ";
+		}
+		s["turnOrder"] = order;
+		const auto * active = cb.battleActiveUnit();
+		s["active"] = active ? (knownIds.count(active->unitId()) ? std::to_string(active->unitId()) : "new") : "none";
+		s["round"] = std::to_string(cb.battleGetRound());
+		s["heroCastCount"] = std::to_string(cb.battleCastSpells(BattleSide::ATTACKER));
+		s["heroCanCastAgain"] = std::to_string(cb.battleCanCastSpell(attackerSideHero, spells::Mode::HERO) == ESpellCastProblem::OK);
+		return s;
+	}
+
+	/// Unit or hex candidates for one target step, in the order they are tried
+	std::vector<TargetStep> candidates(const CBattleInfoCallback & cb, spells::AimType aim, const CSpell * spell) const
+	{
+		std::vector<TargetStep> result;
+		const bool hostile = spell->isNegative() || spell->isDamage() || spell->isOffensive();
+		const auto units = cb.battleGetUnitsIf([](const battle::Unit * u) { return u->alive() && u->isValidTarget(); });
+		std::vector<const battle::Unit *> preferred;
+		for(int pass = 0; pass < 2; ++pass)
+			for(const char * name : {"core:griffin", "core:swordsman", "core:pikeman", "core:archer"})
+				for(const auto * u : units)
+					if((u->creatureId().toEntity(LIBRARY)->getJsonKey() == name || u->creatureId().toEntity(LIBRARY)->getJsonKey() == std::string(name).substr(5))
+						&& ((u->unitSide() == BattleSide::DEFENDER) == (hostile == (pass == 0))))
+						preferred.push_back(u);
+		for(const auto * u : units)
+			if(!vstd::contains(preferred, u))
+				preferred.push_back(u);
+
+		switch(aim)
+		{
+		case spells::AimType::CREATURE:
+			for(const auto * u : preferred)
+				result.push_back({static_cast<int32_t>(u->unitId()), -1});
+			break;
+		case spells::AimType::LOCATION:
+		{
+			std::vector<BattleHex> empty = {BattleHex(8, 5), BattleHex(8, 4), BattleHex(8, 6), BattleHex(7, 5), BattleHex(9, 5), BattleHex(8, 3), BattleHex(8, 7)};
+			std::vector<BattleHex> occupied;
+			for(const auto * u : preferred)
+				occupied.push_back(u->getPosition());
+			const bool onUnits = spell->isDamage() || spell->isOffensive();
+			for(const auto & h : onUnits ? occupied : empty)
+				result.push_back({-1, h.toInt()});
+			for(const auto & h : onUnits ? empty : occupied)
+				result.push_back({-1, h.toInt()});
+			break;
+		}
+		case spells::AimType::OBSTACLE:
+			for(const auto & o : cb.battleGetAllObstacles())
+				result.push_back({-1, o->pos.toInt()});
+			break;
+		case spells::AimType::NOTHING:
+			result.push_back({});
+			break;
+		}
+		return result;
+	}
+
+	static battle::Target buildTarget(const CBattleInfoCallback & cb, const std::vector<TargetStep> & steps)
+	{
+		battle::Target target;
+		for(const auto & step : steps)
+		{
+			if(step.unitId >= 0)
+				target.emplace_back(cb.battleGetUnitByID(step.unitId));
+			else if(step.hex >= 0)
+				target.emplace_back(BattleHex(step.hex));
+		}
+		return target;
+	}
+
+	/// First target that the server would accept for the spell, tried in the order of candidates
+	std::optional<std::vector<TargetStep>> chooseTarget(const CBattleInfoCallback & cb, const CSpell * spell) const
+	{
+		spells::BattleCast cast(&cb, attackerSideHero, spells::Mode::HERO, spell);
+		auto m = spell->battleMechanics(&cast);
+		const auto aims = m->getTargetTypes();
+		if(aims.empty())
+			return std::vector<TargetStep>{};
+
+		std::vector<std::vector<TargetStep>> partial = {{}};
+		for(const auto aim : aims)
+		{
+			std::vector<std::vector<TargetStep>> next;
+			for(const auto & p : partial)
+				for(const auto & c : candidates(cb, aim, spell))
+				{
+					auto q = p;
+					q.push_back(c);
+					next.push_back(q);
+					if(next.size() > 400)
+						break;
+				}
+			partial = std::move(next);
+		}
+		for(const auto & p : partial)
+			if(m->canBeCastAt(buildTarget(cb, p)))
+				return p;
+		return std::nullopt;
+	}
+
+	/// What the server's defend action does to a unit (scripts/battleAction/defend.lua)
+	static std::vector<Bonus> defendBonuses(const battle::Unit & unit)
+	{
+		auto bonus = [](BonusType type, BonusValueType valueType, int value, BonusSubtypeID subtype)
+		{
+			Bonus b(BonusDuration::STACK_GETS_TURN, type, BonusSource::OTHER, value, BonusSourceID(), subtype);
+			b.valType = valueType;
+			return b;
+		};
+		const int stanceValue = unit.valOfBonuses(BonusType::DEFENSIVE_STANCE);
+		const Bonus stance = bonus(BonusType::PRIMARY_SKILL, BonusValueType::ADDITIVE_VALUE, stanceValue, BonusSubtypeID(PrimarySkill::DEFENSE));
+		const Bonus percent = bonus(BonusType::PRIMARY_SKILL, BonusValueType::PERCENT_TO_ALL, 20, BonusSubtypeID(PrimarySkill::DEFENSE));
+
+		auto defence = unit.getBonuses(Selector::typeSubtype(BonusType::PRIMARY_SKILL, BonusSubtypeID(PrimarySkill::DEFENSE)));
+		BonusList with = *defence;
+		with.push_back(std::make_shared<Bonus>(percent));
+		with.push_back(std::make_shared<Bonus>(stance));
+		const int gained = with.totalValue() - defence->totalValue();
+
+		std::vector<Bonus> result;
+		if(gained == 0)
+			result = {bonus(BonusType::PRIMARY_SKILL, BonusValueType::ADDITIVE_VALUE, 1, BonusSubtypeID(PrimarySkill::DEFENSE)), stance};
+		else
+			result = {percent, stance};
+		result.push_back(bonus(BonusType::UNIT_DEFENDING, BonusValueType::ADDITIVE_VALUE, 0, BonusSubtypeID()));
+		return result;
+	}
+
+	static std::vector<std::string> diff(const Snapshot & server, const Snapshot & model)
+	{
+		std::vector<std::string> lines;
+		for(const auto & [key, value] : server)
+		{
+			auto it = model.find(key);
+			if(it == model.end())
+				lines.push_back(key + ": server=" + value + " model=(missing)");
+			else if(it->second != value)
+				lines.push_back(key + ": server=" + value + " model=" + it->second);
+		}
+		for(const auto & [key, value] : model)
+			if(!server.count(key))
+				lines.push_back(key + ": server=(missing) model=" + value);
+		return lines;
+	}
+
+	/// The hero casts a spell before the test and gets the cast back, so the tested spell still has its turn
+	std::string precast(SpellID spellID, const battle::Target & target)
+	{
+		teachSpell(attackerSideHero, spellID);
+		const bool ok = castAsHero(attackerSideHero, spellID, target);
+		battle()->getSide(BattleSide::ATTACKER).castSpellsCount = 0;
+		battle()->getSide(BattleSide::ATTACKER).usedSpellsHistory.clear();
+		attackerSideHero->mana = 999;
+		return std::string(" pre:") + spellID.toEntity(LIBRARY)->getJsonKey() + (ok ? "" : "(rejected)");
+	}
+
+	/// Takes health away from a unit as if it had been hit
+	void hurt(uint32_t id, int64_t amount)
+	{
+		auto state = battle()->battleGetUnitByID(id)->acquireState();
+		int64_t taken = amount;
+		state->damage(taken);
+		battle()->updateUnit(id, state->save(), -taken);
+	}
+
+	/// Some spells need something to work on: a spell effect to remove, a dead unit, an obstacle
+	std::string prepare(const CSpell * spell)
+	{
+		const std::string key = spell->getJsonKey();
+		std::string done;
+		if(key == "core:dispel" || key == "core:cure")
+		{
+			// as if spells cast earlier were still working: weakness on our griffins, bless on their griffins
+			// (the hero itself may not cast a bad spell on its own unit or a good one on an enemy)
+			Bonus weak(BonusDuration::N_TURNS, BonusType::PRIMARY_SKILL, BonusSource::SPELL_EFFECT, -3, BonusSourceID(SpellID(SpellID::WEAKNESS)), BonusSubtypeID(PrimarySkill::ATTACK));
+			weak.turnsRemain = 3;
+			battle()->addUnitBonus(2, {weak});
+			Bonus blessed(BonusDuration::N_TURNS, BonusType::ALWAYS_MAXIMUM_DAMAGE, BonusSource::SPELL_EFFECT, 0, BonusSourceID(SpellID(SpellID::BLESS)));
+			blessed.turnsRemain = 3;
+			battle()->addUnitBonus(3, {blessed});
+			done += " pre:weakness-on-unit2,bless-on-unit3";
+		}
+		else if(key == "core:resurrection" || key == "core:animateDead" || key == "core:sacrifice"
+			|| key == "vcmi-test:testAreaResurrection" || key == "vcmi-test:testMassResurrection")
+		{
+			// our griffins die and our swordsmen lose half of their health
+			hurt(2, battle()->battleGetUnitByID(2)->getAvailableHealth());
+			hurt(4, battle()->battleGetUnitByID(4)->getAvailableHealth() / 2);
+			done += " pre:griffins-dead,swordsmen-half";
+		}
+		else if(key == "core:removeObstacle")
+			done += precast(SpellID::FORCE_FIELD, battle::Target{battle::Destination(BattleHex(93))});
+		return done;
+	}
+
+	void runCase(const CSpell * spell, int mastery, int rounds, bool fullCast)
+	{
+		resetArmies();
+		setMagicMastery(attackerSideHero, mastery);
+		const std::string prepared = prepare(spell);
+		teachSpell(attackerSideHero, spell->getId());
+		++cases;
+		const std::string label = "CASE spell=" + spell->getJsonKey() + " level=" + std::to_string(spell->getLevel()) + " mastery=" + std::to_string(mastery) + prepared;
+
+		std::set<uint32_t> knownIds;
+		for(const auto & st : battle()->stacks)
+			knownIds.insert(st->unitId());
+
+		auto view = serverView();
+		const auto targetSteps = chooseTarget(*view, spell);
+		if(!targetSteps)
+		{
+			++casesWithoutTarget;
+			out << label << " no-target" << std::endl;
+			return;
+		}
+		std::string targetText;
+		for(const auto & t : *targetSteps)
+			targetText += t.unitId >= 0 ? " unit" + std::to_string(t.unitId) : (t.hex >= 0 ? " hex" + std::to_string(t.hex) : " none");
+
+		// the model plays everything first: it reads through to the live battle
+		std::vector<Snapshot> modelSnaps;
+		std::string modelError;
+		try
+		{
+			auto hb = mcts->modelBattle(BattleID(0));
+			spells::BattleCast cast(hb.get(), attackerSideHero, spells::Mode::HERO, spell);
+			if(fullCast)
+				cast.cast(hb->getServerCallback(), buildTarget(*hb, *targetSteps));
+			else
+				cast.castEval(hb->getServerCallback(), buildTarget(*hb, *targetSteps));
+			modelSnaps.push_back(snapshot(*hb, knownIds));
+			// HypotheticBattle::nextRound does not advance the round number, so the rounds are counted here
+			int roundsPassed = 0;
+			for(int step = 0; step < 200 && !hb->battleIsFinished(); ++step)
+			{
+				const auto * active = hb->battleActiveUnit();
+				if(!active || roundsPassed >= rounds)
+					break;
+				const uint32_t id = active->unitId();
+				const BattleSide side = active->unitSide();
+				hb->addUnitBonus(id, defendBonuses(*active));
+				hb->getForUpdate(id)->setTurnStatus(battle::UnitTurnStatus::DEFENDED);
+				std::vector<battle::Units> queue;
+				hb->battleGetTurnOrder(queue, 1, 0, 0, side);
+				if(!queue.empty() && queue.front().empty())
+					++roundsPassed;
+				CMCTSBattleAI::modelFinishTurn(hb, side);
+				if(roundsPassed >= rounds)
+					break;
+				modelSnaps.push_back(snapshot(*hb, knownIds));
+			}
+		}
+		catch(const std::exception & e)
+		{
+			modelError = e.what();
+			++modelCrashes;
+		}
+
+		// then the server
+		std::vector<Snapshot> serverSnaps;
+		const bool accepted = castAsHero(attackerSideHero, spell->getId(), buildTarget(*view, *targetSteps));
+		if(!accepted)
+			++casesRejectedByServer;
+		serverSnaps.push_back(snapshot(*view, knownIds));
+		const int startRound = view->battleGetRound();
+		for(size_t step = 1; step < 200; ++step)
+		{
+			if(!battleOngoing())
+				break;
+			const auto * active = battle()->battleActiveUnit();
+			if(!active)
+				break;
+			if(!act(BattleAction::makeDefend(active)))
+				break;
+			if(!battleOngoing() || view->battleGetRound() >= startRound + rounds)
+				break;
+			serverSnaps.push_back(snapshot(*view, knownIds));
+		}
+
+		out << label << " target" << targetText << " server=" << (accepted ? "accepted" : "REJECTED")
+			<< " model_steps=" << modelSnaps.size() << " server_steps=" << serverSnaps.size();
+		if(!modelError.empty())
+			out << " MODEL_EXCEPTION=" << modelError;
+		out << std::endl;
+
+		bool anyDiff = !modelError.empty() || !accepted;
+		const size_t steps = std::min(modelSnaps.size(), serverSnaps.size());
+		for(size_t i = 0; i < steps; ++i)
+		{
+			const auto lines = diff(serverSnaps[i], modelSnaps[i]);
+			if(lines.empty())
+				continue;
+			anyDiff = true;
+			out << "  step " << i << (i == 0 ? " (after cast)" : "") << ": " << lines.size() << " differences" << std::endl;
+			int shown = 0;
+			for(const auto & l : lines)
+				if(shown++ < 25)
+					out << "    " << l << std::endl;
+			if(serverSnaps[i].at("active") != modelSnaps[i].at("active"))
+			{
+				out << "  turn order diverged, stopping" << std::endl;
+				break;
+			}
+		}
+		if(modelSnaps.size() != serverSnaps.size())
+		{
+			anyDiff = true;
+			out << "  step count differs: model " << modelSnaps.size() << " server " << serverSnaps.size() << std::endl;
+		}
+		if(anyDiff)
+			++casesWithDiffs;
+		else
+			out << "  identical" << std::endl;
+	}
+
+	bool battleOngoing() const { return !gameState()->currentBattles.empty(); }
+};
+
+TEST_F(MagicModelTest, HeroSpellsOnServerAndInModel)
+{
+	startGame();
+	gameHandler->randomizer->setSeed(std::stoi(envOr("VCMI_DUEL_SEED", "1")));
+	startBattle();
+	initialObstacles = battle()->obstacles;
+	battle()->stacks.clear();
+	for(auto side : {BattleSide::ATTACKER, BattleSide::DEFENDER})
+		addStack(side, creatureByName("core:pikeman"), BattleHex(side == BattleSide::ATTACKER ? 2 : 14, 10), 25);
+
+	callback = std::make_shared<CBattleCallback>(battle()->sideToPlayer(BattleSide::ATTACKER), &client);
+	callback->onBattleStarted(battle());
+	ai = AIFactory::createBattleAI("MCTSBattleAI");
+	ai->initBattleInterface(gameHandler, callback);
+	ai->battleStart(BattleID(0), attackerSideHero, defenderSideHero, int3(4, 4, 0), attackerSideHero, defenderSideHero, BattleSide::ATTACKER, false);
+	mcts = dynamic_cast<CMCTSBattleAI *>(ai.get());
+	ASSERT_NE(mcts, nullptr);
+	gameHandler->activities->addActivity(std::make_shared<BattleActivity>(gameHandler.get(), battle()));
+	beginCombat();
+
+	attackerSideHero->setPrimarySkill(PrimarySkill::SPELL_POWER, 5, ChangeValueMode::ABSOLUTE);
+	// the hero's attack and defence reach its units through the bonus tree; they show whether a new unit is part of the army
+	attackerSideHero->setPrimarySkill(PrimarySkill::ATTACK, 3, ChangeValueMode::ABSOLUTE);
+	attackerSideHero->setPrimarySkill(PrimarySkill::DEFENSE, 2, ChangeValueMode::ABSOLUTE);
+
+	const int rounds = std::stoi(envOr("VCMI_MAGIC_ROUNDS", "3"));
+	const bool fullCast = envOr("VCMI_MAGIC_MODE", "eval") == "cast";
+	std::vector<int> masteries;
+	for(const auto & m : splitList(envOr("VCMI_MAGIC_LEVELS", "0,1,2,3")))
+		masteries.push_back(std::stoi(m));
+
+	std::vector<const CSpell *> spells;
+	const auto wanted = splitList(envOr("VCMI_MAGIC_SPELLS", ""));
+	for(const auto & spell : LIBRARY->spellh->getObjects())
+	{
+		if(!spell->isCombat() || spell->isCreatureAbility() || spell->isSpecial())
+			continue;
+		if(!wanted.empty() && !vstd::contains(wanted, spell->getJsonKey()))
+			continue;
+		spells.push_back(spell);
+	}
+	out << "SPELLS " << spells.size() << std::endl;
+
+	for(const auto * spell : spells)
+		for(int mastery : masteries)
+			runCase(spell, mastery, rounds, fullCast);
+
+	out << "SUMMARY cases=" << cases << " with_differences=" << casesWithDiffs << " server_rejected=" << casesRejectedByServer
+		<< " no_target=" << casesWithoutTarget << " model_exceptions=" << modelCrashes << std::endl;
+}
+
+}
+#endif

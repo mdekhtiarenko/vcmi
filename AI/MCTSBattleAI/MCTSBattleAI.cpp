@@ -517,6 +517,16 @@ double CMCTSBattleAI::armyValue(const CBattleInfoCallback & battle, BattleSide a
 	return value;
 }
 
+std::shared_ptr<HypotheticBattle> CMCTSBattleAI::modelBattle(const BattleID & battleID) const
+{
+	return std::make_shared<HypotheticBattle>(env.get(), cb->getBattle(battleID));
+}
+
+void CMCTSBattleAI::modelFinishTurn(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved)
+{
+	finishTurnOnce(hb, sideThatMoved);
+}
+
 std::vector<MCTSAction> CMCTSBattleAI::currentActions(const BattleID & battleID, const CStack * stack) const
 {
 	auto hb = std::make_shared<HypotheticBattle>(env.get(), cb->getBattle(battleID));
