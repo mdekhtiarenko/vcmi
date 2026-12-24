@@ -159,6 +159,9 @@ public:
 	std::vector<MCTSPrediction> sampleOutcomes(const BattleID & battleID, const MCTSAction & action, int samples, uint64_t seed) const;
 	/// damage range of one strike as the search model computes it, from the current battle (for tests)
 	DamageEstimation modelDamageRange(const BattleID & battleID, uint32_t attackerId, uint32_t defenderId, bool ranged) const;
+	/// Test helpers: the search model built on the current battle state, and the end of a turn in it
+	std::shared_ptr<HypotheticBattle> modelBattle(const BattleID & battleID) const;
+	static void modelFinishTurn(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved);
 	BattleAction toBattleAction(const BattleID & battleID, const CStack * stack, const MCTSAction & action) const;
 
 private:
