@@ -1195,9 +1195,8 @@ bool performAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & acti
 		hb->getForUpdate(action.unitId)->setTurnStatus(battle::UnitTurnStatus::ACTED);
 		break;
 	case MCTSAction::Kind::DEFEND:
-		hb->getForUpdate(action.unitId)->setTurnStatus(battle::UnitTurnStatus::DEFENDED);
-		// defend.lua: the obstacle under the unit triggers
-		hb->triggerObstaclesUnder(action.unitId);
+		// defend.lua: +20% defence until the next turn, then the obstacle under the unit triggers
+		hb->defendUnit(action.unitId);
 		break;
 	case MCTSAction::Kind::WAIT:
 		// wait.lua: the unit acts again at the end of the round, and the obstacle under it triggers
