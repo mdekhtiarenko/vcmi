@@ -252,6 +252,7 @@ if(ENABLE_BATTLE_AI)
 		battleAI/EnemyHeroVisibilityTest.cpp
 		battleAI/MCTSStateValueTest.cpp
 		battleAI/WarMachineModelTest.cpp
+		battleAI/MCTSActionsTest.cpp
 	)
 endif()
 
