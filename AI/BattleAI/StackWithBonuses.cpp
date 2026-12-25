@@ -17,6 +17,7 @@
 #include "../../lib/GameLibrary.h"
 #include "../../lib/IGameSettings.h"
 #include "../../lib/CStack.h"
+#include "../../lib/bonuses/Limiters.h"
 #include "../../lib/mapObjects/CGHeroInstance.h"
 #include "../../lib/gameState/GameStatePackVisitor.h"
 #include "../../lib/networkPacks/PacksForClient.h"
@@ -152,6 +153,33 @@ TConstBonusListPtr StackWithBonuses::getAllBonuses(const CSelector & selector, c
 	{
 		return !vstd::contains(bonusesToRemove, b);
 	});
+
+	// A battle bonus that holds only on some hexes (the moat's defence penalty, UNIT_ON_HEXES) follows where the
+	// unit stands in the model, not where the live unit stands that the other bonuses come from
+	const auto * liveUnit = dynamic_cast<const battle::Unit *>(origBearer);
+	const auto * battleNode = dynamic_cast<const CBonusSystemNode *>(owner->getBonusBearer());
+	if(liveUnit && battleNode && liveUnit->getPosition() != getPosition())
+	{
+		auto standsOn = [](const BattleHexArray & applicable, const BattleHexArray & hexes)
+		{
+			return std::ranges::any_of(hexes, [&applicable](const BattleHex & hex) { return applicable.contains(hex); });
+		};
+		const BattleHexArray liveHexes = liveUnit->getPosition().isValid() ? liveUnit->getHexes() : BattleHexArray();
+		const BattleHexArray modelHexes = getPosition().isValid() ? getHexes() : BattleHexArray();
+
+		for(const auto & bonus : battleNode->getExportedBonusList())
+		{
+			const auto limiter = std::dynamic_pointer_cast<const UnitOnHexLimiter>(bonus->limiter);
+			if(!limiter || !selector(bonus.get()))
+				continue;
+			const bool liveOn = standsOn(limiter->applicableHexes, liveHexes);
+			const bool modelOn = standsOn(limiter->applicableHexes, modelHexes);
+			if(liveOn && !modelOn)
+				ret->remove_if([&limiter](const Bonus * b) { return b->limiter == limiter; });
+			else if(!liveOn && modelOn)
+				ret->push_back(bonus);
+		}
+	}
 
 
 	for(const Bonus & bonus : bonusesToUpdate)
@@ -467,6 +495,8 @@ void HypotheticBattle::moveUnit(uint32_t id, const BattleHex & destination)
 {
 	std::shared_ptr<StackWithBonuses> changed = getForUpdate(id);
 	changed->position = destination;
+	// bonuses bound to hexes change with the position: the unit's bonus cache must not keep the old values
+	changed->treeVersionLocal++;
 }
 
 void HypotheticBattle::updateUnit(uint32_t id, const JsonNode & data, int64_t healthDelta)
