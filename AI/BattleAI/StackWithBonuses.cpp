@@ -13,10 +13,16 @@
 #include <vcmi/events/EventBus.h>
 
 #include "../../lib/battle/BattleLayout.h"
+#include "../../lib/battle/actions/AutomaticActions.h"
+#include "../../lib/bonuses/BonusSelector.h"
+#include "../../lib/spells/CSpellHandler.h"
+#include "../../lib/spells/ISpellMechanics.h"
 #include "../../lib/battle/CObstacleInstance.h"
+#include "../../lib/entities/building/TownFortifications.h"
 #include "../../lib/GameLibrary.h"
 #include "../../lib/IGameSettings.h"
 #include "../../lib/CStack.h"
+#include "../../lib/bonuses/Limiters.h"
 #include "../../lib/mapObjects/CGHeroInstance.h"
 #include "../../lib/gameState/GameStatePackVisitor.h"
 #include "../../lib/networkPacks/PacksForClient.h"
@@ -152,6 +158,33 @@ TConstBonusListPtr StackWithBonuses::getAllBonuses(const CSelector & selector, c
 	{
 		return !vstd::contains(bonusesToRemove, b);
 	});
+
+	// A battle bonus that holds only on some hexes (the moat's defence penalty, UNIT_ON_HEXES) follows where the
+	// unit stands in the model, not where the live unit stands that the other bonuses come from
+	const auto * liveUnit = dynamic_cast<const battle::Unit *>(origBearer);
+	const auto * battleNode = dynamic_cast<const CBonusSystemNode *>(owner->getBonusBearer());
+	if(liveUnit && battleNode && liveUnit->getPosition() != getPosition())
+	{
+		auto standsOn = [](const BattleHexArray & applicable, const BattleHexArray & hexes)
+		{
+			return std::ranges::any_of(hexes, [&applicable](const BattleHex & hex) { return applicable.contains(hex); });
+		};
+		const BattleHexArray liveHexes = liveUnit->getPosition().isValid() ? liveUnit->getHexes() : BattleHexArray();
+		const BattleHexArray modelHexes = getPosition().isValid() ? getHexes() : BattleHexArray();
+
+		for(const auto & bonus : battleNode->getExportedBonusList())
+		{
+			const auto limiter = std::dynamic_pointer_cast<const UnitOnHexLimiter>(bonus->limiter);
+			if(!limiter || !selector(bonus.get()))
+				continue;
+			const bool liveOn = standsOn(limiter->applicableHexes, liveHexes);
+			const bool modelOn = standsOn(limiter->applicableHexes, modelHexes);
+			if(liveOn && !modelOn)
+				ret->remove_if([&limiter](const Bonus * b) { return b->limiter == limiter; });
+			else if(!liveOn && modelOn)
+				ret->push_back(bonus);
+		}
+	}
 
 
 	for(const Bonus & bonus : bonusesToUpdate)
@@ -321,8 +354,123 @@ HypotheticBattle::HypotheticBattle(const Environment * ENV, Subject realBattle)
 
 bool HypotheticBattle::unitHasAmmoCart(const battle::Unit * unit) const
 {
-	//FIXME: check ammocart alive state here
+	// as CStack::unitHasAmmoCart: the first ammo cart of the unit's owner decides, alive or dead
+	for(const auto * other : getUnitsIf([](const battle::Unit *) { return true; }))
+	{
+		if(battleMatchOwner(other, unit, true) && other->isAmmoCart())
+			return other->alive();
+	}
+
+	// ammo cart works during creature bank battle while not on battlefield
+	const auto * ownerHero = battleGetOwnerHero(unit);
+	if(ownerHero && ownerHero->artifactsWorn.find(ArtifactPosition::MACH2) != ownerHero->artifactsWorn.end())
+		return ownerHero->artifactsWorn.at(ArtifactPosition::MACH2).getArt()->getTypeId() == ArtifactID::AMMO_CART;
 	return false;
+}
+
+bool HypotheticBattle::knowsManualControl(const battle::Unit & unit, CreatureID machine, vstd::RNG * rng) const
+{
+	const BattleSide viewSide = battleGetMySide();
+	if(viewSide != BattleSide::ALL_KNOWING && viewSide != unit.unitSide())
+		return false;
+
+	const auto * hero = battleGetOwnerHero(&unit);
+	if(!hero)
+		return false;
+
+	// as GameRandomizer::rollCombatAbility
+	const int chance = hero->valOfBonuses(BonusType::MANUAL_CONTROL, BonusSubtypeID(machine));
+	if(chance <= 0)
+		return false;
+	if(chance >= 100)
+		return true;
+	return rng ? rng->nextInt(99) < chance : chance >= 50;
+}
+
+std::optional<BattleAction> HypotheticBattle::automaticWarMachineAction(const battle::Unit & unit, vstd::RNG * rng) const
+{
+	return AutomaticActions::chooseWarMachineAction(*this, unit, [this, rng](const battle::Unit & machine, CreatureID creature)
+	{
+		return knowsManualControl(machine, creature, rng);
+	});
+}
+
+namespace
+{
+/// The spell that the unit's ability of this type casts, as unitAction.lua's getTriggerSpell takes it from the bonus subtype
+const CSpell * abilitySpell(const battle::Unit & unit, BonusType ability)
+{
+	const auto bonus = unit.getBonus(Selector::type()(ability));
+	if(!bonus)
+		return nullptr;
+	return bonus->subtype.as<SpellID>().toSpell();
+}
+}
+
+bool HypotheticBattle::applyFirstAid(uint32_t healerId, std::optional<uint32_t> healedId)
+{
+	const auto * healer = battleGetUnitByID(healerId);
+	if(!healer)
+		return false;
+	const CSpell * spell = abilitySpell(*healer, BonusType::HEALER);
+	if(!spell)
+		return false;
+
+	// heal.lua canHeal: a unit of the healer's side that the spell would affect, never an immune one
+	auto canHeal = [&](const battle::Unit * healed)
+	{
+		if(healed->unitSide() != healer->unitSide())
+			return false;
+		const spells::BattleCast check(this, healer, spells::Mode::SPELL_LIKE_ATTACK, spell);
+		const auto mechanics = spell->battleMechanics(&check);
+		const spells::Target target = {battle::Destination(healed, healed->getPosition())};
+		return mechanics->canBeCastAt(target) && mechanics->isReceptive(healed);
+	};
+
+	const battle::Unit * healed = nullptr;
+	if(healedId)
+	{
+		healed = battleGetUnitByID(*healedId);
+		if(!healed || !canHeal(healed))
+			return false;
+	}
+	else
+	{
+		// heal.lua findMostWounded: the first unit that lost the most health of its top creature
+		int64_t mostLost = 0;
+		for(const auto * unit : getUnitsIf([](const battle::Unit * u) { return u->alive(); }))
+		{
+			const int64_t lost = static_cast<int64_t>(unit->getMaxHealth()) - unit->getFirstHPleft();
+			if(lost > mostLost && canHeal(unit))
+			{
+				mostLost = lost;
+				healed = unit;
+			}
+		}
+		if(!healed)
+			return false;
+	}
+
+	spells::BattleCast cast(this, healer, spells::Mode::SPELL_LIKE_ATTACK, spell);
+	cast.setSpellLevel(0);
+	cast.cast(getServerCallback(), {battle::Destination(healed, healed->getPosition())});
+	return true;
+}
+
+bool HypotheticBattle::applyCatapultShot(uint32_t catapultId)
+{
+	const auto * catapult = battleGetUnitByID(catapultId);
+	if(!catapult || getAttackableWallParts().empty())
+		return false;
+	const auto ability = catapult->getBonus(Selector::type()(BonusType::CATAPULT));
+	const CSpell * spell = abilitySpell(*catapult, BonusType::CATAPULT);
+	if(!ability || !spell)
+		return false;
+
+	spells::BattleCast cast(this, catapult, spells::Mode::SPELL_LIKE_ATTACK, spell);
+	cast.setSpellLevel(catapult->valOfBonuses(BonusType::CATAPULT_EXTRA_SHOTS, ability->subtype));
+	cast.cast(getServerCallback(), {});
+	return true;
 }
 
 PlayerColor HypotheticBattle::unitEffectiveOwner(const battle::Unit * unit) const
@@ -467,6 +615,8 @@ void HypotheticBattle::moveUnit(uint32_t id, const BattleHex & destination)
 {
 	std::shared_ptr<StackWithBonuses> changed = getForUpdate(id);
 	changed->position = destination;
+	// bonuses bound to hexes change with the position: the unit's bonus cache must not keep the old values
+	changed->treeVersionLocal++;
 }
 
 void HypotheticBattle::updateUnit(uint32_t id, const JsonNode & data, int64_t healthDelta)
@@ -541,6 +691,51 @@ EWallState HypotheticBattle::getWallState(EWallPart partOfWall) const
 void HypotheticBattle::setWallState(EWallPart partOfWall, EWallState state)
 {
 	wallStates[partOfWall] = state;
+}
+
+EGateState HypotheticBattle::getGateState() const
+{
+	return gateState.value_or(BattleProxy::getGateState());
+}
+
+void HypotheticBattle::setGateState(EGateState state)
+{
+	gateState = state;
+}
+
+void HypotheticBattle::updateGateState()
+{
+	// BattleProcessor::checkBattleStateChanges: only a town with walls has a gate that moves
+	if(battleGetFortifications().wallsHealth <= 0)
+		return;
+
+	// BattleProcessor::updateGateState
+	const bool hasForceFieldOnBridge = !battleGetAllObstaclesOnPos(BattleHex(BattleHex::GATE_BRIDGE), true).empty();
+	const bool hasStackAtGateInner = battleGetUnitByPos(BattleHex(BattleHex::GATE_INNER), false) != nullptr;
+	const bool hasStackAtGateOuter = battleGetUnitByPos(BattleHex(BattleHex::GATE_OUTER), false) != nullptr;
+	const bool hasStackAtGateBridge = battleGetUnitByPos(BattleHex(BattleHex::GATE_BRIDGE), false) != nullptr;
+	const bool hasWideMoat = vstd::contains_if(battleGetAllObstaclesOnPos(BattleHex(BattleHex::GATE_BRIDGE), false), [](const std::shared_ptr<const CObstacleInstance> & obst)
+	{
+		return obst->obstacleType == CObstacleInstance::MOAT;
+	});
+
+	EGateState state = getGateState();
+	if(battleGetWallState(EWallPart::GATE) == EWallState::DESTROYED)
+		state = EGateState::DESTROYED;
+	else if(state == EGateState::OPENED)
+	{
+		const bool hasStackOnLongBridge = hasStackAtGateBridge && hasWideMoat;
+		const bool gateCanClose = !hasStackAtGateInner && !hasStackAtGateOuter && !hasStackOnLongBridge;
+		state = gateCanClose ? EGateState::CLOSED : EGateState::OPENED;
+	}
+	else // CLOSED or BLOCKED
+	{
+		const bool gateBlocked = hasForceFieldOnBridge || hasStackAtGateBridge;
+		state = gateBlocked ? EGateState::BLOCKED : EGateState::CLOSED;
+	}
+
+	if(state != getGateState())
+		gateState = state;
 }
 
 IBattleInfo::ObstacleCList HypotheticBattle::getAllObstacles() const
@@ -629,8 +824,27 @@ bool HypotheticBattle::moveUnitAlongPath(uint32_t id, const BattleHex & destinat
 	}
 	bool movementSuccess = true;
 
+	// BattleActionProcessor::moveStack: a defender may use the gate while it is neither destroyed nor blocked
+	EGateState gate = getGateState();
+	const bool canUseGate = battleGetFortifications().wallsHealth > 0 && unit->controllingSide() == BattleSide::DEFENDER
+		&& gate != EGateState::DESTROYED && gate != EGateState::BLOCKED;
+
+	const bool hasWideMoat = vstd::contains_if(battleGetAllObstaclesOnPos(BattleHex(BattleHex::GATE_BRIDGE), false), [](const std::shared_ptr<const CObstacleInstance> & obst)
+	{
+		return obst->obstacleType == CObstacleInstance::MOAT;
+	});
+
+	auto isGateDrawbridgeHex = [hasWideMoat](const BattleHex & hex)
+	{
+		return (hasWideMoat && hex == BattleHex::GATE_BRIDGE) || hex == BattleHex::GATE_OUTER || hex == BattleHex::GATE_INNER;
+	};
+
 	if(unit->hasBonusOfType(BonusType::FLYING))
 	{
+		// a flying defender that lands in the gate opens it
+		const BattleHex otherHex = unit->doubleWide() ? unit->occupiedHex(dest) : BattleHex();
+		if(canUseGate && gate != EGateState::OPENED && (isGateDrawbridgeHex(dest) || (otherHex.isValid() && isGateDrawbridgeHex(otherHex))))
+			setGateState(EGateState::OPENED);
 		moveUnit(id, dest);
 	}
 	else
@@ -639,6 +853,50 @@ bool HypotheticBattle::moveUnitAlongPath(uint32_t id, const BattleHex & destinat
 		const int tilesToMove = std::max<int>(static_cast<int>(path.size()) - range, 0);
 		int movementsLeft = static_cast<int>(path.size()) - 1;
 		path.insert(start);
+
+		// where on the way the gate opens and where it may close again, as the server finds them
+		BattleHex openGateAtHex;
+		BattleHex gateMayCloseAtHex;
+		if(canUseGate)
+		{
+			for(int i = static_cast<int>(path.size()) - 1; i >= 0; i--)
+			{
+				auto needOpenGates = [hasWideMoat, i, &path](const BattleHex & hex)
+				{
+					if(hasWideMoat && hex == BattleHex::GATE_BRIDGE)
+						return true;
+					if(hex == BattleHex::GATE_BRIDGE && i - 1 >= 0 && path[i - 1] == BattleHex::GATE_OUTER)
+						return true;
+					return hex == BattleHex::GATE_OUTER || hex == BattleHex::GATE_INNER;
+				};
+
+				const BattleHex hex = path[i];
+				if(!openGateAtHex.isValid() && gate != EGateState::OPENED)
+				{
+					if(needOpenGates(hex) || needOpenGates(unit->occupiedHex(hex)))
+						openGateAtHex = i + 1 < static_cast<int>(path.size()) ? path[i + 1] : start;
+
+					// the gate may open and then close during the move, but not the other way around
+					if(openGateAtHex.isValid())
+						gate = EGateState::OPENED;
+				}
+
+				if(!gateMayCloseAtHex.isValid() && gate != EGateState::CLOSED)
+				{
+					if(hex == BattleHex::GATE_INNER && i - 1 >= 0 && path[i - 1] != BattleHex::GATE_OUTER)
+						gateMayCloseAtHex = path[i - 1];
+					if(hasWideMoat)
+					{
+						if(hex == BattleHex::GATE_BRIDGE && i - 1 >= 0 && path[i - 1] != BattleHex::GATE_OUTER)
+							gateMayCloseAtHex = path[i - 1];
+						else if(hex == BattleHex::GATE_OUTER && i - 1 >= 0 && path[i - 1] != BattleHex::GATE_INNER && path[i - 1] != BattleHex::GATE_BRIDGE)
+							gateMayCloseAtHex = path[i - 1];
+					}
+					else if(hex == BattleHex::GATE_OUTER && i - 1 >= 0 && path[i - 1] != BattleHex::GATE_INNER)
+						gateMayCloseAtHex = path[i - 1];
+				}
+			}
+		}
 
 		// the obstacles that this model sees: our side's view, with what the model changed
 		auto obstacleOn = [this](const BattleHex & hex)
@@ -650,19 +908,28 @@ bool HypotheticBattle::moveUnitAlongPath(uint32_t id, const BattleHex & destinat
 		{
 			if(movementsLeft < tilesToMove)
 				break;
-			BattleHex reached;
-			for(bool obstacleHit = false; !obstacleHit && movementsLeft >= tilesToMove; --movementsLeft)
+			bool gateStateChanging = false;
+			// the gate opens before the first step when the unit stands right in front of it
+			if(openGateAtHex.isValid() && openGateAtHex == start)
+				gateStateChanging = true;
+			else
 			{
-				const BattleHex hex = path[movementsLeft];
-				reached = hex;
-				// a walk onto something ends this part of the movement, and that obstacle is checked
-				if(obstacleOn(hex) || (unit->doubleWide() && obstacleOn(unit->occupiedHex(hex))))
-					obstacleHit = true;
-				if(!obstacleHit)
-					passed.insert(hex);
+				BattleHex reached;
+				for(bool obstacleHit = false; !obstacleHit && !gateStateChanging && movementsLeft >= tilesToMove; --movementsLeft)
+				{
+					const BattleHex hex = path[movementsLeft];
+					reached = hex;
+					if((openGateAtHex.isValid() && openGateAtHex == hex) || (gateMayCloseAtHex.isValid() && gateMayCloseAtHex == hex))
+						gateStateChanging = true;
+					// a walk onto something ends this part of the movement, and that obstacle is checked
+					if(obstacleOn(hex) || (unit->doubleWide() && obstacleOn(unit->occupiedHex(hex))))
+						obstacleHit = true;
+					if(!obstacleHit)
+						passed.insert(hex);
+				}
+				if(reached.isValid())
+					moveUnit(id, reached);
 			}
-			if(reached.isValid())
-				moveUnit(id, reached);
 
 			// the destination is handled below, as on the server
 			if(unit->getPosition() == dest)
@@ -673,6 +940,21 @@ bool HypotheticBattle::moveUnitAlongPath(uint32_t id, const BattleHex & destinat
 				passed.insert(unit->getPosition());
 				if(unit->doubleWide())
 					passed.insert(unit->occupiedHex());
+			}
+			if(gateStateChanging)
+			{
+				if(unit->getPosition() == openGateAtHex)
+				{
+					openGateAtHex = BattleHex();
+					// only a unit that is still alive opens the gate
+					if(unit->alive())
+						setGateState(EGateState::OPENED);
+				}
+				else if(unit->getPosition() == gateMayCloseAtHex)
+				{
+					gateMayCloseAtHex = BattleHex();
+					updateGateState();
+				}
 			}
 		}
 	}

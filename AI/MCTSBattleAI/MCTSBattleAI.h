@@ -64,7 +64,7 @@ class Unit;
 /// One action of the reduced action set, stored as a description so that it can be replayed on a fresh state
 struct MCTSAction
 {
-	enum class Kind : uint8_t { ATTACK, MOVE, DEFEND, HERO_SPELL, WAIT };
+	enum class Kind : uint8_t { ATTACK, MOVE, DEFEND, HERO_SPELL, WAIT, HEAL, CATAPULT };
 
 	Kind kind = Kind::DEFEND;
 	uint32_t unitId = 0;
@@ -73,6 +73,8 @@ struct MCTSAction
 	BattleHex from = BattleHex::INVALID; // melee: hex to attack from; move: destination
 	BattleHex defenderPos = BattleHex::INVALID;
 	int distance = 0; // movement distance for melee attacks, as PotentialTargets computes it
+	// HEAL: the first aid tent's own rule picks the unit (the server's automatic heal), else it heals targetId
+	bool automaticTarget = false;
 
 	// HERO_SPELL: the hero of the side of unitId casts the spell; every aim is a unit (by id, wherever it stands
 	// then) or a hex when there is no unit
