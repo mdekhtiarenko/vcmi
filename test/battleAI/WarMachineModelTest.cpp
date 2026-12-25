@@ -5,7 +5,8 @@
  * the real server. A machine that its hero does not control (no Artillery, First Aid or Ballistics) acts on its
  * own on the server: a ballista shoots the target of the tower rule, a first aid tent heals the most wounded unit.
  * The model has to play the same turn by itself, and leave a machine its own hero controls to the player.
- * The ammo cart keeps the shots of its side's shooters, as long as it stands.
+ * The ammo cart keeps the shots of its side's shooters, as long as it stands. A machine its hero controls is the
+ * AI's to play: the search shoots with a ballista under Artillery and picks the unit a tent under First Aid heals.
  *
  * Each case plays the unit whose turn comes right before the machine's: the model first (it reads through to the
  * live battle), then the server, and compares which units lost or got back health and whose turn comes next.
@@ -255,6 +256,92 @@ TEST_F(WarMachineModelTest, EnemyTentHealsTheMostWounded)
 		if(st->creatureId() == creatureByName("core:griffin"))
 			injure(st.get(), 20);
 	compareNextTurns(machine(CreatureID::FIRST_AID_TENT, BattleSide::DEFENDER), "ENEMY_TENT");
+}
+
+/// A ballista under Artillery: its turn goes to the AI, and the search shoots with it rather than defend
+TEST_F(WarMachineModelTest, ControlledBallistaShoots)
+{
+	setUp([&]
+	{
+		giveArtifact(attackerSideHero, ArtifactID(ArtifactID::BALLISTA), ArtifactPosition::MACH1);
+		attackerSideHero->setSecSkillLevel(SecondarySkill(SecondarySkill::ARTILLERY), 1, ChangeValueMode::ABSOLUTE);
+	}, [&]
+	{
+		addStack(BattleSide::ATTACKER, creatureByName("core:pikeman"), BattleHex(2, 3), 25);
+		addStack(BattleSide::DEFENDER, creatureByName("core:pikeman"), BattleHex(14, 3), 25);
+	});
+	const auto * ballista = machine(CreatureID::BALLISTA, BattleSide::ATTACKER);
+	ASSERT_TRUE(reachTurnBefore(ballista));
+	ASSERT_TRUE(act(BattleAction::makeDefend(battle()->battleActiveUnit())));
+	ASSERT_EQ(battle()->battleActiveUnit()->unitId(), ballista->unitId());
+
+	const auto actions = mcts->currentActions(BattleID(0), ballista);
+	EXPECT_TRUE(std::ranges::any_of(actions, [](const MCTSAction & a) { return a.kind == MCTSAction::Kind::ATTACK && a.shooting; }));
+	ai->activeStack(BattleID(0), ballista);
+	ASSERT_FALSE(mcts->decisions.empty());
+	out << "CONTROLLED_BALLISTA chose " << mcts->decisions.back().chosen << std::endl;
+	EXPECT_EQ(mcts->decisions.back().chosen.rfind("shoot ", 0), 0u);
+}
+
+/// A tent under First Aid: the AI picks the unit to heal. The model heals the chosen unit as the server does, and
+/// the search heals rather than defend
+TEST_F(WarMachineModelTest, ControlledTentHealsTheChosenUnit)
+{
+	setUp([&]
+	{
+		giveArtifact(attackerSideHero, ArtifactID(ArtifactID::FIRST_AID_TENT), ArtifactPosition::MACH3);
+		attackerSideHero->setSecSkillLevel(SecondarySkill(SecondarySkill::FIRST_AID), 1, ChangeValueMode::ABSOLUTE);
+	}, [&]
+	{
+		addStack(BattleSide::ATTACKER, creatureByName("core:pikeman"), BattleHex(2, 3), 25);
+		addStack(BattleSide::ATTACKER, creatureByName("core:griffin"), BattleHex(2, 6), 8);
+		addStack(BattleSide::DEFENDER, creatureByName("core:pikeman"), BattleHex(14, 3), 25);
+	});
+	const CStack * griffins = nullptr;
+	const CStack * pikemen = nullptr;
+	for(const auto & st : battle()->stacks)
+	{
+		if(st->creatureId() == creatureByName("core:griffin"))
+			griffins = st.get();
+		if(st->creatureId() == creatureByName("core:pikeman") && st->unitSide() == BattleSide::ATTACKER)
+			pikemen = st.get();
+	}
+	injure(griffins, 20);
+	injure(pikemen, 5);
+	const auto * tent = machine(CreatureID::FIRST_AID_TENT, BattleSide::ATTACKER);
+	ASSERT_TRUE(reachTurnBefore(tent));
+	ASSERT_TRUE(act(BattleAction::makeDefend(battle()->battleActiveUnit())));
+	ASSERT_EQ(battle()->battleActiveUnit()->unitId(), tent->unitId());
+
+	// both wounded units are choices
+	const auto actions = mcts->currentActions(BattleID(0), tent);
+	for(const auto * st : {griffins, pikemen})
+		EXPECT_TRUE(std::ranges::any_of(actions, [st](const MCTSAction & a) { return a.kind == MCTSAction::Kind::HEAL && a.targetId == st->unitId(); }));
+
+	ai->activeStack(BattleID(0), tent);
+	ASSERT_FALSE(mcts->decisions.empty());
+	out << "CONTROLLED_TENT chose " << mcts->decisions.back().chosen << std::endl;
+	EXPECT_EQ(mcts->decisions.back().chosen.rfind("heal ", 0), 0u);
+
+	// the less wounded pikemen, healed in the model and on the server
+	MCTSAction heal;
+	heal.kind = MCTSAction::Kind::HEAL;
+	heal.unitId = tent->unitId();
+	heal.targetId = pikemen->unitId();
+	const auto before = health();
+	const auto predictions = mcts->sampleOutcomes(BattleID(0), heal, 8, 1);
+	ASSERT_TRUE(act(BattleAction::makeHeal(tent, pikemen)));
+	const auto serverChanges = changes(before, health());
+	out << "CONTROLLED_TENT server changed" << text(serverChanges) << std::endl;
+	EXPECT_EQ(serverChanges, (std::map<uint32_t, int>{{pikemen->unitId(), 1}}));
+	for(const auto & p : predictions)
+	{
+		Health modelHealth;
+		for(const auto & [id, unit] : p.units)
+			modelHealth[id] = unit.second;
+		EXPECT_EQ(changes(before, modelHealth), serverChanges);
+		EXPECT_EQ(p.nextActiveUnit, battle()->battleActiveUnit() ? static_cast<int32_t>(battle()->battleActiveUnit()->unitId()) : -1);
+	}
 }
 
 /// The ammo cart: while it stands, our shooters keep their shots in the model as on the server; once it is
