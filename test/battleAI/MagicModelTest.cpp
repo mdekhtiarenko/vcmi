@@ -259,6 +259,7 @@ public:
 		s["round"] = std::to_string(cb.battleGetRound());
 		s["heroCastCount"] = std::to_string(cb.battleCastSpells(BattleSide::ATTACKER));
 		s["heroCanCastAgain"] = std::to_string(cb.battleCanCastSpell(attackerSideHero, spells::Mode::HERO) == ESpellCastProblem::OK);
+		s["heroMana"] = std::to_string(cb.battleGetHeroMana(attackerSideHero));
 		return s;
 	}
 

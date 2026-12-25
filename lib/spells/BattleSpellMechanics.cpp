@@ -197,7 +197,7 @@ bool BattleSpellMechanics::canBeCast(Problem & problem) const
 			}
 			else if(!castingHero->canCastThisSpell(owner))
 				genProblem = ESpellCastProblem::HERO_DOESNT_KNOW_SPELL;
-			else if(castingHero->mana < battle()->battleGetSpellCost(owner, castingHero)) //not enough mana
+			else if(battle()->battleGetHeroMana(castingHero) < battle()->battleGetSpellCost(owner, castingHero)) //not enough mana
 				genProblem = ESpellCastProblem::NOT_ENOUGH_MANA;
 		}
 		break;
@@ -584,8 +584,26 @@ const battle::Unit * BattleSpellMechanics::getRandomUnit(vstd::RNG & rng, const 
 void BattleSpellMechanics::castEval(ServerCallback * server, const Target & target)
 {
 	affectedUnits.clear();
-	//TODO: evaluate caster updates (mana usage etc.)
 	//TODO: evaluate random values
+
+	// the caster's side of a hero cast, as cast() does it: the hero pays the mana and the cast is counted
+	// for the round, so an evaluation that goes on after it does not let the hero cast again for free
+	// (mana channelling is left out: it needs the enemy hero, which a player's view may not know)
+	if(mode == Mode::HERO)
+	{
+		const auto * casterHero = dynamic_cast<const CGHeroInstance *>(caster);
+		if(casterHero)
+			caster->spendMana(server, battle()->battleGetSpellCost(owner, casterHero));
+
+		BattleSpellCast sc;
+		sc.battleID = battle()->getBattle()->getBattleID();
+		sc.side = casterSide;
+		sc.spellID = getSpellId();
+		sc.castByHero = true;
+		sc.activeCast = true;
+		sc.manaGained = 0;
+		server->apply(sc);
+	}
 
 	Target spellTarget = transformSpellTarget(target);
 

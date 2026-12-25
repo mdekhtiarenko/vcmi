@@ -294,6 +294,15 @@ InfoAboutHero CBattleInfoEssentials::battleGetHeroInfo(BattleSide side) const
 	return InfoAboutHero(hero, InfoAboutHero::EInfoLevel::INBATTLE);
 }
 
+int32_t CBattleInfoEssentials::battleGetHeroMana(const CGHeroInstance * hero) const
+{
+	THROW_IF_NOT_BATTLE();
+	for(auto side : {BattleSide::ATTACKER, BattleSide::DEFENDER})
+		if(hero && getBattle()->getSideHero(side) == hero)
+			return getBattle()->getHeroMana(side);
+	return hero ? hero->mana : 0;
+}
+
 int32_t CBattleInfoEssentials::battleCastSpells(BattleSide side) const
 {
 	THROW_IF_NOT_BATTLE();

@@ -50,6 +50,7 @@ public:
 
 	int32_t getCastSpells(BattleSide side) const override;
 	int32_t getEnchanterCounter(BattleSide side) const override;
+	int32_t getHeroMana(BattleSide side) const override;
 
 	const IBonusBearer * getBonusBearer() const override;
 protected:
