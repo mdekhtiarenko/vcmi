@@ -2,8 +2,8 @@
  * MCTSBattleAI.h, part of VCMI engine (coursework experiment, not for upstream)
  *
  * A deliberately simple Monte Carlo Tree Search battle AI used to validate the
- * experimental setup: UCT over HypotheticBattle, a reduced action set
- * (one attack or one move per enemy, plus defend and wait), greedy rollouts and an
+ * experimental setup: UCT over HypotheticBattle, every action of the active unit in the tree (or the old reduced
+ * set: one attack or one move per enemy, plus defend and wait), greedy rollouts over the reduced set and an
  * army-value evaluation.
  *
  * Settings come from environment variables:
@@ -32,8 +32,14 @@
  *                     per decision (ours from its book, the enemy's from what it has cast), on the same target or, when
  *                     that is dead, the most valuable unit of the same side; "eval": the quick estimate again in every
  *                     state (slow); "0": no spells in rollouts
+ *   VCMI_MCTS_ACTIONS  the actions the tree tries in a state: "all" (default): every legal action of the active unit
+ *                     (a move to every hex it can reach, a melee attack on every enemy from every hex it can attack
+ *                     from, a shot at every enemy it can shoot, its own spells on every legal target, defend, wait)
+ *                     and every spell its hero can cast on every legal target; "units": the same for the unit, with
+ *                     only the VCMI_MCTS_SPELL_CANDIDATES best hero spells; "reduced": the old reduced set (one attack
+ *                     or one move per enemy, defend, wait, the best hero spells). Rollouts use the reduced set always.
  *   VCMI_MCTS_SPELL_CANDIDATES  how many of our hero's spells, each on its best target, the search tries in a
- *                     state (default 4)
+ *                     state with VCMI_MCTS_ACTIONS "units" or "reduced", and the rollout's spell plan ranks (default 4)
  *   VCMI_MCTS_PREDICT_SAMPLES  how many model outcomes of the chosen action to sample for the
  *                     model-vs-server comparison of the duel harness (default 0: none)
  *
@@ -55,16 +61,17 @@ class IGameSettings;
 class DamageCache;
 class BattleAction;
 class CBattleInfoCallback;
+class CSpell;
 
 namespace battle
 {
 class Unit;
 }
 
-/// One action of the reduced action set, stored as a description so that it can be replayed on a fresh state
+/// One action of a unit or its hero, stored as a description so that it can be replayed on a fresh state
 struct MCTSAction
 {
-	enum class Kind : uint8_t { ATTACK, MOVE, DEFEND, HERO_SPELL, WAIT, HEAL, CATAPULT };
+	enum class Kind : uint8_t { ATTACK, MOVE, DEFEND, HERO_SPELL, WAIT, HEAL, CATAPULT, CREATURE_SPELL };
 
 	Kind kind = Kind::DEFEND;
 	uint32_t unitId = 0;
@@ -77,8 +84,11 @@ struct MCTSAction
 	bool automaticTarget = false;
 
 	// HERO_SPELL: the hero of the side of unitId casts the spell; every aim is a unit (by id, wherever it stands
-	// then) or a hex when there is no unit
+	// then, alive or a corpse) or a hex when there is no unit
+	// CREATURE_SPELL: the unit casts its own spell the same way; with randomSpell (a master genie) the spell is
+	// NONE and the server picks one of the beneficial spells for the one aim, a unit of the caster's side
 	SpellID spell = SpellID::NONE;
+	bool randomSpell = false;
 	std::vector<std::pair<int32_t, BattleHex>> aims;
 	double spellScore = 0; // the quick estimate that picked this cast among the hero's spells (for the stats)
 	double rolloutValue = 0; // for the greedy rollout: an attack's value, or minus the distance a move leaves to its enemy
@@ -176,6 +186,7 @@ public:
 		bool greedyRollouts = true;
 		double rolloutEpsilon = 0.1;
 		enum class RolloutSpells : uint8_t { OFF, PLAN, EVAL } rolloutSpells = RolloutSpells::PLAN;
+		enum class ActionSet : uint8_t { REDUCED, UNITS, ALL } actionSet = ActionSet::ALL;
 
 		static Settings fromEnvironment();
 	};
@@ -191,6 +202,9 @@ public:
 		std::string chosen;
 		int chosenVisits = 0;
 		double chosenMean = 0;
+		int expanded = 0; // nodes whose actions were listed
+		int64_t expandedActions = 0; // actions of those nodes together (mean branching = expandedActions / expanded)
+		int heroSpellActions = 0; // hero casts among the root's actions
 	};
 
 	CMCTSBattleAI();
@@ -230,6 +244,19 @@ public:
 	/// With `enemyHero`, a unit of the enemy's side gets the known spells of the enemy hero the same way, cast by a guess
 	/// of that hero (MCTSAction::guessedHero).
 	static std::vector<MCTSAction> generateSpellActions(std::shared_ptr<HypotheticBattle> hb, const battle::Unit * unit, DamageCache & cache, int limit, const MCTSEnemyHero * enemyHero = nullptr);
+	/// Every legal action of the active unit of hb, in the order the tree tries them: attacks and shots by value, the
+	/// unit's own spells, defend, wait, moves (nearest to an enemy first). A berserk unit gets the reduced set (its
+	/// action is forced). With `rng`, a unit that rolls its spell for the turn (a faerie dragon) rolls it with it,
+	/// without one it gets no spell.
+	static std::vector<MCTSAction> generateAllActions(std::shared_ptr<HypotheticBattle> hb, const battle::Unit * unit, DamageCache & cache, std::mt19937_64 * rng);
+	/// The unit's own spells (SPELLCASTER and RANDOM_SPELLCASTER abilities) on every legal target
+	static std::vector<MCTSAction> generateCreatureSpellActions(std::shared_ptr<HypotheticBattle> hb, const battle::Unit * unit, std::mt19937_64 * rng);
+	/// Every spell the hero of the unit's side can cast now, on every legal target (both destinations of two-target
+	/// spells), with the same knowledge of the enemy hero as generateSpellActions; casts on hexes that touch the same
+	/// units count once, except for spells that place an obstacle
+	static std::vector<MCTSAction> generateAllHeroSpellActions(std::shared_ptr<HypotheticBattle> hb, const battle::Unit * unit, const MCTSEnemyHero * enemyHero = nullptr);
+	/// The spells a master genie may cast at `subject`, in the order of scripts/battleAction/randomSpell.lua
+	static std::vector<const CSpell *> genieSpells(const CBattleInfoCallback & battle, const battle::Unit * caster, const battle::Unit * subject);
 	/// Applies an action of the active unit and passes the turn to the next unit (starting a new round if needed).
 	/// With a generator in chance, attacks roll their damage like the server; without one, damage is the average.
 	static void applyAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & action, DamageCache & cache, const MCTSChance & chance = {});
@@ -248,6 +275,8 @@ public:
 	/// for tests: the actions the search considers for the active unit, and the model's outcome of one of them drawn
 	/// `samples` times with chance seeds seed, seed+1, ...
 	std::vector<MCTSAction> currentActions(const BattleID & battleID, const CStack * stack) const;
+	/// for tests: the actions the tree tries for the active unit with these settings
+	std::vector<MCTSAction> treeActions(const BattleID & battleID, const CStack * stack) const;
 	std::vector<MCTSPrediction> sampleOutcomes(const BattleID & battleID, const MCTSAction & action, int samples, uint64_t seed) const;
 	/// damage range of one strike as the search model computes it, from the current battle (for tests)
 	DamageEstimation modelDamageRange(const BattleID & battleID, uint32_t attackerId, uint32_t defenderId, bool ranged) const;
@@ -278,6 +307,8 @@ private:
 	std::optional<EnemyCast> pendingEnemyCast;
 
 	void refreshEnemyHero(const BattleID & battleID);
+	/// the actions the tree lists for the unit whose turn it is in `state`, as settings.actionSet says
+	std::vector<MCTSAction> treeActionsOf(std::shared_ptr<HypotheticBattle> state, const battle::Unit * unit, DamageCache & cache, std::mt19937_64 * spellRoll) const;
 	MCTSAction search(const BattleID & battleID, const CStack * stack, DecisionStats & stats);
 	void writeStats(const BattleID & battleID, const CStack * stack, const DecisionStats & stats) const;
 };
