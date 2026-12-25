@@ -541,6 +541,8 @@ std::string MCTSAction::toString() const
 			text += id >= 0 ? " unit " + std::to_string(id) : " hex " + std::to_string(hex.toInt());
 		return text;
 	}
+	case Kind::WAIT:
+		return "wait";
 	default:
 		return "defend";
 	}
@@ -886,6 +888,16 @@ std::vector<MCTSAction> CMCTSBattleAI::generateActions(std::shared_ptr<Hypotheti
 	defend.unitId = attacker->unitId();
 	result.push_back(defend);
 
+	// the battle window's wait button: once per round, not again in the turn the wait gave the unit
+	const auto * unitState = dynamic_cast<const battle::CUnitState *>(attacker);
+	if(!attacker->waited() && (!unitState || !unitState->waitedThisRound()))
+	{
+		MCTSAction wait;
+		wait.kind = MCTSAction::Kind::WAIT;
+		wait.unitId = attacker->unitId();
+		result.push_back(wait);
+	}
+
 	return result;
 }
 
@@ -1146,6 +1158,11 @@ bool performAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & acti
 		// defend.lua: the obstacle under the unit triggers
 		hb->triggerObstaclesUnder(action.unitId);
 		break;
+	case MCTSAction::Kind::WAIT:
+		// wait.lua: the unit acts again at the end of the round, and the obstacle under it triggers
+		hb->getForUpdate(action.unitId)->setTurnStatus(battle::UnitTurnStatus::WAITING);
+		hb->triggerObstaclesUnder(action.unitId);
+		break;
 	case MCTSAction::Kind::HERO_SPELL:
 		// not a unit action: applyAction handles the turn after it
 		castHeroSpell(*hb, action, chance);
@@ -1307,6 +1324,8 @@ BattleAction CMCTSBattleAI::toBattleAction(const BattleID & battleID, const CSta
 		}
 		return BattleAction::makeHeroSpell(stack->unitSide(), target, action.spell);
 	}
+	case MCTSAction::Kind::WAIT:
+		return BattleAction::makeWait(stack);
 	default:
 		return BattleAction::makeDefend(stack);
 	}
