@@ -3,7 +3,7 @@
  *
  * A deliberately simple Monte Carlo Tree Search battle AI used to validate the
  * experimental setup: UCT over HypotheticBattle, a reduced action set
- * (one attack or one move per enemy, plus defend), greedy rollouts and an
+ * (one attack or one move per enemy, plus defend and wait), greedy rollouts and an
  * army-value evaluation.
  *
  * Settings come from environment variables:
@@ -63,7 +63,7 @@ class Unit;
 /// One action of the reduced action set, stored as a description so that it can be replayed on a fresh state
 struct MCTSAction
 {
-	enum class Kind : uint8_t { ATTACK, MOVE, DEFEND, HERO_SPELL };
+	enum class Kind : uint8_t { ATTACK, MOVE, DEFEND, HERO_SPELL, WAIT };
 
 	Kind kind = Kind::DEFEND;
 	uint32_t unitId = 0;
