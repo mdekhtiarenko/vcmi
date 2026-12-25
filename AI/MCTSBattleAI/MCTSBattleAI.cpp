@@ -377,6 +377,27 @@ bool strike(HypotheticBattle & hb, uint32_t attackerId, uint32_t defenderId, Bat
 		if(u->unitId() != attackerId && u->unitId() != defenderId && u->alive())
 			victims.emplace_back(hb.getForUpdate(u->unitId()), true);
 
+	// BattleActionProcessor::collectSecondaryTargets: a shot of a unit with a spell-like attack (lich, magog) also
+	// hits every unit in the spell's area around the target, own units included
+	const auto areaBonus = attacker->getBonus(Selector::type()(BonusType::SPELL_LIKE_ATTACK));
+	if(areaBonus && ranged && areaBonus->subtype.hasValue())
+	{
+		const CSpell * spell = areaBonus->subtype.as<SpellID>().toSpell();
+		spells::BattleCast cast(&hb, attacker.get(), spells::Mode::SPELL_LIKE_ATTACK, spell);
+		cast.setSpellLevel(areaBonus->val);
+		spells::Target target;
+		target.emplace_back(defender.get(), targetHex);
+		for(const CStack * stack : spell->battleMechanics(&cast)->getAffectedStacks(target))
+		{
+			if(!stack || stack->unitId() == defenderId)
+				continue;
+			const bool already = vstd::contains_if(victims, [stack](const auto & v){ return v.first->unitId() == stack->unitId(); });
+			auto unit = hb.getForUpdate(stack->unitId());
+			if(!already && unit->alive())
+				victims.emplace_back(unit, true);
+		}
+	}
+
 	// BattleActionProcessor::rollAttackFlags
 	bool lucky = false;
 	bool unlucky = false;
