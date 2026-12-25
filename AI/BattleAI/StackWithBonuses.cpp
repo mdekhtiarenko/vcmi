@@ -1057,7 +1057,8 @@ void HypotheticBattle::startUnitTurn(uint32_t id)
 	if(unit->hasBonusOfType(BonusType::MANA_DRAIN) && !unit->drainedMana)
 	{
 		const BattleSide opponent = otherSide(unit->controllingSide());
-		if(getSideHero(opponent))
+		// battleHasHero, not getSideHero: the enemy hero object is hidden from the player, its mana is not
+		if(battleHasHero(opponent))
 		{
 			const int32_t drained = std::min(unit->valOfBonuses(BonusType::MANA_DRAIN), getHeroMana(opponent));
 			if(drained > 0)
