@@ -164,6 +164,12 @@ public:
 	void moveUnit(uint32_t id, const BattleHex & destination) override;
 	void removeUnit(uint32_t id) override;
 
+	/// BattleInfo::updateUnit: a unit that died or came back loses its spell effects, and a killed original takes its
+	/// clone along. Call after a unit's health changed outside updateUnit (a hit in the model)
+	void unitStateChanged(uint32_t id, bool wasAlive);
+	/// BattleFlowProcessor::removeGhosts: summoned, cloned and disintegrated units that died leave the battle
+	void removeGhosts();
+
 	void addUnitBonus(uint32_t id, const std::vector<Bonus> & bonus) override;
 	void updateUnitBonus(uint32_t id, const std::vector<Bonus> & bonus) override;
 	void removeUnitBonus(uint32_t id, const std::vector<Bonus> & bonus) override;
