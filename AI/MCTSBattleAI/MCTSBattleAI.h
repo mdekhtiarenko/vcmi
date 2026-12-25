@@ -26,6 +26,11 @@
  *   VCMI_MCTS_ROLLOUT  "greedy" (default): in a rollout every unit takes its most valuable attack, or moves towards
  *                     the nearest enemy it can't attack, or defends; "random": a random action of the reduced set
  *   VCMI_MCTS_ROLLOUT_EPS  with greedy rollouts, the share of unit turns that take a random action instead (default 0.1)
+ *   VCMI_MCTS_ROLLOUT_SPELLS  in a rollout, a hero that may cast in its unit's turn casts a spell first: "plan"
+ *                     (default): the first spell that can be cast of its side's ranking by the quick estimate, made once
+ *                     per decision (ours from its book, the enemy's from what it has cast), on the same target or, when
+ *                     that is dead, the most valuable unit of the same side; "eval": the quick estimate again in every
+ *                     state (slow); "0": no spells in rollouts
  *   VCMI_MCTS_SPELL_CANDIDATES  how many of our hero's spells, each on its best target, the search tries in a
  *                     state (default 4)
  *   VCMI_MCTS_PREDICT_SAMPLES  how many model outcomes of the chosen action to sample for the
@@ -167,6 +172,7 @@ public:
 		int spellCandidates = 4;
 		bool greedyRollouts = true;
 		double rolloutEpsilon = 0.1;
+		enum class RolloutSpells : uint8_t { OFF, PLAN, EVAL } rolloutSpells = RolloutSpells::PLAN;
 
 		static Settings fromEnvironment();
 	};
