@@ -8,7 +8,8 @@
  *
  * Settings come from environment variables:
  *   VCMI_MCTS_ITERS   iterations per decision (default 100)
- *   VCMI_MCTS_DEPTH   rollout depth in unit turns (default 6)
+ *   VCMI_MCTS_ROLLOUT_ROUNDS  rollout length in battle rounds: a rollout plays the rest of the round it starts in
+ *                     and then this many full rounds (default 3)
  *   VCMI_MCTS_SEED    rollout RNG seed (default 1)
  *   VCMI_MCTS_MAX_MS  safety time cap per decision in ms (default 2000)
  *   VCMI_MCTS_STATS   file to append one line per decision to (default: none)
@@ -159,7 +160,7 @@ public:
 	struct Settings
 	{
 		int iterations = 100;
-		int rolloutDepth = 6;
+		int rolloutRounds = 3;
 		uint32_t seed = 1;
 		int maxMs = 2000;
 		std::string statsFile;
