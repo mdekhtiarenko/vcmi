@@ -318,6 +318,24 @@ void StackWithBonuses::reduceDurations()
 		treeVersionLocal++;
 }
 
+int32_t StackWithBonuses::magicResistance() const
+{
+	int32_t resistance = AFactionMember::magicResistance();
+
+	int32_t aura = 0;
+	for(const auto * one : owner->battleAdjacentUnits(this))
+	{
+		// a hypnotized unicorn protects units of the player controlling it
+		if(owner->battleGetOwner(one) == owner->battleGetOwner(this))
+			vstd::amax(aura, one->valOfBonuses(BonusType::SPELL_RESISTANCE_AURA));
+	}
+	vstd::abetween(aura, 0, 100);
+	vstd::abetween(resistance, 0, 100);
+	const float castChance = (100 - resistance) * (100 - aura) / 100.0;
+
+	return static_cast<int32_t>(100 - castChance);
+}
+
 std::string StackWithBonuses::getDescription() const
 {
 	std::ostringstream oss;
@@ -350,6 +368,21 @@ HypotheticBattle::HypotheticBattle(const Environment * ENV, Subject realBattle)
 
 	localEnvironment.reset(new HypotheticEnvironment(this, env));
 	serverCallback.reset(new HypotheticServerCallback(this));
+
+	keepAllUnitsForResistanceAura();
+}
+
+void HypotheticBattle::keepAllUnitsForResistanceAura()
+{
+	const auto all = getUnitsIf([](const battle::Unit *) { return true; });
+	const bool aura = std::any_of(all.begin(), all.end(), [](const battle::Unit * unit)
+	{
+		return unit->hasBonusOfType(BonusType::SPELL_RESISTANCE_AURA);
+	});
+	if(!aura)
+		return;
+	for(const auto * unit : all)
+		getForUpdate(unit->unitId());
 }
 
 bool HypotheticBattle::unitHasAmmoCart(const battle::Unit * unit) const
@@ -612,6 +645,8 @@ void HypotheticBattle::addUnit(uint32_t id, const JsonNode & data)
 	info.load(id, data);
 	auto newUnit = std::make_shared<StackWithBonuses>(this, info);
 	stackStates[newUnit->unitId()] = newUnit;
+	if(newUnit->hasBonusOfType(BonusType::SPELL_RESISTANCE_AURA))
+		keepAllUnitsForResistanceAura();
 }
 
 void HypotheticBattle::moveUnit(uint32_t id, const BattleHex & destination)
