@@ -169,12 +169,10 @@ TConstBonusListPtr StackWithBonuses::getAllBonuses(const CSelector & selector, c
 
 int32_t StackWithBonuses::getTreeVersion() const
 {
-	auto result = owner->getTreeVersion();
-
-	if(bonusesToAdd.empty() && bonusesToUpdate.empty() && bonusesToRemove.empty())
-		return result;
-	else
-		return result + treeVersionLocal;
+	// every local change raises treeVersionLocal and the owner's version never goes down, so the sum
+	// only grows; returning the owner's version alone once the local lists are empty again could hand
+	// out a number that the unit's bonus cache has already seen with other bonuses
+	return owner->getTreeVersion() + treeVersionLocal;
 }
 
 void StackWithBonuses::addUnitBonus(const std::vector<Bonus> & bonus)
