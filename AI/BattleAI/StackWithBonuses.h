@@ -17,6 +17,7 @@
 #include "../../lib/bonuses/Bonus.h"
 #include "../../lib/battle/BattleProxy.h"
 #include "../../lib/battle/CUnitState.h"
+#include "../../lib/battle/BattleAction.h"
 
 class HypotheticBattle;
 class CStack;
@@ -198,6 +199,21 @@ public:
 	int32_t getTreeVersion() const;
 
 	void makeWait(const battle::Unit * activeStack);
+
+	/// War machines as the server plays them (AutomaticActions::chooseWarMachineAction): the action the CPU makes for
+	/// the unit, or nothing when the unit is no such machine or its player controls it this turn. Whether the hero of
+	/// the unit's side controls the machine is known for the side this view plays; the other side's secondary skills
+	/// are hidden from a player, so its machines are taken to act on their own. `rng` rolls a control chance below 100
+	std::optional<BattleAction> automaticWarMachineAction(const battle::Unit & unit, vstd::RNG * rng) const;
+	/// True when the hero of the unit's side controls the war machine this turn, as far as this view knows
+	bool knowsManualControl(const battle::Unit & unit, CreatureID machine, vstd::RNG * rng) const;
+	/// First aid as heal.lua applies it: the spell of the unit's HEALER ability on `healedId`, or without a target
+	/// on the unit of its side that lost the most health. Uses the generator of setRandomGenerator for the amount.
+	/// Returns false if nothing was healed
+	bool applyFirstAid(uint32_t healerId, std::optional<uint32_t> healedId);
+	/// A catapult shot as catapult.lua applies it: the spell of the unit's CATAPULT ability, the wall section picked
+	/// by the spell, with the extra shots of CATAPULT_EXTRA_SHOTS. Returns false if there is no wall to shoot
+	bool applyCatapultShot(uint32_t catapultId);
 
 	/// Walks the unit to the destination as BattleActionProcessor::moveStack does: tile by tile, stopping at
 	/// obstacles, which trigger (mines, fire wall) and may end the move (quicksand). A defender opens the gate

@@ -13,6 +13,10 @@
 #include <vcmi/events/EventBus.h>
 
 #include "../../lib/battle/BattleLayout.h"
+#include "../../lib/battle/actions/AutomaticActions.h"
+#include "../../lib/bonuses/BonusSelector.h"
+#include "../../lib/spells/CSpellHandler.h"
+#include "../../lib/spells/ISpellMechanics.h"
 #include "../../lib/battle/CObstacleInstance.h"
 #include "../../lib/entities/building/TownFortifications.h"
 #include "../../lib/GameLibrary.h"
@@ -322,8 +326,123 @@ HypotheticBattle::HypotheticBattle(const Environment * ENV, Subject realBattle)
 
 bool HypotheticBattle::unitHasAmmoCart(const battle::Unit * unit) const
 {
-	//FIXME: check ammocart alive state here
+	// as CStack::unitHasAmmoCart: the first ammo cart of the unit's owner decides, alive or dead
+	for(const auto * other : getUnitsIf([](const battle::Unit *) { return true; }))
+	{
+		if(battleMatchOwner(other, unit, true) && other->isAmmoCart())
+			return other->alive();
+	}
+
+	// ammo cart works during creature bank battle while not on battlefield
+	const auto * ownerHero = battleGetOwnerHero(unit);
+	if(ownerHero && ownerHero->artifactsWorn.find(ArtifactPosition::MACH2) != ownerHero->artifactsWorn.end())
+		return ownerHero->artifactsWorn.at(ArtifactPosition::MACH2).getArt()->getTypeId() == ArtifactID::AMMO_CART;
 	return false;
+}
+
+bool HypotheticBattle::knowsManualControl(const battle::Unit & unit, CreatureID machine, vstd::RNG * rng) const
+{
+	const BattleSide viewSide = battleGetMySide();
+	if(viewSide != BattleSide::ALL_KNOWING && viewSide != unit.unitSide())
+		return false;
+
+	const auto * hero = battleGetOwnerHero(&unit);
+	if(!hero)
+		return false;
+
+	// as GameRandomizer::rollCombatAbility
+	const int chance = hero->valOfBonuses(BonusType::MANUAL_CONTROL, BonusSubtypeID(machine));
+	if(chance <= 0)
+		return false;
+	if(chance >= 100)
+		return true;
+	return rng ? rng->nextInt(99) < chance : chance >= 50;
+}
+
+std::optional<BattleAction> HypotheticBattle::automaticWarMachineAction(const battle::Unit & unit, vstd::RNG * rng) const
+{
+	return AutomaticActions::chooseWarMachineAction(*this, unit, [this, rng](const battle::Unit & machine, CreatureID creature)
+	{
+		return knowsManualControl(machine, creature, rng);
+	});
+}
+
+namespace
+{
+/// The spell that the unit's ability of this type casts, as unitAction.lua's getTriggerSpell takes it from the bonus subtype
+const CSpell * abilitySpell(const battle::Unit & unit, BonusType ability)
+{
+	const auto bonus = unit.getBonus(Selector::type()(ability));
+	if(!bonus)
+		return nullptr;
+	return bonus->subtype.as<SpellID>().toSpell();
+}
+}
+
+bool HypotheticBattle::applyFirstAid(uint32_t healerId, std::optional<uint32_t> healedId)
+{
+	const auto * healer = battleGetUnitByID(healerId);
+	if(!healer)
+		return false;
+	const CSpell * spell = abilitySpell(*healer, BonusType::HEALER);
+	if(!spell)
+		return false;
+
+	// heal.lua canHeal: a unit of the healer's side that the spell would affect, never an immune one
+	auto canHeal = [&](const battle::Unit * healed)
+	{
+		if(healed->unitSide() != healer->unitSide())
+			return false;
+		const spells::BattleCast check(this, healer, spells::Mode::SPELL_LIKE_ATTACK, spell);
+		const auto mechanics = spell->battleMechanics(&check);
+		const spells::Target target = {battle::Destination(healed, healed->getPosition())};
+		return mechanics->canBeCastAt(target) && mechanics->isReceptive(healed);
+	};
+
+	const battle::Unit * healed = nullptr;
+	if(healedId)
+	{
+		healed = battleGetUnitByID(*healedId);
+		if(!healed || !canHeal(healed))
+			return false;
+	}
+	else
+	{
+		// heal.lua findMostWounded: the first unit that lost the most health of its top creature
+		int64_t mostLost = 0;
+		for(const auto * unit : getUnitsIf([](const battle::Unit * u) { return u->alive(); }))
+		{
+			const int64_t lost = static_cast<int64_t>(unit->getMaxHealth()) - unit->getFirstHPleft();
+			if(lost > mostLost && canHeal(unit))
+			{
+				mostLost = lost;
+				healed = unit;
+			}
+		}
+		if(!healed)
+			return false;
+	}
+
+	spells::BattleCast cast(this, healer, spells::Mode::SPELL_LIKE_ATTACK, spell);
+	cast.setSpellLevel(0);
+	cast.cast(getServerCallback(), {battle::Destination(healed, healed->getPosition())});
+	return true;
+}
+
+bool HypotheticBattle::applyCatapultShot(uint32_t catapultId)
+{
+	const auto * catapult = battleGetUnitByID(catapultId);
+	if(!catapult || getAttackableWallParts().empty())
+		return false;
+	const auto ability = catapult->getBonus(Selector::type()(BonusType::CATAPULT));
+	const CSpell * spell = abilitySpell(*catapult, BonusType::CATAPULT);
+	if(!ability || !spell)
+		return false;
+
+	spells::BattleCast cast(this, catapult, spells::Mode::SPELL_LIKE_ATTACK, spell);
+	cast.setSpellLevel(catapult->valOfBonuses(BonusType::CATAPULT_EXTRA_SHOTS, ability->subtype));
+	cast.cast(getServerCallback(), {});
+	return true;
 }
 
 PlayerColor HypotheticBattle::unitEffectiveOwner(const battle::Unit * unit) const

@@ -205,15 +205,27 @@ bool rollBadMorale(const StackWithBonuses & unit, const MCTSChance & chance)
 void finishTurn(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved, DamageCache & cache, const MCTSChance & chance);
 bool performAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & action, DamageCache & cache, const MCTSChance & chance);
 
-/// AutomaticActions::chooseBerserkAction as an action of the model: the unit attacks the nearest unit of either side,
-/// or walks towards it. Empty when the unit skips its turn.
-std::optional<MCTSAction> berserkAction(HypotheticBattle & hb, const battle::Unit & unit)
+/// An action the server makes for the unit by itself (AutomaticActions), as an action of the model.
+/// Empty when the unit skips its turn.
+std::optional<MCTSAction> modelAction(HypotheticBattle & hb, const battle::Unit & unit, const BattleAction & ba)
 {
-	const BattleAction ba = AutomaticActions::chooseBerserkAction(hb, unit);
 	const battle::Target target = ba.getTarget(&hb);
 
 	MCTSAction a;
 	a.unitId = unit.unitId();
+	if(ba.actionType == BattleActionID::HEAL)
+	{
+		a.kind = MCTSAction::Kind::HEAL;
+		a.automaticTarget = target.empty() || !target[0].unitValue;
+		if(!a.automaticTarget)
+			a.targetId = target[0].unitValue->unitId();
+		return a;
+	}
+	if(ba.actionType == BattleActionID::CATAPULT)
+	{
+		a.kind = MCTSAction::Kind::CATAPULT;
+		return a;
+	}
 	if(ba.actionType == BattleActionID::RANGED_ATTACK && !target.empty())
 	{
 		const battle::Unit * defender = target[0].unitValue ? target[0].unitValue : hb.battleGetUnitByPos(target[0].hexValue, true);
@@ -246,6 +258,13 @@ std::optional<MCTSAction> berserkAction(HypotheticBattle & hb, const battle::Uni
 		return a;
 	}
 	return std::nullopt;
+}
+
+/// AutomaticActions::chooseBerserkAction as an action of the model: the unit attacks the nearest unit of either side,
+/// or walks towards it. Empty when the unit skips its turn.
+std::optional<MCTSAction> berserkAction(HypotheticBattle & hb, const battle::Unit & unit)
+{
+	return modelAction(hb, unit, AutomaticActions::chooseBerserkAction(hb, unit));
 }
 
 void finishTurnOnce(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved)
@@ -302,6 +321,22 @@ void finishTurn(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved, 
 		if(state->hasBonusOfType(BonusType::ATTACKS_NEAREST_CREATURE))
 		{
 			const auto forced = berserkAction(*hb, *state);
+			if(forced && performAction(hb, *forced, cache, chance))
+				continue; // good morale: the same unit acts again
+			if(!forced)
+				state->setTurnStatus(battle::UnitTurnStatus::ACTED);
+			finishTurnOnce(hb, unitSide);
+			continue;
+		}
+
+		// AutomaticActions::chooseWarMachineAction: a war machine whose hero does not control it acts by its own
+		// rule (a ballista or tower shoots the server's pick, a tent heals the most wounded unit, a catapult shoots)
+		std::optional<ChanceGenerator> generator;
+		if(chance.rng)
+			generator.emplace(*chance.rng);
+		if(const auto automatic = hb->automaticWarMachineAction(*state, generator ? &*generator : nullptr))
+		{
+			const auto forced = modelAction(*hb, *state, *automatic);
 			if(forced && performAction(hb, *forced, cache, chance))
 				continue; // good morale: the same unit acts again
 			if(!forced)
@@ -545,6 +580,10 @@ std::string MCTSAction::toString() const
 	}
 	case Kind::WAIT:
 		return "wait";
+	case Kind::HEAL:
+		return automaticTarget ? "heal most wounded" : "heal " + std::to_string(targetId);
+	case Kind::CATAPULT:
+		return "catapult shot";
 	default:
 		return "defend";
 	}
@@ -1170,6 +1209,22 @@ bool performAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & acti
 		castHeroSpell(*hb, action, chance);
 		hb->updateGateState();
 		return false;
+	case MCTSAction::Kind::HEAL:
+	case MCTSAction::Kind::CATAPULT:
+	{
+		// heal.lua and catapult.lua: the spell of the unit's ability, with the rolls of the model's generator
+		std::optional<ChanceGenerator> generator;
+		if(chance.rng)
+			generator.emplace(*chance.rng);
+		hb->setRandomGenerator(generator ? &*generator : nullptr);
+		if(action.kind == MCTSAction::Kind::HEAL)
+			hb->applyFirstAid(action.unitId, action.automaticTarget ? std::nullopt : std::optional<uint32_t>(action.targetId));
+		else
+			hb->applyCatapultShot(action.unitId);
+		hb->setRandomGenerator(nullptr);
+		hb->getForUpdate(action.unitId)->setTurnStatus(battle::UnitTurnStatus::ACTED);
+		break;
+	}
 	}
 
 	// BattleFlowProcessor::onActionMade: the gate follows the units after every action, before the morale roll
@@ -1332,6 +1387,12 @@ BattleAction CMCTSBattleAI::toBattleAction(const BattleID & battleID, const CSta
 	}
 	case MCTSAction::Kind::WAIT:
 		return BattleAction::makeWait(stack);
+	case MCTSAction::Kind::HEAL:
+		if(action.automaticTarget)
+			return BattleAction::makeHeal(stack);
+		return BattleAction::makeHeal(stack, battle->battleGetUnitByID(action.targetId));
+	case MCTSAction::Kind::CATAPULT:
+		return BattleAction::makeCatapultShot(stack);
 	default:
 		return BattleAction::makeDefend(stack);
 	}
