@@ -552,7 +552,7 @@ CMCTSBattleAI::Settings CMCTSBattleAI::Settings::fromEnvironment()
 {
 	Settings s;
 	s.iterations = std::stoi(envOr("VCMI_MCTS_ITERS", "100"));
-	s.rolloutDepth = std::stoi(envOr("VCMI_MCTS_DEPTH", "6"));
+	s.rolloutRounds = std::stoi(envOr("VCMI_MCTS_ROLLOUT_ROUNDS", "3"));
 	s.seed = static_cast<uint32_t>(std::stoul(envOr("VCMI_MCTS_SEED", "1")));
 	s.maxMs = std::stoi(envOr("VCMI_MCTS_MAX_MS", "2000"));
 	s.statsFile = envOr("VCMI_MCTS_STATS", "");
@@ -1544,8 +1544,9 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 			node = best;
 		}
 
-		// rollout: random actions from the same reduced set for both sides
-		for(int d = 0; d < settings.rolloutDepth; ++d)
+		// rollout: both sides play on with the rollout policy for the rest of this round and rolloutRounds full rounds
+		const int rolloutEndRound = hb->battleGetRound() + settings.rolloutRounds + 1;
+		for(int unitTurns = 0; hb->battleGetRound() < rolloutEndRound && unitTurns < 1000; ++unitTurns) // the cap only guards against a stuck model
 		{
 			if(hb->battleIsFinished())
 				break;
