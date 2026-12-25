@@ -563,6 +563,8 @@ CMCTSBattleAI::Settings CMCTSBattleAI::Settings::fromEnvironment()
 	s.spellCandidates = std::stoi(envOr("VCMI_MCTS_SPELL_CANDIDATES", "4"));
 	s.greedyRollouts = envOr("VCMI_MCTS_ROLLOUT", "greedy") != "random";
 	s.rolloutEpsilon = std::stod(envOr("VCMI_MCTS_ROLLOUT_EPS", "0.1"));
+	const std::string rolloutSpells = envOr("VCMI_MCTS_ROLLOUT_SPELLS", "0");
+	s.rolloutSpells = rolloutSpells == "plan" ? Settings::RolloutSpells::PLAN : rolloutSpells == "eval" ? Settings::RolloutSpells::EVAL : Settings::RolloutSpells::OFF;
 	return s;
 }
 
@@ -1338,6 +1340,72 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 	tree[0].actionsKnown = true;
 	tree[0].mover = stack->unitSide();
 
+	// rollout spells: each side's spells ranked by the quick estimate once, at the start of the decision, as if the
+	// side could cast now (the round limit is checked again in the rollout); a cast's target side is kept with it
+	const MCTSEnemyHero * enemyHeroView = enemyHero.side != BattleSide::NONE ? &enemyHero : nullptr;
+	std::map<BattleSide, std::vector<std::pair<MCTSAction, BattleSide>>> rolloutSpellPlan;
+	if(settings.heroSpells && settings.rolloutSpells == Settings::RolloutSpells::PLAN)
+	{
+		auto planState = std::make_shared<HypotheticBattle>(root->env, root);
+		planState->castCountersReset = true;
+		planState->castSpellsInModel.clear();
+		for(const auto heroSide : {side, enemySide})
+		{
+			const auto sideUnits = planState->battleGetUnitsIf([heroSide](const battle::Unit * u) { return u->alive() && !u->isGhost() && u->unitSide() == heroSide; });
+			if(sideUnits.empty())
+				continue;
+			for(const auto & a : generateSpellActions(planState, sideUnits.front(), cache, settings.spellCandidates, enemyHeroView))
+			{
+				BattleSide targetSide = BattleSide::NONE;
+				if(!a.aims.empty() && a.aims.front().first >= 0)
+					if(const auto * target = planState->battleGetUnitByID(a.aims.front().first))
+						targetSide = target->unitSide();
+				rolloutSpellPlan[heroSide].emplace_back(a, targetSide);
+			}
+		}
+	}
+
+	// the planned cast of the active unit's side in a rollout state, or nothing
+	auto plannedCast = [&](HypotheticBattle & hb, const battle::Unit * active) -> std::optional<MCTSAction>
+	{
+		const BattleSide heroSide = active->unitSide();
+		auto it = rolloutSpellPlan.find(heroSide);
+		if(it == rolloutSpellPlan.end() || hb.getCastSpells(heroSide) >= 1)
+			return std::nullopt;
+		for(const auto & [planned, targetSide] : it->second)
+		{
+			MCTSAction a = planned;
+			a.unitId = active->unitId();
+			const auto caster = sideCaster(hb, heroSide, a.guessedHero);
+			const CSpell * spell = a.spell.toSpell();
+			if(!caster.get() || !spell || !spell->canBeCast(&hb, spells::Mode::HERO, caster.get()))
+				continue;
+			if(targetSide != BattleSide::NONE)
+			{
+				const auto * target = hb.battleGetUnitByID(a.aims.front().first);
+				if(!target || !target->alive() || target->isGhost())
+				{
+					// the most valuable living unit of the side the cast was aimed at
+					const battle::Unit * best = nullptr;
+					double bestValue = -1;
+					for(const auto * u : hb.battleGetUnitsIf([targetSide](const battle::Unit * x) { return x->alive() && !x->isGhost() && x->unitSide() == targetSide; }))
+					{
+						const double value = cache.getOriginalValue(u) * static_cast<double>(u->getAvailableHealth()) / std::max<uint32_t>(1, u->getMaxHealth());
+						if(value > bestValue)
+						{
+							bestValue = value;
+							best = u;
+						}
+					}
+					if(!best)
+						continue;
+					a.aims.front().first = static_cast<int32_t>(best->unitId());
+				}
+			}
+			return a;
+		}
+		return std::nullopt;
+	};
 	tree[0].children.assign(tree[0].actions.size(), -1);
 	stats.actions = static_cast<int>(tree[0].actions.size());
 
@@ -1465,6 +1533,24 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 			const battle::Unit * active = hb->battleActiveUnit();
 			if(!active)
 				break;
+			// a hero that may cast in this unit's turn casts its best spell first; the unit keeps its turn after it
+			if(settings.heroSpells && settings.rolloutSpells != Settings::RolloutSpells::OFF)
+			{
+				std::optional<MCTSAction> cast;
+				if(settings.rolloutSpells == Settings::RolloutSpells::PLAN)
+					cast = plannedCast(*hb, active);
+				else if(const auto casts = generateSpellActions(hb, active, cache, 1, enemyHeroView); !casts.empty())
+					cast = casts.front();
+				if(cast)
+				{
+					applyAction(hb, *cast, cache, chance);
+					if(hb->battleIsFinished())
+						break;
+					active = hb->battleActiveUnit();
+					if(!active)
+						break;
+				}
+			}
 			auto actions = generateActions(hb, active, cache);
 			std::uniform_int_distribution<size_t> pick(0, actions.size() - 1);
 			std::uniform_real_distribution<double> unit01(0.0, 1.0);
