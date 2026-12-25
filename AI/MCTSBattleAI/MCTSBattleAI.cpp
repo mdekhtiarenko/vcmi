@@ -191,6 +191,141 @@ struct Node
 	int depth = 0;
 };
 
+/// An action a player sees in the battle: who acted, how, and each destination as a unit (-1: none) and its hex
+struct SeenAction
+{
+	BattleActionID type = BattleActionID::NONE;
+	BattleSide side = BattleSide::NONE;
+	int32_t unitId = -1;
+	SpellID spell = SpellID::NONE;
+	std::vector<std::pair<int32_t, BattleHex>> aims;
+};
+
+bool aimIs(const std::pair<int32_t, BattleHex> & seen, uint32_t unitId, BattleHex hex)
+{
+	return seen.first >= 0 ? seen.first == static_cast<int32_t>(unitId) : seen.second == hex;
+}
+
+/// Whether a seen action is the action of a tree edge from a node where `mover` acts. Without exactHex a melee attack
+/// on the same unit from another hex also counts.
+bool sameAction(const MCTSAction & a, BattleSide mover, const SeenAction & s, bool exactHex)
+{
+	if(a.kind == MCTSAction::Kind::HERO_SPELL)
+	{
+		if(s.type != BattleActionID::HERO_SPELL || s.side != mover || s.spell != a.spell)
+			return false;
+		if(a.aims.empty())
+			return true;
+		if(a.aims.size() != s.aims.size())
+			return false;
+		for(size_t i = 0; i < a.aims.size(); ++i)
+			if(a.aims[i].first >= 0 ? s.aims[i].first != a.aims[i].first : s.aims[i].second != a.aims[i].second)
+				return false;
+		return true;
+	}
+	if(s.unitId != static_cast<int32_t>(a.unitId))
+		return false;
+	switch(a.kind)
+	{
+	case MCTSAction::Kind::ATTACK:
+		if(a.shooting)
+			return s.type == BattleActionID::RANGED_ATTACK && !s.aims.empty() && aimIs(s.aims.front(), a.targetId, a.defenderPos);
+		// meleeAttack.lua and the attacks built on it: the hex to attack from, then the defender
+		if(s.type != BattleActionID::MELEE_ATTACK && s.type != BattleActionID::MELEE_ATTACK_AND_RETURN && s.type != BattleActionID::LONG_WEAPON_ATTACK)
+			return false;
+		return s.aims.size() >= 2 && (!exactHex || s.aims[0].second == a.from) && aimIs(s.aims[1], a.targetId, a.defenderPos);
+	case MCTSAction::Kind::MOVE:
+		return s.type == BattleActionID::MOVE && !s.aims.empty() && s.aims.back().second == a.from;
+	case MCTSAction::Kind::DEFEND:
+		return s.type == BattleActionID::DEFEND;
+	case MCTSAction::Kind::WAIT:
+		return s.type == BattleActionID::WAIT;
+	case MCTSAction::Kind::HEAL:
+		return s.type == BattleActionID::HEAL && (a.automaticTarget || s.aims.empty() || aimIs(s.aims.front(), a.targetId, BattleHex::INVALID));
+	case MCTSAction::Kind::CATAPULT:
+		return s.type == BattleActionID::CATAPULT;
+	default:
+		return false;
+	}
+}
+
+/// Whether two actions are the same edge (the estimates that ranked them aside)
+bool sameEdge(const MCTSAction & a, const MCTSAction & b)
+{
+	return a.kind == b.kind && a.unitId == b.unitId && a.targetId == b.targetId && a.shooting == b.shooting && a.from == b.from
+		&& a.defenderPos == b.defenderPos && a.spell == b.spell && a.aims == b.aims && a.guessedHero.has_value() == b.guessedHero.has_value()
+		&& a.automaticTarget == b.automaticTarget;
+}
+
+/// The node the seen actions lead to from the root, or -1 when one of them is not an edge of the tree
+int followSeen(const std::vector<Node> & nodes, const std::vector<SeenAction> & seen)
+{
+	if(nodes.empty() || seen.empty())
+		return -1;
+	int node = 0;
+	for(const auto & s : seen)
+	{
+		// bad morale has no edge: the model rolls it when the unit's turn comes
+		if(s.type == BattleActionID::BAD_MORALE)
+			continue;
+		const Node & n = nodes[node];
+		if(!n.actionsKnown || n.terminal)
+			return -1;
+		int next = -1;
+		for(const bool exactHex : {true, false})
+			for(size_t i = 0; i < n.actions.size() && next < 0; ++i)
+				if(n.children[i] >= 0 && sameAction(n.actions[i], n.mover, s, exactHex))
+					next = n.children[i];
+		if(next < 0)
+			return -1;
+		node = next;
+	}
+	return node;
+}
+
+/// The subtree under `top` as a tree of its own. Its root gets `rootActions`, the actions of the real state, and keeps
+/// the child of `top` for each of them that `top` has, with its statistics.
+std::vector<Node> subtree(const std::vector<Node> & nodes, int top, const std::vector<MCTSAction> & rootActions)
+{
+	std::vector<Node> result(1);
+	result[0].actionsKnown = true;
+	result[0].actions = rootActions;
+	result[0].mover = nodes[top].mover;
+	result[0].children.assign(rootActions.size(), -1);
+
+	std::vector<std::pair<int, int>> copied; // (index in nodes, index in result)
+	const Node & old = nodes[top];
+	for(size_t i = 0; i < rootActions.size(); ++i)
+		for(size_t j = 0; j < old.actions.size(); ++j)
+			if(old.children[j] >= 0 && sameEdge(rootActions[i], old.actions[j]))
+			{
+				copied.emplace_back(old.children[j], static_cast<int>(result.size()));
+				result[0].children[i] = static_cast<int>(result.size());
+				result[0].visits += nodes[old.children[j]].visits;
+				result[0].total += nodes[old.children[j]].total;
+				result.push_back(nodes[old.children[j]]);
+				result.back().parent = 0;
+				break;
+			}
+
+	for(size_t k = 0; k < copied.size(); ++k)
+	{
+		const auto [from, to] = copied[k];
+		result[to].depth = result[result[to].parent].depth + 1;
+		for(size_t c = 0; c < nodes[from].children.size(); ++c)
+		{
+			const int child = nodes[from].children[c];
+			if(child < 0)
+				continue;
+			copied.emplace_back(child, static_cast<int>(result.size()));
+			result[to].children[c] = static_cast<int>(result.size());
+			result.push_back(nodes[child]);
+			result.back().parent = to;
+		}
+	}
+	return result;
+}
+
 /// The server's AutomaticActions::chooseBadMoraleAction: a unit with negative morale may lose its turn
 bool rollBadMorale(const StackWithBonuses & unit, const MCTSChance & chance)
 {
@@ -501,6 +636,15 @@ void resolveAttack(HypotheticBattle & hb, const MCTSAction & action, [[maybe_unu
 
 }
 
+struct CMCTSBattleAI::SearchTree
+{
+	BattleID battleID = BattleID::NONE;
+	std::vector<Node> nodes;
+	double ownStart = 1; // the army values the rewards in nodes are relative to
+	double enemyStart = 1;
+	std::vector<SeenAction> seen; // since the decision that left this tree
+};
+
 void MCTSChance::loadTables(const IGameSettings & settings)
 {
 	goodMoraleChance = settings.getVector(EGameSettings::COMBAT_GOOD_MORALE_CHANCE);
@@ -606,6 +750,7 @@ CMCTSBattleAI::Settings CMCTSBattleAI::Settings::fromEnvironment()
 	s.spellCandidates = std::stoi(envOr("VCMI_MCTS_SPELL_CANDIDATES", "4"));
 	s.greedyRollouts = envOr("VCMI_MCTS_ROLLOUT", "greedy") != "random";
 	s.rolloutEpsilon = std::stod(envOr("VCMI_MCTS_ROLLOUT_EPS", "0.1"));
+	s.reuseTree = envOr("VCMI_MCTS_REUSE", "1") != "0";
 	const std::string rolloutSpells = envOr("VCMI_MCTS_ROLLOUT_SPELLS", "plan");
 	s.rolloutSpells = rolloutSpells == "0" ? Settings::RolloutSpells::OFF : rolloutSpells == "eval" ? Settings::RolloutSpells::EVAL : Settings::RolloutSpells::PLAN;
 	return s;
@@ -644,6 +789,7 @@ void CMCTSBattleAI::battleStart(const BattleID & battleID, const CCreatureSet *,
 	side = Side;
 	enemyHero = MCTSEnemyHero();
 	pendingEnemyCast.reset();
+	searchTree.reset();
 	// the enemy hero's mana at the start, so that the cost of a cast before any of our turns is seen too
 	try
 	{
@@ -850,6 +996,33 @@ void CMCTSBattleAI::battleStacksAttacked(const BattleID & battleID, const std::v
 		return;
 	pendingEnemyCast->damageSeen = true;
 	known.damageScale = std::clamp(exact ? seen : std::max(known.damageScale, seen), 0.5, 4.0);
+}
+
+void CMCTSBattleAI::actionFinished(const BattleID & battleID, const BattleAction & action)
+{
+	if(!searchTree || searchTree->battleID != battleID || !cb->getActiveBattles().count(battleID))
+		return;
+	auto battle = cb->getBattle(battleID);
+	SeenAction seen;
+	seen.type = action.actionType;
+	seen.side = action.side;
+	seen.unitId = action.stackNumber;
+	seen.spell = action.spell;
+	for(const auto & destination : action.target)
+	{
+		int32_t unitId = destination.unitValue >= 0 ? destination.unitValue : -1;
+		if(unitId < 0 && destination.hexValue.isValid())
+		{
+			// a defender the action killed is still at its hex
+			const auto * unit = battle->battleGetUnitByPos(destination.hexValue, true);
+			if(!unit)
+				unit = battle->battleGetUnitByPos(destination.hexValue, false);
+			if(unit)
+				unitId = static_cast<int32_t>(unit->unitId());
+		}
+		seen.aims.emplace_back(unitId, destination.hexValue);
+	}
+	searchTree->seen.push_back(seen);
 }
 
 std::vector<MCTSAction> CMCTSBattleAI::generateActions(std::shared_ptr<HypotheticBattle> hb, const battle::Unit * unit, DamageCache & cache)
@@ -1458,8 +1631,8 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 	DamageCache cache;
 	cache.buildDamageCache(root, side);
 
-	const double ownStart = std::max(1e-9, armyValue(*root, side, cache));
-	const double enemyStart = std::max(1e-9, armyValue(*root, enemySide, cache));
+	double ownStart = std::max(1e-9, armyValue(*root, side, cache));
+	double enemyStart = std::max(1e-9, armyValue(*root, enemySide, cache));
 
 	auto actionsOf = [&](std::shared_ptr<HypotheticBattle> state, const battle::Unit * unit)
 	{
@@ -1472,10 +1645,46 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 		return actions;
 	};
 
-	std::vector<Node> tree(1);
-	tree[0].actions = actionsOf(root, stack);
-	tree[0].actionsKnown = true;
-	tree[0].mover = stack->unitSide();
+	// go on from the node of the kept tree the actions seen since the last decision lead to, if it is this unit's turn there
+	auto rootActions = actionsOf(root, stack);
+	std::vector<Node> tree;
+	if(settings.reuseTree && searchTree && searchTree->battleID == battleID)
+	{
+		const auto & kept = searchTree->nodes;
+		const int top = followSeen(kept, searchTree->seen);
+		if(top >= 0 && kept[top].actionsKnown && !kept[top].actions.empty() && kept[top].mover == stack->unitSide()
+			&& kept[top].actions.front().unitId == stack->unitId())
+			tree = subtree(kept, top, rootActions);
+		if(!tree.empty() && tree[0].visits > 0)
+		{
+			// the kept rewards are relative to the armies of the decision that started the tree
+			ownStart = searchTree->ownStart;
+			enemyStart = searchTree->enemyStart;
+			stats.reusedVisits = tree[0].visits;
+		}
+		else
+			tree.clear();
+	}
+	if(tree.empty())
+	{
+		tree.resize(1);
+		tree[0].actions = std::move(rootActions);
+		tree[0].actionsKnown = true;
+		tree[0].mover = stack->unitSide();
+		tree[0].children.assign(tree[0].actions.size(), -1);
+	}
+	auto keepTree = [&]()
+	{
+		if(!settings.reuseTree)
+			return;
+		if(!searchTree)
+			searchTree = std::make_unique<SearchTree>();
+		searchTree->battleID = battleID;
+		searchTree->nodes = std::move(tree);
+		searchTree->ownStart = ownStart;
+		searchTree->enemyStart = enemyStart;
+		searchTree->seen.clear();
+	};
 
 	// rollout spells: each side's spells ranked by the quick estimate once, at the start of the decision, as if the
 	// side could cast now (the round limit is checked again in the rollout); a cast's target side is kept with it
@@ -1543,14 +1752,15 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 		}
 		return std::nullopt;
 	};
-	tree[0].children.assign(tree[0].actions.size(), -1);
 	stats.actions = static_cast<int>(tree[0].actions.size());
 
 	if(tree[0].actions.size() == 1)
 	{
-		stats.nodes = 1;
+		stats.nodes = static_cast<int>(tree.size());
 		stats.chosen = tree[0].actions.front().toString();
-		return tree[0].actions.front();
+		const MCTSAction only = tree[0].actions.front();
+		keepTree();
+		return only;
 	}
 
 	auto evaluate = [&](const HypotheticBattle & hb) -> double
@@ -1742,7 +1952,9 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 		}
 	}
 
-	return tree[0].actions[bestIndex];
+	const MCTSAction chosen = tree[0].actions[bestIndex];
+	keepTree();
+	return chosen;
 }
 
 void CMCTSBattleAI::writeStats(const BattleID & battleID, const CStack * stack, const DecisionStats & s) const
@@ -1761,6 +1973,7 @@ void CMCTSBattleAI::writeStats(const BattleID & battleID, const CStack * stack, 
 		<< " chosen=\"" << s.chosen << "\""
 		<< " visits=" << s.chosenVisits
 		<< " mean=" << s.chosenMean
+		<< " reused=" << s.reusedVisits
 		<< " timeout=" << (s.timedOut ? 1 : 0) << "\n";
 }
 
