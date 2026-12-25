@@ -293,6 +293,8 @@ void finishTurnOnce(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMov
 	}
 
 	const battle::Unit * next = queue.front().front();
+	// BattleFlowProcessor::activateNextStack: dead ghosts leave before the next unit acts
+	hb->removeGhosts();
 	hb->nextTurn(next->unitId(), BattleUnitTurnReason::TURN_QUEUE);
 }
 
@@ -411,6 +413,7 @@ bool strike(HypotheticBattle & hb, uint32_t attackerId, uint32_t defenderId, Bat
 		int64_t damage = CMCTSBattleAI::rollDamage(range.damage, attacker->getCount(), *chance.rng);
 		victim->damage(damage);
 		victim->removeUnitBonus(Bonus::UntilBeingAttacked);
+		hb.unitStateChanged(victim->unitId(), true);
 	}
 
 	attacker->afterAttack(ranged, counter);
@@ -1244,6 +1247,8 @@ bool performAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & acti
 		// not a unit action: applyAction handles the turn after it
 		castHeroSpell(*hb, action, chance);
 		hb->updateGateState();
+		// BattleFlowProcessor::onActionMade: corpses that leave no remains go now, the caster may keep its turn
+		hb->removeGhosts();
 		return false;
 	case MCTSAction::Kind::HEAL:
 	case MCTSAction::Kind::CATAPULT:
@@ -1265,6 +1270,7 @@ bool performAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & acti
 
 	// BattleFlowProcessor::onActionMade: the gate follows the units after every action, before the morale roll
 	hb->updateGateState();
+	hb->removeGhosts();
 
 	// BattleFlowProcessor::onActionMade: after a unit action, good morale gives the same unit another turn
 	if(chance.luckMorale && chance.rng && action.kind != MCTSAction::Kind::DEFEND && !hb->battleIsFinished())

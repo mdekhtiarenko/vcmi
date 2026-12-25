@@ -625,6 +625,7 @@ void HypotheticBattle::moveUnit(uint32_t id, const BattleHex & destination)
 void HypotheticBattle::updateUnit(uint32_t id, const JsonNode & data, int64_t healthDelta)
 {
 	std::shared_ptr<StackWithBonuses> changed = getForUpdate(id);
+	const bool wasAlive = changed->alive();
 
 	changed->load(data);
 
@@ -632,6 +633,51 @@ void HypotheticBattle::updateUnit(uint32_t id, const JsonNode & data, int64_t he
 	{
 		changed->removeUnitBonus(Bonus::UntilBeingAttacked);
 	}
+
+	unitStateChanged(id, wasAlive);
+}
+
+void HypotheticBattle::unitStateChanged(uint32_t id, bool wasAlive)
+{
+	std::shared_ptr<StackWithBonuses> changed = getForUpdate(id);
+	const bool killed = wasAlive && !changed->alive();
+	const bool resurrected = !wasAlive && changed->alive();
+
+	if(killed && changed->cloneID >= 0)
+	{
+		//remove clone as well
+		getForUpdate(changed->cloneID)->makeGhost();
+		changed->cloneID = -1;
+	}
+
+	if(resurrected || killed)
+	{
+		//removing all spells effects; persistent effects, such as DISRUPTING_RAY, survive death
+		changed->removeUnitBonus([](const Bonus * b)
+		{
+			return b->source == BonusSource::SPELL_EFFECT && !b->sid.as<SpellWithMasteryID>().getSpellID().toSpell()->isPersistent();
+		});
+		bonusTreeVersion++;
+	}
+
+	if(!changed->alive() && changed->isClone())
+	{
+		for(auto unit : getUnitsIf([id](const battle::Unit * u) { return u->acquireState()->cloneID == static_cast<int32_t>(id); }))
+			getForUpdate(unit->unitId())->cloneID = -1;
+	}
+}
+
+void HypotheticBattle::removeGhosts()
+{
+	std::vector<uint32_t> pending;
+	for(const auto * unit : getUnitsIf([](const battle::Unit *) { return true; }))
+	{
+		auto state = getForUpdate(unit->unitId());
+		if(state->ghostPending && !state->ghost)
+			pending.push_back(unit->unitId());
+	}
+	for(auto id : pending)
+		removeUnit(id);
 }
 
 void HypotheticBattle::removeUnit(uint32_t id)
