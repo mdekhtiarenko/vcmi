@@ -58,6 +58,24 @@ CStack::CStack(const CStackBasicDescriptor * stack, const PlayerColor & O, int I
 	doubleWideCached = battle::CUnitState::doubleWide();
 }
 
+CStack::CStack(const CStackBasicDescriptor * stack, const PlayerColor & O, int I, BattleSide Side, const CArmedInstance & army, TerrainId battleTerrain):
+	CBonusSystemNode(BonusNodeType::STACK_BATTLE, true),
+	ID(I),
+	typeID(stack->getId()),
+	baseAmount(stack->getCount()),
+	owner(O),
+	slot(SlotID::SUMMONED_SLOT_PLACEHOLDER),
+	side(Side),
+	modelTerrain(battleTerrain)
+{
+	// a hypothetic node only inherits: neither attaching nor detaching it changes the army or the creature,
+	// which the real battle (and other threads) share
+	attachToSource(army);
+	attachToSource(*typeID.toCreature());
+	health.init();
+	doubleWideCached = battle::CUnitState::doubleWide();
+}
+
 void CStack::localInit(BattleInfo * battleInfo)
 {
 	battle = battleInfo;
@@ -203,7 +221,7 @@ bool CStack::isOnNativeTerrain() const
 
 TerrainId CStack::getCurrentTerrain() const
 {
-	return battle->getTerrainType();
+	return battle ? battle->getTerrainType() : modelTerrain;
 }
 
 const CCreature * CStack::unitType() const

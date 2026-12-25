@@ -19,6 +19,7 @@
 #include "../../lib/battle/CUnitState.h"
 
 class HypotheticBattle;
+class CStack;
 struct SpellCreatedObstacle;
 
 ///Fake random generator, used by AI to evaluate random server behavior
@@ -109,6 +110,9 @@ public:
 
 private:
 	const IBonusBearer * origBearer;
+	/// a unit added during the battle (summoned, cloned) gets its bonuses as the server's CStack::localInit
+	/// gives them: from its side's army (hero, artifacts, battlefield) and from its creature type
+	std::shared_ptr<CStack> addedUnitBearer;
 	const HypotheticBattle * owner;
 
 	const CCreature * type;
