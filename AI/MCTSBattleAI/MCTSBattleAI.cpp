@@ -1215,6 +1215,21 @@ void CMCTSBattleAI::applyAction(std::shared_ptr<HypotheticBattle> hb, const MCTS
 		finishTurn(hb, moverSide, cache, chance);
 }
 
+double CMCTSBattleAI::stateValue(std::optional<BattleSide> winner, BattleSide ourSide, double ownShare, double enemyShare)
+{
+	if(winner)
+	{
+		if(*winner != BattleSide::ATTACKER && *winner != BattleSide::DEFENDER)
+			return 0.0; // draw: both armies are gone, scored like a loss
+		// units that don't keep the battle going (summoned, clones) don't count for the side that is left
+		if(*winner == ourSide)
+			enemyShare = 0.0;
+		else
+			ownShare = 0.0;
+	}
+	return std::clamp(0.5 + 0.5 * (ownShare - enemyShare), 0.0, 1.0);
+}
+
 double CMCTSBattleAI::armyValue(const CBattleInfoCallback & battle, BattleSide armySide, const DamageCache & cache)
 {
 	double value = 0;
@@ -1437,17 +1452,9 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 
 	auto evaluate = [&](const HypotheticBattle & hb) -> double
 	{
-		if(auto winner = hb.battleIsFinished())
-		{
-			if(*winner == side)
-				return 1.0;
-			if(*winner == enemySide)
-				return 0.0;
-			return 0.5;
-		}
 		const double own = armyValue(hb, side, cache) / ownStart;
 		const double enemy = armyValue(hb, enemySide, cache) / enemyStart;
-		return std::clamp(0.5 + 0.5 * (own - enemy), 0.0, 1.0);
+		return stateValue(hb.battleIsFinished(), side, own, enemy);
 	};
 
 	const double C = 1.4;
