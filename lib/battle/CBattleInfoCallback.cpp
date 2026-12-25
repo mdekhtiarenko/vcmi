@@ -133,7 +133,8 @@ ESpellCastProblem CBattleInfoCallback::battleCanCastSpell(const spells::Caster *
 	const auto side = playerToSide(player);
 	if(side == BattleSide::NONE)
 		return ESpellCastProblem::INVALID;
-	if(!battleDoWeKnowAbout(side))
+	// a hero's spell needs that hero's spellbook; a unit's or an obstacle's spell needs only what this view sees
+	if(mode == spells::Mode::HERO && !battleDoWeKnowAbout(side))
 		THROW_INVALID_CALL();
 
 	if(battleTacticDist())
@@ -1211,7 +1212,9 @@ bool CBattleInfoCallback::handleObstacleTriggersForUnit(ServerCallback & spellEn
 			// treat it as hostile to whichever unit triggered it so its effect still applies (and to avoid an invalid side lookup)
 			const bool neutralObstacle = spellObstacle->casterSide != BattleSide::ATTACKER && spellObstacle->casterSide != BattleSide::DEFENDER;
 			const auto casterSide = neutralObstacle ? otherSide(side) : spellObstacle->casterSide;
-			const auto * hero = neutralObstacle ? nullptr : battleGetFightingHero(casterSide);
+			// a view that does not see the caster's hero (an AI model of the enemy's obstacle) burns with the power
+			// the obstacle keeps, without the hero's hidden skills and artifacts
+			const auto * hero = neutralObstacle || !battleDoWeKnowAbout(casterSide) ? nullptr : battleGetFightingHero(casterSide);
 			auto caster = spells::ObstacleCasterProxy(getBattle()->getSidePlayer(casterSide), hero, *spellObstacle);
 
 			if(obstacle->triggersEffects() && obstacle->getTrigger().hasValue())
@@ -2100,7 +2103,8 @@ int CBattleInfoCallback::battleGetSurrenderCost(const PlayerColor & Player) cons
 si8 CBattleInfoCallback::battleMinSpellLevel(BattleSide side) const
 {
 	const IBonusBearer * node = nullptr;
-	if(const CGHeroInstance * h = battleGetFightingHero(side))
+	// a view that does not see this side's hero (an AI model of an enemy obstacle) reads the battle-wide limits
+	if(const CGHeroInstance * h = battleDoWeKnowAbout(side) ? battleGetFightingHero(side) : nullptr)
 		node = h;
 	else
 		node = getBonusBearer();
@@ -2118,7 +2122,7 @@ si8 CBattleInfoCallback::battleMinSpellLevel(BattleSide side) const
 si8 CBattleInfoCallback::battleMaxSpellLevel(BattleSide side) const
 {
 	const IBonusBearer *node = nullptr;
-	if(const CGHeroInstance * h = battleGetFightingHero(side))
+	if(const CGHeroInstance * h = battleDoWeKnowAbout(side) ? battleGetFightingHero(side) : nullptr)
 		node = h;
 	else
 		node = getBonusBearer();

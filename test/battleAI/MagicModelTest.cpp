@@ -729,6 +729,30 @@ TEST_F(MagicModelTest, ObstaclesOnTheWay)
 	out << "OWN_FIRE_WALL model " << modelFire << std::endl << "OWN_FIRE_WALL server " << serverFire << std::endl;
 	EXPECT_EQ(modelMine.substr(modelMine.find(' ') + 1), serverMine);
 	EXPECT_EQ(modelFire.substr(modelFire.find(' ') + 1), serverFire);
+
+	// the defender's fire wall where our unit stops: the model sees it, but not the enemy hero who cast it
+	// (its secondary skills and artifacts are hidden), so the wall burns with the power it was cast with
+	SpellCreatedObstacle enemyWall = wall;
+	enemyWall.casterSide = BattleSide::DEFENDER;
+	enemyWall.pos = BattleHex(6, 3);
+	enemyWall.customSize.clear();
+	enemyWall.customSize.insert(enemyWall.pos);
+	placeObstacle(enemyWall);
+	std::string modelEnemyFire;
+	try
+	{
+		auto hb = mcts->modelBattle(BattleID(0));
+		const bool reached = hb->moveUnitAlongPath(walker->unitId(), BattleHex(6, 3));
+		modelEnemyFire = "completed=" + std::to_string(reached) + " " + describe(*hb, walker->unitId());
+	}
+	catch(const std::exception & e)
+	{
+		modelEnemyFire = std::string("exception ") + e.what();
+	}
+	EXPECT_TRUE(move(walker, BattleHex(6, 3)));
+	const std::string serverEnemyFire = describe(*serverView(), walker->unitId());
+	out << "ENEMY_FIRE_WALL model " << modelEnemyFire << std::endl << "ENEMY_FIRE_WALL server " << serverEnemyFire << std::endl;
+	EXPECT_EQ(modelEnemyFire.substr(modelEnemyFire.find(' ') + 1), serverEnemyFire);
 }
 
 /// Fear of an enemy (an Azure Dragon's ability, here certain): the frightened unit loses its turn on the server,
@@ -781,6 +805,56 @@ TEST_F(MagicModelTest, FearSkipsTurn)
 		out << "FEAR model next=" << p.nextActiveUnit << std::endl;
 		EXPECT_EQ(p.nextActiveUnit, static_cast<int32_t>(other->unitId()));
 	}
+}
+
+
+/// The opponent's familiars channel part of a hero spell's cost to the opponent hero. The model is our side's view:
+/// it does not see the enemy hero's spellbook or skills, but it sees the familiars and the enemy hero's mana,
+/// so it must give the enemy the same mana as the server, with the spell played in full and in the cheaper evaluation
+TEST_F(MagicModelTest, ManaChannelledToEnemy)
+{
+	startGame();
+	gameHandler->randomizer->setSeed(1);
+	startBattle();
+	battle()->stacks.clear();
+	const auto * target = addStack(BattleSide::DEFENDER, creatureByName("core:pikeman"), BattleHex(14, 3), 25);
+	addStack(BattleSide::ATTACKER, creatureByName("core:pikeman"), BattleHex(2, 3), 25);
+	addStack(BattleSide::DEFENDER, creatureByName("core:familiar"), BattleHex(14, 9), 10);
+
+	callback = std::make_shared<CBattleCallback>(battle()->sideToPlayer(BattleSide::ATTACKER), &client);
+	callback->onBattleStarted(battle());
+	ai = AIFactory::createBattleAI("MCTSBattleAI");
+	ai->initBattleInterface(gameHandler, callback);
+	ai->battleStart(BattleID(0), attackerSideHero, defenderSideHero, int3(4, 4, 0), attackerSideHero, defenderSideHero, BattleSide::ATTACKER, false);
+	mcts = dynamic_cast<CMCTSBattleAI *>(ai.get());
+	ASSERT_NE(mcts, nullptr);
+	gameHandler->activities->addActivity(std::make_shared<BattleActivity>(gameHandler.get(), battle()));
+	beginCombat();
+
+	const auto * spell = SpellID(SpellID::LIGHTNING_BOLT).toSpell();
+	teachSpell(attackerSideHero, spell->getId());
+	const battle::Target aim{battle::Destination(target)};
+	const int enemyManaBefore = defenderSideHero->mana;
+
+	std::map<std::string, int> modelGain;
+	for(const bool fullCast : {true, false})
+	{
+		auto hb = mcts->modelBattle(BattleID(0));
+		const int before = hb->getHeroMana(BattleSide::DEFENDER);
+		spells::BattleCast cast(hb.get(), attackerSideHero, spells::Mode::HERO, spell);
+		if(fullCast)
+			cast.cast(hb->getServerCallback(), aim);
+		else
+			cast.castEval(hb->getServerCallback(), aim);
+		modelGain[fullCast ? "cast" : "castEval"] = hb->getHeroMana(BattleSide::DEFENDER) - before;
+	}
+
+	ASSERT_TRUE(castAsHero(attackerSideHero, spell->getId(), aim));
+	const int serverGain = defenderSideHero->mana - enemyManaBefore;
+	out << "MANA_CHANNEL server=" << serverGain << " cast=" << modelGain["cast"] << " castEval=" << modelGain["castEval"] << std::endl;
+	EXPECT_GT(serverGain, 0);
+	EXPECT_EQ(modelGain["cast"], serverGain);
+	EXPECT_EQ(modelGain["castEval"], serverGain);
 }
 
 }
