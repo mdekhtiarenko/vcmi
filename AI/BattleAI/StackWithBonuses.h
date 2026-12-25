@@ -222,6 +222,10 @@ public:
 	bool moveUnitAlongPath(uint32_t id, const BattleHex & destination);
 	/// The obstacles under a unit trigger, as the server does at the end of a defend, wait, shot or attack without moving
 	void triggerObstaclesUnder(uint32_t id);
+	/// The spells of the attacker's SPELL_AFTER_ATTACK abilities, as BattleActionProcessor::handleAfterAttackCasting
+	/// casts them after every attack, a retaliation included, while both units are alive. Rolls each chance with the
+	/// generator of setRandomGenerator
+	void castAfterAttack(uint32_t attackerId, uint32_t defenderId, bool ranged);
 
 	void resetActiveUnit()
 	{
