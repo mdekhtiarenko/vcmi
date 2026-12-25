@@ -43,6 +43,8 @@
 #include "lib/json/JsonNode.h"
 #include "lib/mapObjects/CGHeroInstance.h"
 #include "lib/networkPacks/PacksForServer.h"
+#include "lib/networkPacks/PacksForClientBattle.h"
+#include "lib/networkPacks/SetStackEffect.h"
 #include "lib/spells/CSpellHandler.h"
 #include "lib/spells/ISpellMechanics.h"
 #include "lib/GameLibrary.h"
@@ -878,5 +880,129 @@ TEST_F(MagicModelTest, ManaChannelledToEnemy)
 	EXPECT_EQ(modelGain["castEval"], serverGain);
 }
 
+/// The enemy hero's spells as our AI sees them. The AI does not see the enemy's spellbook, secondary skills or
+/// artifacts; it sees the hero's window, the spells cast, the units each cast touched, the effects' rounds and the
+/// damage. After the enemy hero casts a spell once, the model must cast that spell again as the server does:
+/// mass or not, as many rounds, as much damage. A spell the enemy has not cast is not known.
+struct EnemySpellCase
+{
+	const char * spell;
+	int mastery;
+	int power;
+};
+
+class EnemyHeroSpellTest : public MagicModelTest, public ::testing::WithParamInterface<EnemySpellCase>
+{
+};
+
+TEST_P(EnemyHeroSpellTest, CastAgainAsSeen)
+{
+	const auto & c = GetParam();
+	startGame();
+	gameHandler->randomizer->setSeed(1);
+	startBattle();
+	battle()->stacks.clear();
+	auto * ourFirst = addStack(BattleSide::ATTACKER, creatureByName("core:pikeman"), BattleHex(2, 3), 40);
+	auto * ourSecond = addStack(BattleSide::ATTACKER, creatureByName("core:swordsman"), BattleHex(2, 7), 15);
+	auto * theirFirst = addStack(BattleSide::DEFENDER, creatureByName("core:pikeman"), BattleHex(14, 3), 40);
+	addStack(BattleSide::DEFENDER, creatureByName("core:swordsman"), BattleHex(14, 7), 15);
+
+	const CSpell * spell = nullptr;
+	for(const auto * s : LIBRARY->spellh->getObjects())
+		if(s->getJsonKey() == c.spell)
+			spell = s;
+	ASSERT_NE(spell, nullptr) << c.spell;
+	teachSpell(defenderSideHero, spell->getId());
+	setMagicMastery(defenderSideHero, c.mastery);
+	defenderSideHero->setPrimarySkill(PrimarySkill::SPELL_POWER, c.power, ChangeValueMode::ABSOLUTE);
+
+	callback = std::make_shared<CBattleCallback>(battle()->sideToPlayer(BattleSide::ATTACKER), &client);
+	callback->onBattleStarted(battle());
+	ai = AIFactory::createBattleAI("MCTSBattleAI");
+	ai->initBattleInterface(gameHandler, callback);
+	ai->battleStart(BattleID(0), attackerSideHero, defenderSideHero, int3(4, 4, 0), attackerSideHero, defenderSideHero, BattleSide::ATTACKER, false);
+	mcts = dynamic_cast<CMCTSBattleAI *>(ai.get());
+	ASSERT_NE(mcts, nullptr);
+	// the events a client passes to its AI
+	server.afterApply = [this](CPackForClient & pack)
+	{
+		if(auto * p = dynamic_cast<BattleSpellCast *>(&pack))
+			ai->battleSpellCast(BattleID(0), p);
+		else if(auto * p = dynamic_cast<SetStackEffect *>(&pack))
+			ai->battleStacksEffectsSet(BattleID(0), *p);
+		else if(auto * p = dynamic_cast<StacksInjured *>(&pack))
+			ai->battleStacksAttacked(BattleID(0), p->stacks, false);
+	};
+	gameHandler->activities->addActivity(std::make_shared<BattleActivity>(gameHandler.get(), battle()));
+	beginCombat();
+
+	const bool positive = spell->isPositive();
+	const CStack * firstTarget = positive ? theirFirst : ourFirst;
+	const CStack * secondTarget = positive ? theirFirst : ourSecond;
+	auto aimAt = [&](const CStack * t) { return spell->getTargetType() == spells::AimType::LOCATION ? battle::Target{battle::Destination(t->getPosition())} : battle::Target{battle::Destination(t)}; };
+
+	EXPECT_TRUE(mcts->enemyHero.spells.empty()) << c.spell << ": known before any cast";
+	ASSERT_TRUE(castAsHero(defenderSideHero, spell->getId(), aimAt(firstTarget))) << c.spell;
+	ASSERT_EQ(mcts->enemyHero.spells.size(), 1u) << c.spell;
+	auto & known = mcts->enemyHero.spell(spell->getId());
+
+	// the second cast: the model's guess first, then the server
+	battle()->getSide(BattleSide::DEFENDER).castSpellsCount = 0;
+	MCTSAction action;
+	action.kind = MCTSAction::Kind::HERO_SPELL;
+	action.unitId = battle()->stacks.back()->unitId();
+	action.spell = spell->getId();
+	action.aims.emplace_back(spell->getTargetType() == spells::AimType::LOCATION ? -1 : static_cast<int32_t>(secondTarget->unitId()), secondTarget->getPosition());
+	action.guessedHero = mcts->enemyHero.guessFor(known);
+
+	auto hb = mcts->modelBattle(BattleID(0));
+	const int manaBefore = defenderSideHero->mana;
+	const bool modelCast = CMCTSBattleAI::modelHeroSpell(hb, action);
+	const int modelMana = hb->getHeroMana(BattleSide::DEFENDER);
+	ASSERT_TRUE(castAsHero(defenderSideHero, spell->getId(), aimAt(secondTarget))) << c.spell;
+
+	std::ostringstream diff;
+	for(const auto * u : serverView()->battleGetUnitsIf([](const battle::Unit *) { return true; }))
+	{
+		const auto * m = hb->battleGetUnitByID(u->unitId());
+		if(!m)
+		{
+			diff << " unit" << u->unitId() << ":missing";
+			continue;
+		}
+		if(m->getAvailableHealth() != u->getAvailableHealth())
+			diff << " unit" << u->unitId() << ".health:" << u->getAvailableHealth() << "/" << m->getAvailableHealth();
+		auto rounds = [&](const battle::Unit * x)
+		{
+			int r = 0;
+			for(const auto & b : *x->getBonuses(Selector::source(BonusSource::SPELL_EFFECT, BonusSourceID(spell->getId()))))
+				r = std::max<int>(r, b->turnsRemain);
+			return r;
+		};
+		if(rounds(m) != rounds(u))
+			diff << " unit" << u->unitId() << ".rounds:" << rounds(u) << "/" << rounds(m);
+	}
+	const int serverMana = defenderSideHero->mana;
+	out << "ENEMY_SPELL " << c.spell << " mastery=" << c.mastery << " power=" << c.power
+		<< " known_level=" << known.minLevel << "-" << known.maxLevel << " guessed_level=" << action.guessedHero->level
+		<< " duration=" << action.guessedHero->duration << " damage_scale=" << action.guessedHero->damageScale
+		<< " model_cast=" << modelCast << " mana server=" << (manaBefore - serverMana) << " model=" << (manaBefore - modelMana)
+		<< " diffs(server/model):" << (diff.str().empty() ? " none" : diff.str()) << std::endl;
+
+	EXPECT_TRUE(modelCast) << c.spell;
+	// what the agreed rule promises: the rounds of the effects, mass or not, and the damage; the mana the cast took
+	// shows the level well enough here for the cost
+	EXPECT_TRUE(diff.str().empty()) << c.spell << diff.str();
+	EXPECT_EQ(manaBefore - modelMana, manaBefore - serverMana) << c.spell;
+	server.afterApply = nullptr;
+}
+
+INSTANTIATE_TEST_SUITE_P(MagicModelTest, EnemyHeroSpellTest, ::testing::Values(
+	EnemySpellCase{"core:lightningBolt", 2, 5},
+	EnemySpellCase{"core:magicArrow", 0, 3},
+	EnemySpellCase{"core:slow", 3, 4},
+	EnemySpellCase{"core:slow", 1, 4},
+	EnemySpellCase{"core:bless", 0, 6},
+	EnemySpellCase{"core:curse", 3, 2}));
 }
 #endif

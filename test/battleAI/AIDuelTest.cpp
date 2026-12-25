@@ -36,6 +36,8 @@
 #include "lib/callback/CBattleCallback.h"
 #include "lib/callback/IClient.h"
 #include "lib/networkPacks/PacksForServer.h"
+#include "lib/networkPacks/PacksForClientBattle.h"
+#include "lib/networkPacks/SetStackEffect.h"
 #include "server/CGameHandler.h"
 #include "lib/callback/GameRandomizer.h"
 #include "lib/gameState/CGameState.h"
@@ -222,6 +224,22 @@ TEST_F(AIDuelTest, WholeBattleBetweenTwoAIs)
 		sd.ai->initBattleInterface(gameHandler, sd.callback);
 		sd.ai->battleStart(BattleID(0), attackerSideHero, defenderSideHero, int3(4, 4, 0), attackerSideHero, defenderSideHero, side, false);
 	}
+
+	// the battle events a client passes to its AIs (CAdventureAI): casts, effects, spell damage
+	server.afterApply = [&](CPackForClient & pack)
+	{
+		for(auto & sd : sides)
+		{
+			if(!sd.ai)
+				continue;
+			if(auto * p = dynamic_cast<BattleSpellCast *>(&pack))
+				sd.ai->battleSpellCast(BattleID(0), p);
+			else if(auto * p = dynamic_cast<SetStackEffect *>(&pack))
+				sd.ai->battleStacksEffectsSet(BattleID(0), *p);
+			else if(auto * p = dynamic_cast<StacksInjured *>(&pack))
+				sd.ai->battleStacksAttacked(BattleID(0), p->stacks, false);
+		}
+	};
 
 	gameHandler->activities->addActivity(std::make_shared<BattleActivity>(gameHandler.get(), battle()));
 	beginCombat();
