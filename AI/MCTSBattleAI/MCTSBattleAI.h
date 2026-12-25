@@ -68,7 +68,7 @@ class Unit;
 /// One action of the reduced action set, stored as a description so that it can be replayed on a fresh state
 struct MCTSAction
 {
-	enum class Kind : uint8_t { ATTACK, MOVE, DEFEND, HERO_SPELL, WAIT };
+	enum class Kind : uint8_t { ATTACK, MOVE, DEFEND, HERO_SPELL, WAIT, HEAL, CATAPULT };
 
 	Kind kind = Kind::DEFEND;
 	uint32_t unitId = 0;
@@ -77,6 +77,8 @@ struct MCTSAction
 	BattleHex from = BattleHex::INVALID; // melee: hex to attack from; move: destination
 	BattleHex defenderPos = BattleHex::INVALID;
 	int distance = 0; // movement distance for melee attacks, as PotentialTargets computes it
+	// HEAL: the first aid tent's own rule picks the unit (the server's automatic heal), else it heals targetId
+	bool automaticTarget = false;
 
 	// HERO_SPELL: the hero of the side of unitId casts the spell; every aim is a unit (by id, wherever it stands
 	// then) or a hex when there is no unit
@@ -243,6 +245,11 @@ public:
 	static int64_t rollDamage(const DamageRange & range, int32_t attackerCount, std::mt19937_64 & rng);
 	/// Seed of the generator for one iteration of one decision, so that every rollout can be replayed
 	static uint64_t iterationSeed(uint32_t seed, uint64_t decision, uint64_t iteration);
+	/// Value of a search state for `ourSide`, from 0 to 1: 0.5 + 0.5 * (ownShare - enemyShare), where a share is the army
+	/// value left against the army value at the start of the decision. The same formula for a battle that is over and one
+	/// that isn't: a win counts the enemy share as 0, a loss counts our share as 0, so a costly win scores below a
+	/// cheap unfinished fight. A draw (`winner` is NONE) scores 0, like a total loss.
+	static double stateValue(std::optional<BattleSide> winner, BattleSide ourSide, double ownShare, double enemyShare);
 	/// Sum over alive units of a side: value of one creature * health left / health of one creature
 	static double armyValue(const CBattleInfoCallback & battle, BattleSide side, const DamageCache & cache);
 	static MCTSPrediction snapshot(const CBattleInfoCallback & battle);

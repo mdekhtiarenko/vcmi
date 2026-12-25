@@ -82,13 +82,15 @@ public:
 	PlayerColor sideToPlayer(BattleSide side) const;
 	bool playerHasAccessToHeroInfo(const PlayerColor & player, const CGHeroInstance * h) const;
 	TownFortifications battleGetFortifications() const;
-	bool battleHasHero(BattleSide side) const;
+	/// virtual for BattleProxy, which hides the hero object of a side its subject does not know, but not the hero itself
+	virtual bool battleHasHero(BattleSide side) const;
 	int32_t battleCastSpells(BattleSide side) const; //how many spells has given side cast
 	/// Mana the hero has in this battle (a hypothetical battle may have spent some); for a hero not in the battle, its own mana
 	int32_t battleGetHeroMana(const CGHeroInstance * hero) const;
 	const CGHeroInstance * battleGetFightingHero(BattleSide side) const; //deprecated for players callback, easy to get wrong
 	const CArmedInstance * battleGetArmyObject(BattleSide side) const;
-	InfoAboutHero battleGetHeroInfo(BattleSide side) const;
+	/// What a player sees of the side's hero in battle; virtual for the same reason as battleHasHero
+	virtual InfoAboutHero battleGetHeroInfo(BattleSide side) const;
 
 	// for determining state of a part of the wall; format: parameter [0] - keep, [1] - bottom tower, [2] - bottom wall,
 	// [3] - below gate, [4] - over gate, [5] - upper wall, [6] - uppert tower, [7] - gate; returned value: 1 - intact, 2 - damaged, 3 - destroyed; 0 - no battle
@@ -107,7 +109,7 @@ public:
 	///returns player that controls given stack; mind control included
 	PlayerColor battleGetOwner(const battle::Unit * unit) const;
 
-	///returns hero that controls given stack; nullptr if none; mind control included
+	///returns hero that controls given stack; nullptr if none or if this view does not know that side; mind control included
 	const CGHeroInstance * battleGetOwnerHero(const battle::Unit * unit) const;
 
 	///check that stacks are controlled by the same (sameOwner) or opposing (!sameOwner) player(s)
