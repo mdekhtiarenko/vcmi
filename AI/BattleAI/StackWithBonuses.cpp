@@ -13,6 +13,9 @@
 #include <vcmi/events/EventBus.h>
 
 #include "../../lib/battle/BattleLayout.h"
+#include "../../lib/battle/CObstacleInstance.h"
+#include "../../lib/GameLibrary.h"
+#include "../../lib/IGameSettings.h"
 #include "../../lib/CStack.h"
 #include "../../lib/mapObjects/CGHeroInstance.h"
 #include "../../lib/gameState/GameStatePackVisitor.h"
@@ -398,7 +401,23 @@ void HypotheticBattle::nextRound()
 		if(forUpdate->alive())
 			forUpdate->afterNewRound();
 	}
-	//TODO: obstacles (battleTurnPassed)
+
+	// as BattleInfo::nextRound and BattleFlowProcessor::startNextRound: spell obstacles count down,
+	// and those whose time ran out are removed
+	std::vector<uint32_t> timed;
+	for(const auto & obstacle : getAllObstacles())
+		if(const auto * spellObstacle = dynamic_cast<const SpellCreatedObstacle *>(obstacle.get()))
+			if(spellObstacle->turnsRemaining > 0)
+				timed.push_back(spellObstacle->uniqueID);
+	for(auto obstacleId : timed)
+		spellObstacleForUpdate(obstacleId)->battleTurnPassed();
+	std::vector<uint32_t> expired;
+	for(const auto & obstacle : getAllObstacles())
+		if(const auto * spellObstacle = dynamic_cast<const SpellCreatedObstacle *>(obstacle.get()))
+			if(spellObstacle->turnsRemaining == 0)
+				expired.push_back(spellObstacle->uniqueID);
+	for(auto obstacleId : expired)
+		removeObstacle(obstacleId);
 
 	// as BattleFlowProcessor::removeGhosts before the next unit acts: an expired clone leaves the battle
 	for(auto id : ids)
@@ -514,19 +533,155 @@ void HypotheticBattle::setWallState(EWallPart partOfWall, EWallState state)
 	wallStates[partOfWall] = state;
 }
 
+IBattleInfo::ObstacleCList HypotheticBattle::getAllObstacles() const
+{
+	if(localObstacles)
+		return *localObstacles;
+	return BattleProxy::getAllObstacles();
+}
+
+IBattleInfo::ObstacleCList & HypotheticBattle::obstaclesForUpdate()
+{
+	if(!localObstacles)
+		localObstacles = BattleProxy::getAllObstacles();
+	return *localObstacles;
+}
+
+std::shared_ptr<SpellCreatedObstacle> HypotheticBattle::spellObstacleForUpdate(uint32_t id)
+{
+	for(auto & obstacle : obstaclesForUpdate())
+	{
+		if(obstacle->uniqueID != static_cast<si32>(id))
+			continue;
+		const auto * spellObstacle = dynamic_cast<const SpellCreatedObstacle *>(obstacle.get());
+		if(!spellObstacle)
+			return nullptr;
+		// the live battle's obstacle is shared with every other model, so it is copied before a change
+		auto copy = std::make_shared<SpellCreatedObstacle>(*spellObstacle);
+		obstacle = copy;
+		return copy;
+	}
+	return nullptr;
+}
+
 void HypotheticBattle::addObstacle(const ObstacleChanges & changes)
 {
-	//TODO:HypotheticBattle::addObstacle
+	auto obstacle = std::make_shared<SpellCreatedObstacle>();
+	obstacle->fromInfo(changes);
+	obstaclesForUpdate().push_back(obstacle);
 }
 
 void HypotheticBattle::updateObstacle(const ObstacleChanges& changes)
 {
-	//TODO:HypotheticBattle::updateObstacle
+	// as BattleInfo::updateObstacle: only the "revealed" property changes
+	SpellCreatedObstacle changed;
+	changed.fromInfo(changes);
+	if(auto obstacle = spellObstacleForUpdate(changes.id))
+		obstacle->revealed = changed.revealed;
 }
 
 void HypotheticBattle::removeObstacle(uint32_t id)
 {
-	//TODO:HypotheticBattle::removeObstacle
+	auto & obstacles = obstaclesForUpdate();
+	vstd::erase_if(obstacles, [id](const std::shared_ptr<const CObstacleInstance> & o) { return o->uniqueID == static_cast<si32>(id); });
+}
+
+bool HypotheticBattle::moveUnitAlongPath(uint32_t id, const BattleHex & destination)
+{
+	auto unit = getForUpdate(id);
+	const BattleHex start = unit->getPosition();
+	BattleHex dest = destination;
+	if(start == dest)
+		return true;
+
+	auto accessibility = getAccessibility(unit.get());
+	BattleHexArray passed;
+	// obstacles on the starting position are ignored
+	passed.insert(start);
+	if(unit->doubleWide())
+		passed.insert(unit->occupiedHex());
+
+	// a double wide unit may stand on the destination with its other half
+	if(unit->doubleWide() && !accessibility.accessible(dest, unit.get()))
+	{
+		BattleHex shifted = dest.cloneInDirection(unit->headDirection(), false);
+		if(accessibility.accessible(shifted, unit.get()))
+			dest = shifted;
+	}
+
+	auto [path, pathDistance] = getPath(start, dest, unit.get());
+	// the server accepts only a move to a hex within the unit's reach; a search may still try another one,
+	// planned in another state of the battle, and then the move fails
+	{
+		const auto reachability = getReachability(unit.get());
+		if(!reachability.isReachable(dest) || reachability.distances.at(dest.toInt()) > static_cast<uint32_t>(unit->getMovementRange(0)))
+			return false;
+	}
+	bool movementSuccess = true;
+
+	if(unit->hasBonusOfType(BonusType::FLYING))
+	{
+		moveUnit(id, dest);
+	}
+	else
+	{
+		const int range = unit->getMovementRange(0);
+		const int tilesToMove = std::max<int>(static_cast<int>(path.size()) - range, 0);
+		int movementsLeft = static_cast<int>(path.size()) - 1;
+		path.insert(start);
+
+		// the obstacles that this model sees: our side's view, with what the model changed
+		auto obstacleOn = [this](const BattleHex & hex)
+		{
+			return hex.isValid() && !battleGetAllObstaclesOnPos(hex, false).empty();
+		};
+
+		while(movementSuccess)
+		{
+			if(movementsLeft < tilesToMove)
+				break;
+			BattleHex reached;
+			for(bool obstacleHit = false; !obstacleHit && movementsLeft >= tilesToMove; --movementsLeft)
+			{
+				const BattleHex hex = path[movementsLeft];
+				reached = hex;
+				// a walk onto something ends this part of the movement, and that obstacle is checked
+				if(obstacleOn(hex) || (unit->doubleWide() && obstacleOn(unit->occupiedHex(hex))))
+					obstacleHit = true;
+				if(!obstacleHit)
+					passed.insert(hex);
+			}
+			if(reached.isValid())
+				moveUnit(id, reached);
+
+			// the destination is handled below, as on the server
+			if(unit->getPosition() == dest)
+				break;
+			if(start != unit->getPosition())
+			{
+				movementSuccess &= handleObstacleTriggersForUnit(*getServerCallback(), *unit, passed);
+				passed.insert(unit->getPosition());
+				if(unit->doubleWide())
+					passed.insert(unit->occupiedHex());
+			}
+		}
+	}
+
+	if(LIBRARY->engineSettings()->getBoolean(EGameSettings::COMBAT_ONE_HEX_TRIGGERS_OBSTACLES))
+	{
+		if(dest == battle::Unit::occupiedHex(start, unit->doubleWide(), unit->unitSide())
+			|| start == battle::Unit::occupiedHex(dest, unit->doubleWide(), unit->unitSide()))
+			passed.clear();
+	}
+	// the obstacle on the final position affects flying and walking units alike
+	movementSuccess &= handleObstacleTriggersForUnit(*getServerCallback(), *unit, passed);
+	return movementSuccess && unit->alive();
+}
+
+void HypotheticBattle::triggerObstaclesUnder(uint32_t id)
+{
+	auto unit = getForUpdate(id);
+	handleObstacleTriggersForUnit(*getServerCallback(), *unit);
 }
 
 uint32_t HypotheticBattle::nextUnitId() const

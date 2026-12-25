@@ -496,6 +496,8 @@ public:
 				const BattleSide side = active->unitSide();
 				hb->addUnitBonus(id, defendBonuses(*active));
 				hb->getForUpdate(id)->setTurnStatus(battle::UnitTurnStatus::DEFENDED);
+				// defend.lua ends with the obstacles under the unit (fire wall, quicksand)
+				hb->triggerObstaclesUnder(id);
 				std::vector<battle::Units> queue;
 				hb->battleGetTurnOrder(queue, 1, 0, 0, side);
 				if(!queue.empty() && queue.front().empty())
@@ -570,6 +572,16 @@ public:
 	}
 
 	bool battleOngoing() const { return !gameState()->currentBattles.empty(); }
+
+	/// as BattleTestFixture::addObstacle, which the fixture keeps to itself
+	void placeObstacle(SpellCreatedObstacle & obstacle)
+	{
+		obstacle.uniqueID = battle()->nextObstacleId();
+		BattleObstaclesChanged pack;
+		pack.battleID = BattleID(0);
+		obstacle.toInfo(pack.change);
+		gameHandler->sendAndApply(pack);
+	}
 };
 
 TEST_F(MagicModelTest, HeroSpellsOnServerAndInModel)
@@ -621,6 +633,102 @@ TEST_F(MagicModelTest, HeroSpellsOnServerAndInModel)
 
 	out << "SUMMARY cases=" << cases << " with_differences=" << casesWithDiffs << " server_rejected=" << casesRejectedByServer
 		<< " no_target=" << casesWithoutTarget << " model_exceptions=" << modelCrashes << std::endl;
+}
+
+
+/// Units walking through obstacles in the model and on the server. The model is our side's (the attacker's) view:
+/// it does not know the defender's hidden quicksand, so its unit walks on, while the server stops it there.
+/// Our own mine and fire wall are known, and must work in the model as on the server.
+TEST_F(MagicModelTest, ObstaclesOnTheWay)
+{
+	startGame();
+	gameHandler->randomizer->setSeed(1);
+	startBattle();
+	battle()->stacks.clear();
+	const auto * walker = addStack(BattleSide::ATTACKER, creatureByName("core:pikeman"), BattleHex(2, 3), 25);
+	const auto * mineVictim = addStack(BattleSide::DEFENDER, creatureByName("core:pikeman"), BattleHex(14, 7), 25);
+	const auto * fireVictim = addStack(BattleSide::DEFENDER, creatureByName("core:pikeman"), BattleHex(14, 9), 25);
+
+	callback = std::make_shared<CBattleCallback>(battle()->sideToPlayer(BattleSide::ATTACKER), &client);
+	callback->onBattleStarted(battle());
+	ai = AIFactory::createBattleAI("MCTSBattleAI");
+	ai->initBattleInterface(gameHandler, callback);
+	ai->battleStart(BattleID(0), attackerSideHero, defenderSideHero, int3(4, 4, 0), attackerSideHero, defenderSideHero, BattleSide::ATTACKER, false);
+	mcts = dynamic_cast<CMCTSBattleAI *>(ai.get());
+	ASSERT_NE(mcts, nullptr);
+	gameHandler->activities->addActivity(std::make_shared<BattleActivity>(gameHandler.get(), battle()));
+	beginCombat();
+
+	auto describe = [](const CBattleInfoCallback & cb, uint32_t id)
+	{
+		const auto * u = cb.battleGetUnitByID(id);
+		return "position=" + std::to_string(u->getPosition().toInt()) + " health=" + std::to_string(u->getAvailableHealth())
+			+ " obstacles=" + std::to_string(cb.battleGetAllObstacles().size());
+	};
+
+	// the defender's hidden quicksand on the attacker's way
+	addQuicksand(BattleHex(4, 3));
+	{
+		auto hb = mcts->modelBattle(BattleID(0));
+		const bool completed = hb->moveUnitAlongPath(walker->unitId(), BattleHex(5, 3));
+		out << "ENEMY_QUICKSAND model completed=" << completed << " " << describe(*hb, walker->unitId()) << std::endl;
+		// the model does not know the quicksand, so its unit walks through
+		EXPECT_TRUE(completed);
+		EXPECT_EQ(hb->battleGetUnitByID(walker->unitId())->getPosition(), BattleHex(5, 3));
+	}
+	EXPECT_TRUE(move(walker, BattleHex(5, 3)));
+	out << "ENEMY_QUICKSAND server " << describe(*serverView(), walker->unitId()) << std::endl;
+	EXPECT_EQ(walker->getPosition(), BattleHex(4, 3));
+	{
+		auto hb = mcts->modelBattle(BattleID(0));
+		out << "ENEMY_QUICKSAND model after the server revealed it: obstacles=" << hb->battleGetAllObstacles().size() << std::endl;
+	}
+
+	// our hidden mine on the defender's way
+	SpellCreatedObstacle mine;
+	mine.ID = SpellID(SpellID::LAND_MINE).getNum();
+	mine.obstacleType = CObstacleInstance::SPELL_CREATED;
+	mine.pos = BattleHex(12, 7);
+	mine.customSize.insert(mine.pos);
+	mine.casterSide = BattleSide::ATTACKER;
+	mine.hidden = true;
+	mine.passable = true;
+	mine.trigger = spellByName("core:landMineTrigger");
+	mine.removeOnTrigger = true;
+	mine.casterSpellPower = 5;
+	mine.spellLevel = 1;
+	placeObstacle(mine);
+
+	// our fire wall where the other defender stops
+	SpellCreatedObstacle wall;
+	wall.ID = SpellID(SpellID::FIRE_WALL).getNum();
+	wall.obstacleType = CObstacleInstance::SPELL_CREATED;
+	wall.pos = BattleHex(12, 9);
+	wall.customSize.insert(wall.pos);
+	wall.casterSide = BattleSide::ATTACKER;
+	wall.passable = true;
+	wall.trigger = spellByName("core:fireWallTrigger");
+	wall.turnsRemaining = 2;
+	wall.casterSpellPower = 5;
+	wall.spellLevel = 1;
+	placeObstacle(wall);
+
+	std::string modelMine, modelFire;
+	{
+		auto hb = mcts->modelBattle(BattleID(0));
+		const bool completed = hb->moveUnitAlongPath(mineVictim->unitId(), BattleHex(11, 7));
+		modelMine = "completed=" + std::to_string(completed) + " " + describe(*hb, mineVictim->unitId());
+		const bool reached = hb->moveUnitAlongPath(fireVictim->unitId(), BattleHex(12, 9));
+		modelFire = "completed=" + std::to_string(reached) + " " + describe(*hb, fireVictim->unitId());
+	}
+	EXPECT_TRUE(move(mineVictim, BattleHex(11, 7)));
+	const std::string serverMine = describe(*serverView(), mineVictim->unitId());
+	EXPECT_TRUE(move(fireVictim, BattleHex(12, 9)));
+	const std::string serverFire = describe(*serverView(), fireVictim->unitId());
+	out << "OWN_MINE model " << modelMine << std::endl << "OWN_MINE server " << serverMine << std::endl;
+	out << "OWN_FIRE_WALL model " << modelFire << std::endl << "OWN_FIRE_WALL server " << serverFire << std::endl;
+	EXPECT_EQ(modelMine.substr(modelMine.find(' ') + 1), serverMine);
+	EXPECT_EQ(modelFire.substr(modelFire.find(' ') + 1), serverFire);
 }
 
 }

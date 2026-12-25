@@ -19,6 +19,7 @@ class CGHeroInstance;
 class CStack;
 class ISpellCaster;
 class SpellCastEnvironment;
+class ServerCallback;
 class CSpell;
 struct CObstacleInstance;
 class IBonusBearer;
@@ -62,8 +63,8 @@ public:
 
 	std::vector<std::shared_ptr<const CObstacleInstance>> battleGetAllObstaclesOnPos(const BattleHex & tile, bool onlyBlocking = true, std::optional<BattleSide> perspective = std::nullopt) const override;
 	std::vector<std::shared_ptr<const CObstacleInstance>> getAllAffectedObstaclesByStack(const battle::Unit * unit, const BattleHexArray & passed) const override;
-	//Handle obstacle damage here, requires SpellCastEnvironment
-	bool handleObstacleTriggersForUnit(SpellCastEnvironment & spellEnv, const battle::Unit & unit, const BattleHexArray & passed = {}) const;
+	//Handle obstacle damage here, requires a server callback that applies the changes
+	bool handleObstacleTriggersForUnit(ServerCallback & spellEnv, const battle::Unit & unit, const BattleHexArray & passed = {}) const;
 
 	const CStack * battleGetStackByPos(const BattleHex & pos, bool onlyAlive = true) const;
 

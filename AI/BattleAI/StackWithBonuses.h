@@ -19,6 +19,7 @@
 #include "../../lib/battle/CUnitState.h"
 
 class HypotheticBattle;
+struct SpellCreatedObstacle;
 
 ///Fake random generator, used by AI to evaluate random server behavior
 class RNGStub final : public vstd::RNG
@@ -163,6 +164,9 @@ public:
 	EWallState getWallState(EWallPart partOfWall) const override;
 	void setWallState(EWallPart partOfWall, EWallState state) override;
 
+	/// Obstacles the model knows about: what the live battle shows to our side, changed by the model.
+	/// Hidden obstacles of the other side are not in the live view, so they are not in the model either.
+	ObstacleCList getAllObstacles() const override;
 	void addObstacle(const ObstacleChanges & changes) override;
 	void updateObstacle(const ObstacleChanges& changes) override;
 	void removeObstacle(uint32_t id) override;
@@ -182,6 +186,13 @@ public:
 
 	void makeWait(const battle::Unit * activeStack);
 
+	/// Walks the unit to the destination as BattleActionProcessor::moveStack does outside a siege:
+	/// tile by tile, stopping at obstacles, which trigger (mines, fire wall) and may end the move (quicksand).
+	/// Returns false when an obstacle stopped the unit or it died on the way.
+	bool moveUnitAlongPath(uint32_t id, const BattleHex & destination);
+	/// The obstacles under a unit trigger, as the server does at the end of a defend, wait, shot or attack without moving
+	void triggerObstaclesUnder(uint32_t id);
+
 	void resetActiveUnit()
 	{
 		activeUnitId = -1;
@@ -192,6 +203,12 @@ public:
 
 private:
 	std::map<EWallPart, EWallState> wallStates;
+
+	/// set once the model changes an obstacle; until then the obstacles are read from the live battle
+	std::optional<ObstacleCList> localObstacles;
+	ObstacleCList & obstaclesForUpdate();
+	/// a copy of a spell obstacle that the model may change, put in place of the shared one
+	std::shared_ptr<SpellCreatedObstacle> spellObstacleForUpdate(uint32_t id);
 
 	class HypotheticServerCallback : public ServerCallback
 	{

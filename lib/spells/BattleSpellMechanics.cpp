@@ -367,6 +367,9 @@ void BattleSpellMechanics::cast(ServerCallback * server, const Target & target)
 	affectedUnits.clear();
 
 	const CGHeroInstance * otherHero = nullptr;
+	// the opponent hero matters only for mana channel of a hero cast, so a view that does not see that hero
+	// (an AI model of the battle) can still run passive casts such as obstacle triggers
+	if(mode == Mode::HERO)
 	{
 		//check it there is opponent hero
 		const BattleSide otherSide = battle()->otherSide(casterSide);
