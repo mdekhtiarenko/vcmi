@@ -6,6 +6,10 @@
  * (one attack or one move per enemy, plus defend and wait), greedy rollouts and an
  * army-value evaluation.
  *
+ * Every attack in the model rolls its damage, luck and death blow the way the server does, from a
+ * seeded generator, and units roll good morale (an extra turn) and bad morale (a lost turn) with the
+ * chances of the game settings.
+ *
  * Settings come from environment variables:
  *   VCMI_MCTS_ITERS   iterations per decision (default 100)
  *   VCMI_MCTS_ROLLOUT_ROUNDS  rollout length in battle rounds: a rollout plays the rest of the round it starts in
@@ -13,12 +17,6 @@
  *   VCMI_MCTS_SEED    rollout RNG seed (default 1)
  *   VCMI_MCTS_MAX_MS  safety time cap per decision in ms (default 2000)
  *   VCMI_MCTS_STATS   file to append one line per decision to (default: none)
- *   VCMI_MCTS_DAMAGE  "random" (default): every attack in the model rolls its damage the way the
- *                     server does, from a seeded generator; "average": the old deterministic model
- *                     that always takes the middle of the damage range
- *   VCMI_MCTS_LUCK_MORALE  1 (default): with random damage, the model also rolls luck and death blow
- *                     for every attack, good morale (an extra turn) after a unit acts and bad morale
- *                     (a lost turn) when a unit gets its turn, with the chances of the game settings; 0: off
  *   VCMI_MCTS_SPELLS  1 (default): the search also tries spells of our own hero, as one more action of the
  *                     unit whose turn it is (the hero casts in our units' turns, once a round, and the unit
  *                     still acts after it, as on the server); 0: units only
@@ -97,7 +95,7 @@ struct MCTSAction
 	std::string toString() const;
 };
 
-/// Randomness of the search model. Without a generator the model is the old deterministic one.
+/// Randomness of the search model: the generator for damage rolls (an attack needs one), and luck, death blow and morale on or off.
 struct MCTSChance
 {
 	std::mt19937_64 * rng = nullptr;
@@ -167,8 +165,6 @@ public:
 		int maxMs = 2000;
 		std::string statsFile;
 		std::string label; // free text written to every stats line (e.g. the duel seed)
-		bool randomDamage = true;
-		bool luckMorale = true;
 		int predictSamples = 0;
 		bool heroSpells = true;
 		bool enemyHeroSpells = true;
