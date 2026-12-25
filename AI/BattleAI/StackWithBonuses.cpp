@@ -89,7 +89,7 @@ StackWithBonuses::StackWithBonuses(const HypotheticBattle * Owner, const battle:
 
 	// as CStack::localInit for a stack without a garrison base: bonuses of the side's army (and, through it,
 	// of the hero and the battle) and of the creature type
-	if(const CArmedInstance * army = Owner->getSideArmy(side))
+	if(const CArmedInstance * army = Owner->armyForAddedUnit(side))
 	{
 		CStackBasicDescriptor base(info.type, info.count);
 		addedUnitBearer = std::make_shared<CStack>(&base, player, id, side, *army, Owner->battleTerrainType());

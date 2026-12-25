@@ -10,6 +10,7 @@
 #include "StdInc.h"
 #include "BattleProxy.h"
 #include "Unit.h"
+#include "../gameState/InfoAboutArmy.h"
 
 ///BattleProxy
 
@@ -70,12 +71,15 @@ PlayerColor BattleProxy::getSidePlayer(BattleSide side) const
 
 const CArmedInstance * BattleProxy::getSideArmy(BattleSide side) const
 {
-	//state getters are not subject to access checks, those are performed by callback methods
+	if(!battleDoWeKnowAbout(side))
+		return nullptr;
 	return subject->getBattle()->getSideArmy(side);
 }
 
 const CGHeroInstance * BattleProxy::getSideHero(BattleSide side) const
 {
+	if(!battleDoWeKnowAbout(side))
+		return nullptr;
 	return subject->getBattle()->getSideHero(side);
 }
 
@@ -129,3 +133,12 @@ const IBonusBearer * BattleProxy::getBonusBearer() const
 	return subject->getBonusBearer();
 }
 
+bool BattleProxy::battleHasHero(BattleSide side) const
+{
+	return subject->battleHasHero(side);
+}
+
+InfoAboutHero BattleProxy::battleGetHeroInfo(BattleSide side) const
+{
+	return subject->battleGetHeroInfo(side);
+}
