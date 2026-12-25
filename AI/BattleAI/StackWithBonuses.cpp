@@ -15,6 +15,7 @@
 #include "../../lib/battle/BattleLayout.h"
 #include "../../lib/battle/actions/AutomaticActions.h"
 #include "../../lib/bonuses/BonusSelector.h"
+#include "../../lib/bonuses/BonusParameters.h"
 #include "../../lib/spells/CSpellHandler.h"
 #include "../../lib/spells/ISpellMechanics.h"
 #include "../../lib/battle/CObstacleInstance.h"
@@ -551,16 +552,15 @@ void HypotheticBattle::nextRound()
 
 	std::vector<uint32_t> ids;
 	for(auto unit : getUnitsIf([](const battle::Unit *) { return true; }))
-		if(unit->alive() || (!isFirstRound && !unit->getBonuses(Bonus::NTurns)->empty()))
-			ids.push_back(unit->unitId());
+		ids.push_back(unit->unitId());
 
 	for(auto id : ids)
 	{
 		auto forUpdate = getForUpdate(id);
 		if(!isFirstRound)
 			forUpdate->reduceDurations();
-		if(forUpdate->alive())
-			forUpdate->afterNewRound();
+		// BattleInfo::nextRound starts the new round for every unit, a dead one too
+		forUpdate->afterNewRound();
 	}
 
 	// as BattleInfo::nextRound and BattleFlowProcessor::startNextRound: spell obstacles count down,
@@ -971,6 +971,103 @@ bool HypotheticBattle::moveUnitAlongPath(uint32_t id, const BattleHex & destinat
 	// the obstacle on the final position affects flying and walking units alike
 	movementSuccess &= handleObstacleTriggersForUnit(*getServerCallback(), *unit, passed);
 	return movementSuccess && unit->alive();
+}
+
+void HypotheticBattle::regenerateUnit(uint32_t id)
+{
+	auto unit = getForUpdate(id);
+	if(!unit->alive() || unit->waited() || !unit->hasBonusOfType(BonusType::HP_REGENERATION))
+		return;
+
+	// the health bonus may have dropped below the health the unit has: then nothing is restored
+	const int32_t lostHealth = static_cast<int32_t>(unit->getMaxHealth()) - unit->getFirstHPleft();
+	if(lostHealth <= 0)
+		return;
+
+	int64_t toHeal = std::min(lostHealth, unit->valOfBonuses(BonusType::HP_REGENERATION));
+	if(toHeal > 0)
+		unit->heal(toHeal, EHealLevel::HEAL, EHealPower::PERMANENT);
+}
+
+namespace
+{
+bool bindingBroken(const HypotheticBattle & battle, const battle::Unit & unit)
+{
+	// as BattleFlowProcessor::tryUnbindStack: each binder must be alive and adjacent
+	const auto adjacent = battle.battleAdjacentUnits(&unit);
+	for(const auto & b : *unit.getBonusesOfType(BonusType::BIND_EFFECT))
+	{
+		if(!b->parameters)
+			return false;
+		const auto * binder = battle.battleGetUnitByID(b->parameters->toNumber());
+		if(binder && vstd::contains(adjacent, binder))
+			return false;
+	}
+	return true;
+}
+}
+
+void HypotheticBattle::removeBrokenBindings()
+{
+	std::vector<uint32_t> freed;
+	for(const auto * unit : getUnitsIf([](const battle::Unit * u) { return u->alive() && u->hasBonusOfType(BonusType::BIND_EFFECT); }))
+		if(bindingBroken(*this, *unit))
+			freed.push_back(unit->unitId());
+
+	for(auto id : freed)
+	{
+		getForUpdate(id)->removeUnitBonus(Selector::type()(BonusType::BIND_EFFECT));
+		bonusTreeVersion++;
+	}
+}
+
+void HypotheticBattle::startUnitTurn(uint32_t id)
+{
+	auto unit = getForUpdate(id);
+	if(!unit->alive())
+		return;
+
+	if(unit->hasBonusOfType(BonusType::BIND_EFFECT) && bindingBroken(*this, *unit))
+	{
+		unit->removeUnitBonus(Selector::type()(BonusType::BIND_EFFECT));
+		bonusTreeVersion++;
+	}
+
+	// poison: the health bonus of the spell drops by 10 more each turn, down to the limit of the POISON ability
+	if(unit->hasBonusOfType(BonusType::POISON) && !unit->waited())
+	{
+		const auto poisonHealth = Selector::source(BonusSource::SPELL_EFFECT, BonusSourceID(SpellID(SpellID::POISON)))
+			.And(Selector::type()(BonusType::STACK_HEALTH));
+		if(auto b = unit->getBonus(poisonHealth))
+		{
+			const int32_t val = std::max(b->val - 10, -unit->valOfBonuses(BonusType::POISON));
+			if(val < b->val)
+			{
+				Bonus changed(*b);
+				changed.val = val;
+				unit->removeUnitBonus(poisonHealth);
+				unit->addUnitBonus({changed});
+				bonusTreeVersion++;
+			}
+		}
+	}
+
+	// mana drain: once a round from the hero opposing the player that controls the unit (a hypnotized unit drains
+	// its own hero's side)
+	if(unit->hasBonusOfType(BonusType::MANA_DRAIN) && !unit->drainedMana)
+	{
+		const BattleSide opponent = otherSide(unit->controllingSide());
+		// battleHasHero, not getSideHero: the enemy hero object is hidden from the player, its mana is not
+		if(battleHasHero(opponent))
+		{
+			const int32_t drained = std::min(unit->valOfBonuses(BonusType::MANA_DRAIN), getHeroMana(opponent));
+			if(drained > 0)
+			{
+				unit->drainedMana = true;
+				heroManaSpent[opponent] += drained;
+			}
+		}
+	}
 }
 
 void HypotheticBattle::triggerObstaclesUnder(uint32_t id)

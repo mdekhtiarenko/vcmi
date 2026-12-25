@@ -270,8 +270,10 @@ std::optional<MCTSAction> berserkAction(HypotheticBattle & hb, const battle::Uni
 void finishTurnOnce(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved)
 {
 	hb->resetActiveUnit();
-	// BattleFlowProcessor::onActionMade: the gate follows the units after every action
+	// BattleFlowProcessor::onActionMade: the gate follows the units after every action, and a unit whose binder
+	// died or moved away is freed
 	hb->updateGateState();
+	hb->removeBrokenBindings();
 
 	if(hb->battleIsFinished())
 		return;
@@ -293,6 +295,8 @@ void finishTurnOnce(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMov
 	}
 
 	const battle::Unit * next = queue.front().front();
+	// BattleFlowProcessor::getNextStack: regeneration comes before everything else
+	hb->regenerateUnit(next->unitId());
 	hb->nextTurn(next->unitId(), BattleUnitTurnReason::TURN_QUEUE);
 }
 
@@ -345,7 +349,14 @@ void finishTurn(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved, 
 			continue;
 		}
 
-		// BattleFlowProcessor::stackTurnTrigger: fear of an enemy, then the unit skips its turn
+		// BattleFlowProcessor::stackTurnTrigger: a broken binding, poison and mana drain, then fear of an enemy,
+		// which makes the unit skip its turn
+		hb->startUnitTurn(state->unitId());
+		if(!state->alive())
+		{
+			finishTurnOnce(hb, unitSide);
+			continue;
+		}
 		if(chance.luckMorale && chance.rng && state->hasBonusOfType(BonusType::FEARFUL)
 			&& chance.rollPercent(state->valOfBonuses(BonusType::FEARFUL)))
 		{
@@ -1290,6 +1301,7 @@ void CMCTSBattleAI::applyAction(std::shared_ptr<HypotheticBattle> hb, const MCTS
 	if(action.kind == MCTSAction::Kind::HERO_SPELL)
 	{
 		performAction(hb, action, cache, chance);
+		hb->removeBrokenBindings();
 		// BattleFlowProcessor::onActionMade after a hero's spell: the unit whose turn it was keeps it, unless the spell
 		// killed it, it can't move (blind, stone, paralysis) or it got berserk, which makes it attack at once
 		const auto * active = hb->battleActiveUnit();
@@ -1310,6 +1322,8 @@ void CMCTSBattleAI::applyAction(std::shared_ptr<HypotheticBattle> hb, const MCTS
 	}
 	if(!performAction(hb, action, cache, chance))
 		finishTurn(hb, moverSide, cache, chance);
+	else
+		hb->removeBrokenBindings(); // good morale: the same unit acts again
 }
 
 double CMCTSBattleAI::stateValue(std::optional<BattleSide> winner, BattleSide ourSide, double ownShare, double enemyShare)

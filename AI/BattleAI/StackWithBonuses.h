@@ -224,6 +224,16 @@ public:
 	bool moveUnitAlongPath(uint32_t id, const BattleHex & destination);
 	/// The obstacles under a unit trigger, as the server does at the end of a defend, wait, shot or attack without moving
 	void triggerObstaclesUnder(uint32_t id);
+	/// Regeneration as BattleFlowProcessor::getNextStack gives it to the unit next in the turn order: the health
+	/// that HP_REGENERATION restores, if the unit has not waited in this round
+	void regenerateUnit(uint32_t id);
+	/// The effects of BattleFlowProcessor::stackTurnTrigger when the unit gets a turn that the server does not
+	/// play by itself: the unit is freed when its binder is gone, poison takes more health (not after a wait),
+	/// a mana-draining unit drains the opposing hero once a round. Fear is rolled by the caller
+	void startUnitTurn(uint32_t id);
+	/// BattleFlowProcessor::removeBrokenBindings after every action: a unit whose binder died or is no longer
+	/// adjacent is freed
+	void removeBrokenBindings();
 
 	void resetActiveUnit()
 	{
