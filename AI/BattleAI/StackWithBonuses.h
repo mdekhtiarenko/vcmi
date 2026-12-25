@@ -170,6 +170,13 @@ public:
 	EWallState getWallState(EWallPart partOfWall) const override;
 	void setWallState(EWallPart partOfWall, EWallState state) override;
 
+	/// The gate as the model left it, else as the live battle shows it
+	EGateState getGateState() const override;
+	void setGateState(EGateState state);
+	/// BattleProcessor::updateGateState after an action: the gate stays open while a unit stands in it, closes behind
+	/// the last one, a unit or a force field on the bridge blocks it, and it is destroyed with its wall part
+	void updateGateState();
+
 	/// Obstacles the model knows about: what the live battle shows to our side, changed by the model.
 	/// Hidden obstacles of the other side are not in the live view, so they are not in the model either.
 	ObstacleCList getAllObstacles() const override;
@@ -192,8 +199,9 @@ public:
 
 	void makeWait(const battle::Unit * activeStack);
 
-	/// Walks the unit to the destination as BattleActionProcessor::moveStack does outside a siege:
-	/// tile by tile, stopping at obstacles, which trigger (mines, fire wall) and may end the move (quicksand).
+	/// Walks the unit to the destination as BattleActionProcessor::moveStack does: tile by tile, stopping at
+	/// obstacles, which trigger (mines, fire wall) and may end the move (quicksand). A defender opens the gate
+	/// when it steps into it, and the gate may close behind it on the way.
 	/// Returns false when an obstacle stopped the unit or it died on the way.
 	bool moveUnitAlongPath(uint32_t id, const BattleHex & destination);
 	/// The obstacles under a unit trigger, as the server does at the end of a defend, wait, shot or attack without moving
@@ -216,6 +224,7 @@ public:
 
 private:
 	std::map<EWallPart, EWallState> wallStates;
+	std::optional<EGateState> gateState;
 
 	/// set once the model changes an obstacle; until then the obstacles are read from the live battle
 	std::optional<ObstacleCList> localObstacles;
