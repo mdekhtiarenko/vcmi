@@ -563,8 +563,8 @@ CMCTSBattleAI::Settings CMCTSBattleAI::Settings::fromEnvironment()
 	s.spellCandidates = std::stoi(envOr("VCMI_MCTS_SPELL_CANDIDATES", "4"));
 	s.greedyRollouts = envOr("VCMI_MCTS_ROLLOUT", "greedy") != "random";
 	s.rolloutEpsilon = std::stod(envOr("VCMI_MCTS_ROLLOUT_EPS", "0.1"));
-	const std::string rolloutSpells = envOr("VCMI_MCTS_ROLLOUT_SPELLS", "0");
-	s.rolloutSpells = rolloutSpells == "plan" ? Settings::RolloutSpells::PLAN : rolloutSpells == "eval" ? Settings::RolloutSpells::EVAL : Settings::RolloutSpells::OFF;
+	const std::string rolloutSpells = envOr("VCMI_MCTS_ROLLOUT_SPELLS", "plan");
+	s.rolloutSpells = rolloutSpells == "0" ? Settings::RolloutSpells::OFF : rolloutSpells == "eval" ? Settings::RolloutSpells::EVAL : Settings::RolloutSpells::PLAN;
 	return s;
 }
 
