@@ -222,6 +222,9 @@ public:
 	bool moveUnitAlongPath(uint32_t id, const BattleHex & destination);
 	/// The obstacles under a unit trigger, as the server does at the end of a defend, wait, shot or attack without moving
 	void triggerObstaclesUnder(uint32_t id);
+	/// A defend as defend.lua applies it: +20% defence (or +1 when that rounds down to nothing) and the DEFENSIVE_STANCE
+	/// bonus until the unit's next turn, the unit marked as defending, then the obstacles under it trigger
+	void defendUnit(uint32_t id);
 
 	void resetActiveUnit()
 	{
