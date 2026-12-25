@@ -16,6 +16,7 @@
 #include "../../lib/IGameSettings.h"
 #include "../../lib/callback/IGameInfoCallback.h"
 #include "../../lib/battle/BattleAction.h"
+#include "../../lib/battle/actions/AutomaticActions.h"
 #include "../../lib/battle/actions/BattleActionType.h"
 #include "../../lib/battle/CPlayerBattleCallback.h"
 #include "../../lib/callback/CBattleCallback.h"
@@ -58,7 +59,51 @@ bool rollBadMorale(const StackWithBonuses & unit, const MCTSChance & chance)
 	return chance.rollTable(chance.badMoraleChance, chance.moraleDice, -morale);
 }
 
-void finishTurn(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved, const MCTSChance & chance);
+void finishTurn(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved, DamageCache & cache, const MCTSChance & chance);
+bool performAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & action, DamageCache & cache, const MCTSChance & chance);
+
+/// AutomaticActions::chooseBerserkAction as an action of the model: the unit attacks the nearest unit of either side,
+/// or walks towards it. Empty when the unit skips its turn.
+std::optional<MCTSAction> berserkAction(HypotheticBattle & hb, const battle::Unit & unit)
+{
+	const BattleAction ba = AutomaticActions::chooseBerserkAction(hb, unit);
+	const battle::Target target = ba.getTarget(&hb);
+
+	MCTSAction a;
+	a.unitId = unit.unitId();
+	if(ba.actionType == BattleActionID::RANGED_ATTACK && !target.empty())
+	{
+		const battle::Unit * defender = target[0].unitValue ? target[0].unitValue : hb.battleGetUnitByPos(target[0].hexValue, true);
+		if(!defender)
+			return std::nullopt;
+		a.kind = MCTSAction::Kind::ATTACK;
+		a.shooting = true;
+		a.targetId = defender->unitId();
+		a.defenderPos = defender->getPosition();
+		return a;
+	}
+	if(ba.actionType == BattleActionID::MOVE && !target.empty())
+	{
+		a.kind = MCTSAction::Kind::MOVE;
+		a.from = target[0].hexValue;
+		return a;
+	}
+	if(ba.isUnitAction() && target.size() >= 2)
+	{
+		// a melee attack: the hex to attack from, then the attacked hex
+		const battle::Unit * defender = hb.battleGetUnitByPos(target[1].hexValue, true);
+		if(!defender)
+			return std::nullopt;
+		a.kind = MCTSAction::Kind::ATTACK;
+		a.targetId = defender->unitId();
+		a.from = target[0].hexValue;
+		a.defenderPos = target[1].hexValue;
+		const auto reachability = hb.getReachability(&unit);
+		a.distance = a.from == unit.getPosition() ? 0 : static_cast<int>(reachability.distances[a.from.toInt()]);
+		return a;
+	}
+	return std::nullopt;
+}
 
 void finishTurnOnce(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved)
 {
@@ -87,21 +132,50 @@ void finishTurnOnce(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMov
 	hb->nextTurn(next->unitId(), BattleUnitTurnReason::TURN_QUEUE);
 }
 
-void finishTurn(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved, const MCTSChance & chance)
+void finishTurn(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved, DamageCache & cache, const MCTSChance & chance)
 {
 	finishTurnOnce(hb, sideThatMoved);
 
-	// units that lose their turn to bad morale; bounded, every unit can lose at most one turn per round
+	// turns the server plays by itself (BattleFlowProcessor::tryMakeAutomaticAction): a unit with bad morale loses
+	// its turn, a berserk unit attacks the nearest unit, a unit that rolls fear of an enemy loses its turn.
+	// Bounded, every unit gets at most a few turns per round.
 	for(int guard = 0; guard < 64 && !hb->battleIsFinished(); ++guard)
 	{
 		const battle::Unit * active = hb->battleActiveUnit();
 		if(!active)
 			return;
 		auto state = hb->getForUpdate(active->unitId());
-		if(!rollBadMorale(*state, chance))
-			return;
-		state->setTurnStatus(battle::UnitTurnStatus::ACTED);
-		finishTurnOnce(hb, state->unitSide());
+		const BattleSide unitSide = state->unitSide();
+
+		if(rollBadMorale(*state, chance))
+		{
+			state->setTurnStatus(battle::UnitTurnStatus::ACTED);
+			finishTurnOnce(hb, unitSide);
+			continue;
+		}
+
+		if(state->hasBonusOfType(BonusType::ATTACKS_NEAREST_CREATURE))
+		{
+			const auto forced = berserkAction(*hb, *state);
+			if(forced && performAction(hb, *forced, cache, chance))
+				continue; // good morale: the same unit acts again
+			if(!forced)
+				state->setTurnStatus(battle::UnitTurnStatus::ACTED);
+			finishTurnOnce(hb, unitSide);
+			continue;
+		}
+
+		// BattleFlowProcessor::stackTurnTrigger: fear of an enemy, then the unit skips its turn
+		if(chance.luckMorale && chance.rng && state->hasBonusOfType(BonusType::FEARFUL)
+			&& chance.rollPercent(state->valOfBonuses(BonusType::FEARFUL)))
+		{
+			state->fear = true;
+			state->setTurnStatus(battle::UnitTurnStatus::ACTED);
+			finishTurnOnce(hb, unitSide);
+			continue;
+		}
+
+		return;
 	}
 }
 
@@ -441,10 +515,13 @@ std::vector<MCTSAction> CMCTSBattleAI::generateActions(std::shared_ptr<Hypotheti
 	return result;
 }
 
-void CMCTSBattleAI::applyAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & action, DamageCache & cache, const MCTSChance & chance)
+namespace
+{
+
+/// One action of a unit, without the turn that follows. Returns true when good morale gives the unit another turn.
+bool performAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & action, DamageCache & cache, const MCTSChance & chance)
 {
 	const auto * unit = hb->battleGetUnitByID(action.unitId);
-	const BattleSide moverSide = unit->unitSide();
 
 	switch(action.kind)
 	{
@@ -465,11 +542,10 @@ void CMCTSBattleAI::applyAction(std::shared_ptr<HypotheticBattle> hb, const MCTS
 		auto updated = hb->getForUpdate(action.unitId);
 		*updated = *ap.attackerState;
 
-		if(ap.defenderDamageReduce > 0)
-		{
-			updated->removeUnitBonus(Bonus::UntilAttack);
-			updated->removeUnitBonus(Bonus::UntilOwnAttack);
-		}
+		// GameStatePackVisitor::visitBattleAttack: the attack itself ends these, also on a unit of the same side
+		// (a berserk unit), where the damage does not count as a gain
+		updated->removeUnitBonus(Bonus::UntilAttack);
+		updated->removeUnitBonus(Bonus::UntilOwnAttack);
 		if(ap.attackerDamageReduce > 0)
 			updated->removeUnitBonus(Bonus::UntilBeingAttacked);
 
@@ -509,11 +585,19 @@ void CMCTSBattleAI::applyAction(std::shared_ptr<HypotheticBattle> hb, const MCTS
 		{
 			hb->resetActiveUnit();
 			hb->nextTurn(action.unitId, BattleUnitTurnReason::MORALE);
-			return;
+			return true;
 		}
 	}
+	return false;
+}
 
-	finishTurn(hb, moverSide, chance);
+}
+
+void CMCTSBattleAI::applyAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & action, DamageCache & cache, const MCTSChance & chance)
+{
+	const BattleSide moverSide = hb->battleGetUnitByID(action.unitId)->unitSide();
+	if(!performAction(hb, action, cache, chance))
+		finishTurn(hb, moverSide, cache, chance);
 }
 
 double CMCTSBattleAI::armyValue(const CBattleInfoCallback & battle, BattleSide armySide, const DamageCache & cache)
@@ -537,7 +621,10 @@ std::shared_ptr<HypotheticBattle> CMCTSBattleAI::modelBattle(const BattleID & ba
 
 void CMCTSBattleAI::modelFinishTurn(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved)
 {
-	finishTurnOnce(hb, sideThatMoved);
+	// without chance: no morale or fear rolls, but a berserk unit still attacks the nearest unit
+	DamageCache cache;
+	cache.buildDamageCache(hb, hb->battleGetMySide());
+	finishTurn(hb, sideThatMoved, cache, MCTSChance{});
 }
 
 std::vector<MCTSAction> CMCTSBattleAI::currentActions(const BattleID & battleID, const CStack * stack) const
