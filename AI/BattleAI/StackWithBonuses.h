@@ -109,6 +109,9 @@ public:
 	void spendMana(ServerCallback * server, const int spellCost) const override;
 	std::string getDescription() const override;
 
+	/// as CStack::magicResistance: with the resistance aura of an adjacent unit of the same player (unicorns)
+	int32_t magicResistance() const override;
+
 private:
 	const IBonusBearer * origBearer;
 	/// a unit added during the battle (summoned, cloned) gets its bonuses as the server's CStack::localInit
@@ -241,6 +244,10 @@ public:
 	const scripting::Pool & getScriptContextPool() const override;
 
 private:
+	/// CStack::magicResistance reads the positions and owners of the real battle; while a unit with a resistance
+	/// aura is on the battlefield, every unit is kept as a model state, which reads them from the model
+	void keepAllUnitsForResistanceAura();
+
 	friend class StackWithBonuses;
 	/// The side's army as the bonus parent of a unit added in the model, also for a side whose army getSideArmy hides
 	const CArmedInstance * armyForAddedUnit(BattleSide side) const { return subject->getBattle()->getSideArmy(side); }
