@@ -240,6 +240,10 @@ bool sameAction(const MCTSAction & a, BattleSide mover, const SeenAction & s, bo
 		return s.type == BattleActionID::DEFEND;
 	case MCTSAction::Kind::WAIT:
 		return s.type == BattleActionID::WAIT;
+	case MCTSAction::Kind::HEAL:
+		return s.type == BattleActionID::HEAL && (a.automaticTarget || s.aims.empty() || aimIs(s.aims.front(), a.targetId, BattleHex::INVALID));
+	case MCTSAction::Kind::CATAPULT:
+		return s.type == BattleActionID::CATAPULT;
 	default:
 		return false;
 	}
@@ -249,7 +253,8 @@ bool sameAction(const MCTSAction & a, BattleSide mover, const SeenAction & s, bo
 bool sameEdge(const MCTSAction & a, const MCTSAction & b)
 {
 	return a.kind == b.kind && a.unitId == b.unitId && a.targetId == b.targetId && a.shooting == b.shooting && a.from == b.from
-		&& a.defenderPos == b.defenderPos && a.spell == b.spell && a.aims == b.aims && a.guessedHero.has_value() == b.guessedHero.has_value();
+		&& a.defenderPos == b.defenderPos && a.spell == b.spell && a.aims == b.aims && a.guessedHero.has_value() == b.guessedHero.has_value()
+		&& a.automaticTarget == b.automaticTarget;
 }
 
 /// The node the seen actions lead to from the root, or -1 when one of them is not an edge of the tree
