@@ -34,6 +34,9 @@
  *                     state (slow); "0": no spells in rollouts
  *   VCMI_MCTS_SPELL_CANDIDATES  how many of our hero's spells, each on its best target, the search tries in a
  *                     state (default 4)
+ *   VCMI_MCTS_PROFILE  1: time the phases of every decision (state copies, tree, rollouts, evaluation) and log one
+ *                     line per decision (logAi info, and the stats file); 2: also time the bonus lists of model units
+ *                     (costs more); 0 (default): off
  *   VCMI_MCTS_PREDICT_SAMPLES  how many model outcomes of the chosen action to sample for the
  *                     model-vs-server comparison of the duel harness (default 0: none)
  *
@@ -173,6 +176,7 @@ public:
 		bool heroSpells = true;
 		bool enemyHeroSpells = true;
 		int spellCandidates = 4;
+		int profile = 0; // 0 off, 1 phases, 2 phases and bonus lists
 		bool greedyRollouts = true;
 		double rolloutEpsilon = 0.1;
 		enum class RolloutSpells : uint8_t { OFF, PLAN, EVAL } rolloutSpells = RolloutSpells::PLAN;
@@ -191,6 +195,7 @@ public:
 		std::string chosen;
 		int chosenVisits = 0;
 		double chosenMean = 0;
+		std::string profile; // MCTSProfile::toString of the decision, when profiling
 	};
 
 	CMCTSBattleAI();

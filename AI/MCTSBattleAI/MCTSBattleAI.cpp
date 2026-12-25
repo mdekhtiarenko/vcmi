@@ -7,6 +7,7 @@
  */
 #include "StdInc.h"
 #include "MCTSBattleAI.h"
+#include "MCTSProfile.h"
 
 #include "../BattleAI/AttackPossibility.h"
 #include "../BattleAI/PotentialTargets.h"
@@ -604,6 +605,7 @@ CMCTSBattleAI::Settings CMCTSBattleAI::Settings::fromEnvironment()
 	s.heroSpells = envOr("VCMI_MCTS_SPELLS", "1") != "0";
 	s.enemyHeroSpells = envOr("VCMI_MCTS_ENEMY_SPELLS", "1") != "0";
 	s.spellCandidates = std::stoi(envOr("VCMI_MCTS_SPELL_CANDIDATES", "4"));
+	s.profile = std::stoi(envOr("VCMI_MCTS_PROFILE", "0"));
 	s.greedyRollouts = envOr("VCMI_MCTS_ROLLOUT", "greedy") != "random";
 	s.rolloutEpsilon = std::stod(envOr("VCMI_MCTS_ROLLOUT_EPS", "0.1"));
 	const std::string rolloutSpells = envOr("VCMI_MCTS_ROLLOUT_SPELLS", "plan");
@@ -1403,6 +1405,39 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 	const auto started = std::chrono::steady_clock::now();
 	const BattleSide enemySide = side == BattleSide::ATTACKER ? BattleSide::DEFENDER : BattleSide::ATTACKER;
 
+	// profiling (VCMI_MCTS_PROFILE): every phase below is timed into prof; the report is made when search returns
+	std::optional<MCTSProfile> profileData;
+	if(settings.profile > 0)
+	{
+		profileData.emplace();
+		profileData->timeBonusLists = settings.profile >= 2;
+		for(const auto * u : cb->getBattle(battleID)->battleGetUnitsIf([](const battle::Unit * x) { return x->alive() && !x->isGhost(); }))
+		{
+			profileData->units++;
+			profileData->unitBonuses += static_cast<int64_t>(u->getBonusBearer()->getAllBonuses(Selector::all)->size());
+		}
+		profileData->begin();
+	}
+	MCTSProfile * const prof = profileData ? &*profileData : nullptr;
+	struct ProfileReport
+	{
+		MCTSProfile * prof;
+		DecisionStats & stats;
+		std::chrono::steady_clock::time_point started;
+		~ProfileReport()
+		{
+			if(!prof)
+				return;
+			prof->end();
+			prof->wallNs = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count();
+			prof->iterations = stats.iterations;
+			stats.profile = prof->toString();
+			logAi->info("MCTS decision %d actions: %s", stats.actions, stats.profile);
+		}
+	} profileReport{prof, stats, started};
+	std::optional<MCTSProfile::Scope> setupScope;
+	setupScope.emplace(prof, MCTSProfile::SETUP);
+
 	auto root = std::make_shared<HypotheticBattle>(env.get(), cb->getBattle(battleID));
 	DamageCache cache;
 	cache.buildDamageCache(root, side);
@@ -1517,6 +1552,7 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 		return std::clamp(0.5 + 0.5 * (own - enemy), 0.0, 1.0);
 	};
 
+	setupScope.reset();
 	const double C = 1.4;
 	const uint64_t decision = decisionCounter++;
 	std::mt19937_64 chanceRng;
@@ -1540,7 +1576,11 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 			break;
 		}
 
-		auto hb = std::make_shared<HypotheticBattle>(env.get(), cb->getBattle(battleID));
+		std::shared_ptr<HypotheticBattle> hb;
+		{
+			MCTSProfile::Scope timed(prof, MCTSProfile::STATE_COPY);
+			hb = std::make_shared<HypotheticBattle>(env.get(), cb->getBattle(battleID));
+		}
 		int node = 0;
 
 		// selection and expansion
@@ -1552,6 +1592,7 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 
 			if(!n.actionsKnown)
 			{
+				MCTSProfile::Scope timed(prof, MCTSProfile::TREE_EXPAND);
 				n.actionsKnown = true;
 				const battle::Unit * active = hb->battleIsFinished() ? nullptr : hb->battleActiveUnit();
 				if(!active)
@@ -1565,6 +1606,8 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 			}
 
 			// first untried action, in the fixed order
+			std::optional<MCTSProfile::Scope> selectScope;
+			selectScope.emplace(prof, MCTSProfile::TREE_SELECT);
 			int untried = -1;
 			for(size_t i = 0; i < n.children.size(); ++i)
 				if(n.children[i] < 0)
@@ -1575,9 +1618,15 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 
 			if(untried >= 0)
 			{
+				selectScope.reset();
 				const MCTSAction action = n.actions[untried];
 				const int depth = n.depth + 1;
-				applyAction(hb, action, cache, chance);
+				{
+					MCTSProfile::Scope timed(prof, MCTSProfile::TREE_REPLAY);
+					applyAction(hb, action, cache, chance);
+				}
+				if(prof)
+					prof->replayedActions++;
 				Node child;
 				child.parent = node;
 				child.action = action;
@@ -1607,7 +1656,13 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 					best = n.children[i];
 				}
 			}
-			applyAction(hb, tree[best].action, cache, chance);
+			selectScope.reset();
+			{
+				MCTSProfile::Scope timed(prof, MCTSProfile::TREE_REPLAY);
+				applyAction(hb, tree[best].action, cache, chance);
+			}
+			if(prof)
+				prof->replayedActions++;
 			node = best;
 		}
 
@@ -1624,13 +1679,19 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 			if(settings.heroSpells && settings.rolloutSpells != Settings::RolloutSpells::OFF)
 			{
 				std::optional<MCTSAction> cast;
-				if(settings.rolloutSpells == Settings::RolloutSpells::PLAN)
-					cast = plannedCast(*hb, active);
-				else if(const auto casts = generateSpellActions(hb, active, cache, 1, enemyHeroView); !casts.empty())
-					cast = casts.front();
+				{
+					MCTSProfile::Scope timed(prof, MCTSProfile::ROLLOUT_SPELL);
+					if(settings.rolloutSpells == Settings::RolloutSpells::PLAN)
+						cast = plannedCast(*hb, active);
+					else if(const auto casts = generateSpellActions(hb, active, cache, 1, enemyHeroView); !casts.empty())
+						cast = casts.front();
+				}
 				if(cast)
 				{
-					applyAction(hb, *cast, cache, chance);
+					{
+						MCTSProfile::Scope timed(prof, MCTSProfile::ROLLOUT_APPLY);
+						applyAction(hb, *cast, cache, chance);
+					}
 					if(hb->battleIsFinished())
 						break;
 					active = hb->battleActiveUnit();
@@ -1638,26 +1699,48 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 						break;
 				}
 			}
-			auto actions = generateActions(hb, active, cache);
-			std::uniform_int_distribution<size_t> pick(0, actions.size() - 1);
-			std::uniform_real_distribution<double> unit01(0.0, 1.0);
-			if(settings.greedyRollouts && (settings.rolloutEpsilon <= 0 || unit01(rng) >= settings.rolloutEpsilon))
-				applyAction(hb, greedyAction(actions), cache, chance);
-			else
-				applyAction(hb, actions[pick(rng)], cache, chance);
+			std::vector<MCTSAction> actions;
+			{
+				MCTSProfile::Scope timed(prof, MCTSProfile::ROLLOUT_ACTIONS);
+				actions = generateActions(hb, active, cache);
+			}
+			const MCTSAction * picked = nullptr;
+			{
+				MCTSProfile::Scope timed(prof, MCTSProfile::ROLLOUT_PICK);
+				std::uniform_int_distribution<size_t> pick(0, actions.size() - 1);
+				std::uniform_real_distribution<double> unit01(0.0, 1.0);
+				if(settings.greedyRollouts && (settings.rolloutEpsilon <= 0 || unit01(rng) >= settings.rolloutEpsilon))
+					picked = &greedyAction(actions);
+				else
+					picked = &actions[pick(rng)];
+			}
+			{
+				MCTSProfile::Scope timed(prof, MCTSProfile::ROLLOUT_APPLY);
+				applyAction(hb, *picked, cache, chance);
+			}
+			if(prof)
+				prof->rolloutTurns++;
 		}
 
-		const double reward = evaluate(*hb);
-
-		for(int n = node; n >= 0; n = tree[n].parent)
+		double reward = 0;
 		{
-			tree[n].visits++;
-			tree[n].total += reward;
+			MCTSProfile::Scope timed(prof, MCTSProfile::EVALUATE);
+			reward = evaluate(*hb);
+		}
+
+		{
+			MCTSProfile::Scope timed(prof, MCTSProfile::BACKPROP);
+			for(int n = node; n >= 0; n = tree[n].parent)
+			{
+				tree[n].visits++;
+				tree[n].total += reward;
+			}
 		}
 
 		stats.iterations++;
 	}
 
+	MCTSProfile::Scope finishScope(prof, MCTSProfile::FINISH);
 	stats.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
 	stats.nodes = static_cast<int>(tree.size());
 
@@ -1718,7 +1801,10 @@ void CMCTSBattleAI::writeStats(const BattleID & battleID, const CStack * stack, 
 		<< " chosen=\"" << s.chosen << "\""
 		<< " visits=" << s.chosenVisits
 		<< " mean=" << s.chosenMean
-		<< " timeout=" << (s.timedOut ? 1 : 0) << "\n";
+		<< " timeout=" << (s.timedOut ? 1 : 0);
+	if(!s.profile.empty())
+		out << " " << s.profile;
+	out << "\n";
 }
 
 void CMCTSBattleAI::activeStack(const BattleID & battleID, const CStack * stack)

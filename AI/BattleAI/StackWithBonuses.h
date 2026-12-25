@@ -23,6 +23,19 @@ class HypotheticBattle;
 class CStack;
 struct SpellCreatedObstacle;
 
+/// Counters for profiling a search over models (MCTSBattleAI, VCMI_MCTS_PROFILE): off by default. When on, every unit
+/// state copied into a model is counted and timed, and every bonus list a model unit assembles is counted (and timed
+/// with timeBonusLists: they are many and short, so timing them costs more than the rest), on this thread.
+struct HypotheticBattleProfile
+{
+	static thread_local bool enabled;
+	static thread_local bool timeBonusLists;
+	static thread_local int64_t unitCopies;
+	static thread_local int64_t unitCopyNs;
+	static thread_local int64_t bonusLists;
+	static thread_local int64_t bonusListNs;
+};
+
 ///Fake random generator, used by AI to evaluate random server behavior
 class RNGStub final : public vstd::RNG
 {
