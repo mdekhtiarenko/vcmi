@@ -388,12 +388,13 @@ bool strike(HypotheticBattle & hb, uint32_t attackerId, uint32_t defenderId, Bat
 		lucky = luck > 0 && chance.rollTable(chance.goodLuckChance, chance.luckDice, luck);
 		unlucky = luck < 0 && chance.rollTable(chance.badLuckChance, chance.luckDice, -luck);
 		deathBlow = chance.rollPercent(attacker->valOfBonuses(BonusType::DOUBLE_DAMAGE_CHANCE));
-		// hero artillery skill doubles ballista damage. The enemy hero's secondary skills are hidden from the player
+		// hero artillery skill doubles ballista damage. As on the server, the skill is that of the hero of the unit's
+		// own side, also while the unit is hypnotized. The enemy hero's secondary skills are hidden from the player
 		// (VCMI shows only what they do to the units), so for an enemy ballista the model does not know the skill
-		const BattleSide ownerSide = hb.playerToSide(hb.battleGetOwner(attacker.get()));
+		const BattleSide unitSide = attacker->unitSide();
 		const BattleSide viewSide = hb.battleGetMySide();
-		const bool known = ownerSide != BattleSide::NONE && (viewSide == BattleSide::ALL_KNOWING || viewSide == ownerSide);
-		const auto * hero = known ? hb.battleGetOwnerHero(attacker.get()) : nullptr;
+		const bool known = viewSide == BattleSide::ALL_KNOWING || viewSide == unitSide;
+		const auto * hero = known ? hb.battleGetFightingHero(unitSide) : nullptr;
 		if(hero)
 			doubleDamage = chance.rollPercent(hero->valOfBonuses(BonusType::BONUS_DAMAGE_CHANCE, BonusSubtypeID(attacker->creatureId())));
 	}
