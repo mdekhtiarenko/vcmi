@@ -411,6 +411,9 @@ bool strike(HypotheticBattle & hb, uint32_t attackerId, uint32_t defenderId, Bat
 		int64_t damage = CMCTSBattleAI::rollDamage(range.damage, attacker->getCount(), *chance.rng);
 		victim->damage(damage);
 		victim->removeUnitBonus(Bonus::UntilBeingAttacked);
+		// BattleActionProcessor::makeAttack: a unit hit beside the target took indirect damage
+		if(secondary)
+			victim->removeUnitBonus(Bonus::UntilTakingIndirectDamage);
 	}
 
 	attacker->afterAttack(ranged, counter);
@@ -422,6 +425,22 @@ bool strike(HypotheticBattle & hb, uint32_t attackerId, uint32_t defenderId, Bat
 
 /// A whole attack action with rolled damage, in the order of BattleActionProcessor::performAttackSequence
 /// (melee) and makeRangedAttack (shooting): first strike, the attacks, one retaliation, double attacks.
+/// BattleActionProcessor::performAttackSequence: the bonuses that end after a full sequence of attacks and counterattacks
+/// (UNTIL_AFTER_ATTACK_SEQUENCE). Taken before the sequence, so that those it adds, such as Blind, survive it
+std::vector<Bonus> bonusesUntilAfterAttackSequence(const battle::Unit & unit)
+{
+	std::vector<Bonus> result;
+	for(const auto & bonus : *unit.getAllBonuses(Bonus::untilAfterAttackSequence))
+		result.push_back(*bonus);
+	return result;
+}
+
+void removeBonusesAfterAttackSequence(HypotheticBattle & hb, uint32_t unitId, const std::vector<Bonus> & bonuses)
+{
+	if(!bonuses.empty())
+		hb.removeUnitBonus(unitId, bonuses);
+}
+
 void resolveAttack(HypotheticBattle & hb, const MCTSAction & action, [[maybe_unused]] DamageCache & cache, const MCTSChance & chance)
 {
 	const uint32_t attackerId = action.unitId;
@@ -452,6 +471,9 @@ void resolveAttack(HypotheticBattle & hb, const MCTSAction & action, [[maybe_unu
 		// the server attacks the hex the defender stands on (makeAutomaticAttack is given defenderPos)
 		const BattleHex targetHex = action.defenderPos.isValid() && defender->coversPos(action.defenderPos) ? action.defenderPos : defender->getPosition();
 
+		const auto attackerBonusesToRemove = bonusesUntilAfterAttackSequence(*attacker);
+		const auto defenderBonusesToRemove = bonusesUntilAfterAttackSequence(*defender);
+
 		for(int i = 0; i < totalAttacks; ++i)
 		{
 			if(i == 0 && firstStrike && defender->ableToRetaliate() && retaliationAllowed)
@@ -463,6 +485,8 @@ void resolveAttack(HypotheticBattle & hb, const MCTSAction & action, [[maybe_unu
 			if(attacker->alive() && retaliationAllowed && i == 0 && !firstStrike && defender->alive() && defender->ableToRetaliate())
 				strike(hb, defenderId, attackerId, attacker->getPosition(), 0, false, true, chance);
 		}
+		removeBonusesAfterAttackSequence(hb, attackerId, attackerBonusesToRemove);
+		removeBonusesAfterAttackSequence(hb, defenderId, defenderBonusesToRemove);
 		// attacking without moving triggers the obstacle under the attacker; a unit that moved was charged on the way
 		if(!moves)
 			hb.triggerObstaclesUnder(attackerId);
@@ -480,6 +504,10 @@ void resolveAttack(HypotheticBattle & hb, const MCTSAction & action, [[maybe_unu
 	if(!firstStrike && attacker->shots.canUse())
 		strike(hb, attackerId, defenderId, targetHex, 0, true, false, chance);
 
+	// BattleActionProcessor::makeShooting takes these after the opening shot
+	const auto attackerBonusesToRemove = bonusesUntilAfterAttackSequence(*attacker);
+	const auto defenderBonusesToRemove = bonusesUntilAfterAttackSequence(*defender);
+
 	if(defender->alive()
 		&& defender->hasBonusOfType(BonusType::RANGED_RETALIATION)
 		&& !attacker->hasBonusOfType(BonusType::BLOCKS_RANGED_RETALIATION)
@@ -494,6 +522,9 @@ void resolveAttack(HypotheticBattle & hb, const MCTSAction & action, [[maybe_unu
 	for(int i = firstStrike ? 0 : 1; i < totalRangedAttacks; ++i)
 		if(attacker->alive() && defender->alive() && attacker->shots.canUse())
 			strike(hb, attackerId, defenderId, targetHex, 0, true, false, chance);
+
+	removeBonusesAfterAttackSequence(hb, attackerId, attackerBonusesToRemove);
+	removeBonusesAfterAttackSequence(hb, defenderId, defenderBonusesToRemove);
 
 	// rangedAttack.lua: the obstacle under the shooter triggers after the shot
 	hb.triggerObstaclesUnder(attackerId);
