@@ -478,7 +478,7 @@ const CGHeroInstance * CBattleInfoEssentials::battleGetOwnerHero(const battle::U
 {
 	THROW_IF_NOT_BATTLE();
 	const auto side = playerToSide(battleGetOwner(unit));
-	if(side == BattleSide::NONE)
+	if(side == BattleSide::NONE || !battleDoWeKnowAbout(side))
 		return nullptr;
 	return getBattle()->getSideHero(side);
 }
