@@ -431,6 +431,9 @@ void resolveAttack(HypotheticBattle & hb, const MCTSAction & action, [[maybe_unu
 	{
 		auto attacker = hb.getForUpdate(attackerId);
 		auto defender = hb.getForUpdate(defenderId);
+		// meleeAttack.lua: where the unit started and how far it could go, for a unit that returns after the strike
+		const BattleHex startPosition = attacker->getPosition();
+		const int startMovementRange = static_cast<int>(attacker->getMovementRange(0));
 		const bool moves = action.from.isValid() && action.from != attacker->getPosition();
 		// an action planned in another state of the battle may no longer reach its target here; the server
 		// would refuse such an attack, so nothing happens
@@ -463,6 +466,21 @@ void resolveAttack(HypotheticBattle & hb, const MCTSAction & action, [[maybe_unu
 			if(attacker->alive() && retaliationAllowed && i == 0 && !firstStrike && defender->alive() && defender->ableToRetaliate())
 				strike(hb, defenderId, attackerId, attacker->getPosition(), 0, false, true, chance);
 		}
+
+		// meleeAttackAndReturn.lua: a RETURN_AFTER_STRIKE unit (harpies) goes back towards where it started; speed lost
+		// during the attack shortens the way back, which starts at the position to return to
+		if(attacker->alive()
+			&& attacker->getPosition() != startPosition
+			&& attacker->hasBonusOfType(BonusType::RETURN_AFTER_STRIKE)
+			&& !attacker->hasBonusOfType(BonusType::NOT_ACTIVE)
+			&& !attacker->hasBonusOfType(BonusType::BIND_EFFECT))
+		{
+			const auto path = hb.getPath(attacker->getPosition(), startPosition, attacker.get()).first;
+			const int stepsLost = std::max(0, startMovementRange - static_cast<int>(attacker->getMovementRange(0)));
+			if(stepsLost < static_cast<int>(path.size()))
+				hb.moveUnitAlongPath(attackerId, path[stepsLost]);
+		}
+
 		// attacking without moving triggers the obstacle under the attacker; a unit that moved was charged on the way
 		if(!moves)
 			hb.triggerObstaclesUnder(attackerId);
