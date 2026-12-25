@@ -19,7 +19,7 @@
 #include "../../callback/GameRandomizer.h"
 #include "../../mapObjects/CGHeroInstance.h"
 
-static double calculateTowerAttackValue(const CBattleInfoCallback & battle, const CStack * attacker, const CStack * target)
+static double calculateTowerAttackValue(const CBattleInfoCallback & battle, const battle::Unit * attacker, const battle::Unit * target)
 {
 	double unitValue = target->unitType()->getAIValue();
 	double singleHpValue = unitValue / static_cast<double>(target->getMaxHealth());
@@ -37,7 +37,7 @@ static double calculateTowerAttackValue(const CBattleInfoCallback & battle, cons
 }
 
 /// Hero of the side of the unit takes control of the unit instead of the CPU, by the MANUAL_CONTROL bonus for the creature
-static bool rollManualControl(const CBattleInfoCallback & battle, const CStack & unit, CreatureID creature, GameRandomizer & randomizer)
+static bool rollManualControl(const CBattleInfoCallback & battle, const battle::Unit & unit, CreatureID creature, GameRandomizer & randomizer)
 {
 	const CGHeroInstance * owner = battle.battleGetOwnerHero(&unit);
 	return owner && randomizer.rollCombatAbility(owner->id, owner->valOfBonuses(BonusType::MANUAL_CONTROL, BonusSubtypeID(creature)));
@@ -56,17 +56,18 @@ static std::optional<BattleAction> chooseBadMoraleAction(const CBattleInfoCallba
 	return BattleAction::makeBadMorale(&unit);
 }
 
-static std::optional<BattleAction> chooseRangedUnitAction(const CBattleInfoCallback & battle, const CStack & unit, GameRandomizer & randomizer)
+static std::optional<BattleAction> chooseRangedUnitAction(const CBattleInfoCallback & battle, const battle::Unit & unit, const AutomaticActions::ManualControl & manualControl)
 {
-	const CStack * next = &unit;
+	const battle::Unit * next = &unit;
 
 	if(!next->hasBonusOfType(BonusType::CPU_CONTROLLED) || (!battle.battleCanShoot(next) && next->isMeleeAttacker()))
 		return std::nullopt;
 
-	if(rollManualControl(battle, unit, next->unitType()->getId(), randomizer))
+	if(manualControl(unit, next->unitType()->getId()))
 		return std::nullopt;
 
-	const TStacks possibleTargets = battle.battleGetStacksIf([&next, &battle](const CStack * s)
+	// units in the order of the battle's list, as the server keeps its stacks: the first of equal targets wins
+	const battle::Units possibleTargets = battle.battleGetUnitsIf([&next, &battle](const battle::Unit * s)
 	{
 		return battle.battleMatchOwner(next, s) && s->isValidTarget() && battle.battleCanShoot(next, s->getPosition());
 	});
@@ -78,7 +79,7 @@ static std::optional<BattleAction> chooseRangedUnitAction(const CBattleInfoCallb
 		bool isParalyzed;
 		bool isMachine;
 		double towerAttackValue;
-		const CStack * stack;
+		const battle::Unit * stack;
 	};
 
 	const auto & getCanAttackNextTurn = [&battle] (const battle::Unit * unit)
@@ -103,7 +104,7 @@ static std::optional<BattleAction> chooseRangedUnitAction(const CBattleInfoCallb
 
 	std::vector<TargetInfo> targetsInfo;
 
-	for (const CStack * possibleTarget : possibleTargets)
+	for (const battle::Unit * possibleTarget : possibleTargets)
 	{
 		bool isMachine = possibleTarget->unitType()->warMachine != ArtifactID::NONE;
 		bool isParalyzed = possibleTarget->hasBonusOfType(BonusType::NOT_ACTIVE) && !isMachine;
@@ -150,7 +151,7 @@ static std::optional<BattleAction> chooseRangedUnitAction(const CBattleInfoCallb
 	return BattleAction::makeRangedAttack(next, target->stack);
 }
 
-static std::optional<BattleAction> chooseMeleeUnitAction(const CBattleInfoCallback & battle, const CStack & unit, GameRandomizer & randomizer)
+static std::optional<BattleAction> chooseMeleeUnitAction(const CBattleInfoCallback & battle, const battle::Unit & unit, const AutomaticActions::ManualControl & manualControl)
 {
 	struct TargetInfo
 	{
@@ -159,7 +160,7 @@ static std::optional<BattleAction> chooseMeleeUnitAction(const CBattleInfoCallba
 		bool isReachable = false;
 		BattleHex attackableFromHex = BattleHex::INVALID;
 		double attackValue = -1.0;
-		const CStack * stack = nullptr;
+		const battle::Unit * stack = nullptr;
 
 		bool isBetterThan(const TargetInfo & other) const
 		{
@@ -170,26 +171,26 @@ static std::optional<BattleAction> chooseMeleeUnitAction(const CBattleInfoCallba
 		}
 	};
 
-	const CStack * actingStack = &unit;
+	const battle::Unit * actingStack = &unit;
 
 	if (!actingStack->hasBonusOfType(BonusType::CPU_CONTROLLED) || battle.battleCanShoot(actingStack))
 		return std::nullopt;
 
-	if (rollManualControl(battle, unit, actingStack->unitType()->getId(), randomizer))
+	if (manualControl(unit, actingStack->unitType()->getId()))
 		return std::nullopt;
 
 	ReachabilityInfo reachabilityCache = battle.getReachability(actingStack);
 
-	const TStacks possibleTargets = battle.battleGetStacksIf([&actingStack, &battle](const CStack * s)
+	const battle::Units possibleTargets = battle.battleGetUnitsIf([&actingStack, &battle](const battle::Unit * s)
 	{
 		return battle.battleMatchOwner(actingStack, s) && s->isValidTarget()
-		&& (!battle.isEnemyUnitWithinSpecifiedRange(actingStack->position, s, actingStack->getMovementRange())
-		|| (battle.isEnemyUnitWithinSpecifiedRange(actingStack->position, s, actingStack->getMovementRange()) && !s->getAttackableHexes(actingStack).empty()));
+		&& (!battle.isEnemyUnitWithinSpecifiedRange(actingStack->getPosition(), s, actingStack->getMovementRange())
+		|| (battle.isEnemyUnitWithinSpecifiedRange(actingStack->getPosition(), s, actingStack->getMovementRange()) && !s->getAttackableHexes(actingStack).empty()));
 	});
 
 	TargetInfo bestTarget;
 
-	for (const CStack * possibleTarget : possibleTargets)
+	for (const battle::Unit * possibleTarget : possibleTargets)
 	{
 		bool isMachine = possibleTarget->unitType()->warMachine != ArtifactID::NONE;
 		bool isParalyzed = possibleTarget->hasBonusOfType(BonusType::NOT_ACTIVE) && !isMachine;
@@ -253,7 +254,7 @@ static std::optional<BattleAction> chooseMeleeUnitAction(const CBattleInfoCallba
 	return BattleAction::makeSkipTurn(actingStack);
 }
 
-static std::optional<BattleAction> chooseCatapultAction(const CBattleInfoCallback & battle, const CStack & unit, GameRandomizer & randomizer)
+static std::optional<BattleAction> chooseCatapultAction(const CBattleInfoCallback & battle, const battle::Unit & unit, const AutomaticActions::ManualControl & manualControl)
 {
 	if (!unit.isCatapult())
 		return std::nullopt;
@@ -261,18 +262,18 @@ static std::optional<BattleAction> chooseCatapultAction(const CBattleInfoCallbac
 	if (battle.getAttackableWallParts().empty())
 		return BattleAction::makeSkipTurn(&unit);
 
-	if (rollManualControl(battle, unit, CreatureID(CreatureID::CATAPULT), randomizer))
+	if (manualControl(unit, CreatureID(CreatureID::CATAPULT)))
 		return std::nullopt;
 
 	return BattleAction::makeCatapultShot(&unit);
 }
 
-static std::optional<BattleAction> chooseFirstAidTentAction(const CBattleInfoCallback & battle, const CStack & unit, GameRandomizer & randomizer)
+static std::optional<BattleAction> chooseFirstAidTentAction(const CBattleInfoCallback & battle, const battle::Unit & unit, const AutomaticActions::ManualControl & manualControl)
 {
 	if (!unit.isFirstAidTent())
 		return std::nullopt;
 
-	if (rollManualControl(battle, unit, CreatureID(CreatureID::FIRST_AID_TENT), randomizer))
+	if (manualControl(unit, CreatureID(CreatureID::FIRST_AID_TENT)))
 		return std::nullopt;
 
 	return BattleAction::makeHeal(&unit);
@@ -286,8 +287,16 @@ std::optional<BattleAction> AutomaticActions::chooseAction(const CBattleInfoCall
 	if(unit.hasBonusOfType(BonusType::ATTACKS_NEAREST_CREATURE))
 		return chooseBerserkAction(battle, unit);
 
+	return chooseWarMachineAction(battle, unit, [&battle, &randomizer](const battle::Unit & machine, CreatureID creature)
+	{
+		return rollManualControl(battle, machine, creature, randomizer);
+	});
+}
+
+std::optional<BattleAction> AutomaticActions::chooseWarMachineAction(const CBattleInfoCallback & battle, const battle::Unit & unit, const ManualControl & manualControl)
+{
 	for(const auto & choose : {chooseRangedUnitAction, chooseMeleeUnitAction, chooseCatapultAction, chooseFirstAidTentAction})
-		if(auto action = choose(battle, unit, randomizer))
+		if(auto action = choose(battle, unit, manualControl))
 			return action;
 
 	return std::nullopt;
