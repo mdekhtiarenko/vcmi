@@ -33,7 +33,8 @@ void actualizeEffect(TBonusListPtr target, const Bonus & ef)
 {
 	for(auto & bonus : *target) //TODO: optimize
 	{
-		if(bonus->source == BonusSource::SPELL_EFFECT && bonus->type == ef.type && bonus->subtype == ef.subtype)
+		// the same match as BattleInfo::addOrUpdateUnitBonus
+		if(bonus->source == BonusSource::SPELL_EFFECT && bonus->sid == ef.sid && bonus->type == ef.type && bonus->subtype == ef.subtype && bonus->valType == ef.valType)
 		{
 			if(bonus->turnsRemain < ef.turnsRemain)
 			{
@@ -191,7 +192,7 @@ TConstBonusListPtr StackWithBonuses::getAllBonuses(const CSelector & selector, c
 	{
 		if(selector(&bonus))
 		{
-			if(ret->getFirst(Selector::source(BonusSource::SPELL_EFFECT, bonus.sid).And(Selector::typeSubtype(bonus.type, bonus.subtype))))
+			if(ret->getFirst(Selector::source(BonusSource::SPELL_EFFECT, bonus.sid).And(Selector::typeSubtypeValueType(bonus.type, bonus.subtype, bonus.valType))))
 			{
 				actualizeEffect(ret, bonus);
 			}
@@ -229,9 +230,30 @@ void StackWithBonuses::addUnitBonus(const std::vector<Bonus> & bonus)
 
 void StackWithBonuses::updateUnitBonus(const std::vector<Bonus> & bonus)
 {
-	//TODO: optimize, actualize to last value
-
-	vstd::concatenate(bonusesToUpdate, bonus);
+	for(const Bonus & one : bonus)
+	{
+		// BattleInfo::addOrUpdateUnitBonus: a spell effect that the unit already has gets the longer duration. Here the
+		// effect may already be a local copy (reduceDurations moves the stack's timed effects into bonusesToAdd), or an
+		// earlier update; a second entry would count the effect twice
+		const auto sameEffect = [&one](const Bonus & b)
+		{
+			return b.source == BonusSource::SPELL_EFFECT && one.source == b.source && b.sid == one.sid
+				&& b.type == one.type && b.subtype == one.subtype && b.valType == one.valType;
+		};
+		auto added = std::find_if(bonusesToAdd.begin(), bonusesToAdd.end(), sameEffect);
+		if(added != bonusesToAdd.end())
+		{
+			vstd::amax(added->turnsRemain, one.turnsRemain);
+			continue;
+		}
+		auto updated = std::find_if(bonusesToUpdate.begin(), bonusesToUpdate.end(), sameEffect);
+		if(updated != bonusesToUpdate.end())
+		{
+			vstd::amax(updated->turnsRemain, one.turnsRemain);
+			continue;
+		}
+		bonusesToUpdate.push_back(one);
+	}
 	treeVersionLocal++;
 }
 
@@ -1150,6 +1172,11 @@ void HypotheticBattle::HypotheticServerCallback::apply(SetStackEffect & pack)
 
 void HypotheticBattle::HypotheticServerCallback::apply(StacksInjured & pack)
 {
+	// GameStatePackVisitor::visitStacksInjured: damage by a spell, an obstacle or a script is indirect damage
+	for(const auto & attackInfo : pack.stacks)
+		owner->getForUpdate(attackInfo.stackAttacked)->removeUnitBonus(Bonus::UntilTakingIndirectDamage);
+	owner->bonusTreeVersion++;
+
 	BattleStatePackVisitor visitor(*owner);
 	pack.visit(visitor);
 }
