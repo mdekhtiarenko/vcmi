@@ -100,6 +100,9 @@ public:
 
 	void removeUnitBonus(const CSelector & selector);
 
+	/// as CBonusSystemNode::reduceBonusDurations(Bonus::NTurns) does to a real stack at a new round
+	void reduceDurations();
+
 	void spendMana(ServerCallback * server, const int spellCost) const override;
 	std::string getDescription() const override;
 
@@ -125,6 +128,8 @@ public:
 	std::map<BattleSide, int32_t> castSpellsInModel;
 	std::map<BattleSide, std::vector<SpellID>> usedSpellsInModel;
 	bool castCountersReset = false;
+	/// rounds that began in the model, on top of the real battle's round
+	int32_t roundsInModel = 0;
 
 	void recordPack(CPackForClient & pack);
 
@@ -168,6 +173,8 @@ public:
 	std::vector<SpellID> getUsedSpells(BattleSide side) const override;
 	int32_t getCastSpells(BattleSide side) const override;
 	int32_t getHeroMana(BattleSide side) const override;
+	int32_t getRound() const override;
+	int32_t getEnchanterCounter(BattleSide side) const override;
 	int3 getLocation() const override;
 	BattleLayout getLayout() const override;
 
