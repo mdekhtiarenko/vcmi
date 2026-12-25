@@ -289,21 +289,28 @@ std::shared_ptr<StackWithBonuses> HypotheticBattle::getForUpdate(uint32_t id)
 
 battle::Units HypotheticBattle::getUnitsIf(const battle::UnitFilter & predicate) const
 {
-	battle::Units proxyed = BattleProxy::getUnitsIf(predicate);
+	// keep the real battle's order (the order the server keeps its stacks in): the turn queue breaks
+	// ties between equal units by their place in this list, so the model has to see the same order
+	battle::Units all = BattleProxy::getUnitsIf([](const battle::Unit *) { return true; });
 
 	battle::Units ret;
-	ret.reserve(proxyed.size());
+	ret.reserve(all.size() + stackStates.size());
 
-	for(auto unit : proxyed)
+	std::set<uint32_t> known;
+	for(auto unit : all)
 	{
+		known.insert(unit->unitId());
+		auto changed = stackStates.find(unit->unitId());
 		//unit was not changed, trust proxyed data
-		if(stackStates.find(unit->unitId()) == stackStates.end())
-			ret.push_back(unit);
+		const battle::Unit * current = changed == stackStates.end() ? unit : changed->second.get();
+		if(predicate(current))
+			ret.push_back(current);
 	}
 
-	for(auto id_unit : stackStates)
+	// units that exist only in the model (summoned, cloned) come after, as the server appends new stacks
+	for(const auto & id_unit : stackStates)
 	{
-		if(predicate(id_unit.second.get()))
+		if(!known.count(id_unit.first) && predicate(id_unit.second.get()))
 			ret.push_back(id_unit.second.get());
 	}
 

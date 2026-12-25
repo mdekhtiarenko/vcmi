@@ -247,6 +247,8 @@ if(ENABLE_BATTLE_AI)
 		${BATTLE_AI_TEST_SRCS}
 		battleAI/BattleEvaluatorTest.cpp
 		battleAI/SpellTargetsEvaluatorTest.cpp
+		battleAI/AIDuelTest.cpp
+		battleAI/MagicModelTest.cpp
 	)
 endif()
 
@@ -337,7 +339,7 @@ if(ENABLE_NULLKILLER2_AI)
 endif()
 
 set(vcmitest_LIBS gtest gmock vcmiMain vcmiservercommon ${SYSTEM_LIBS})
-foreach(optional_vcmitest_target IN ITEMS vcmiLua EmptyAI StupidAI MMAI TBB::tbb)
+foreach(optional_vcmitest_target IN ITEMS vcmiLua EmptyAI StupidAI MMAI MCTSBattleAI TBB::tbb)
 	if(TARGET ${optional_vcmitest_target})
 		list(APPEND vcmitest_LIBS ${optional_vcmitest_target})
 	endif()
