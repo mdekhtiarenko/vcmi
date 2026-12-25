@@ -254,6 +254,9 @@ public:
 	/// Test helpers: the search model built on the current battle state, and the end of a turn in it
 	std::shared_ptr<HypotheticBattle> modelBattle(const BattleID & battleID) const;
 	static void modelFinishTurn(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved);
+	/// The units a multi-hex attack also strikes, as CBattleInfoCallback::getAttackedCreatures picks them for the server,
+	/// in the same order (by hex, enemies first), which decides the order of their damage rolls and reactions
+	static battle::Units attackedUnits(const CBattleInfoCallback & battle, const battle::Unit * attacker, BattleHex targetHex, bool ranged);
 	/// Test helper: a HERO_SPELL action cast in full on the model, without the turn that follows; false when it can't be cast
 	static bool modelHeroSpell(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & action);
 	BattleAction toBattleAction(const BattleID & battleID, const CStack * stack, const MCTSAction & action) const;
