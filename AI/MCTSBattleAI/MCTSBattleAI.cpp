@@ -251,6 +251,8 @@ std::optional<MCTSAction> berserkAction(HypotheticBattle & hb, const battle::Uni
 void finishTurnOnce(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved)
 {
 	hb->resetActiveUnit();
+	// BattleFlowProcessor::onActionMade: the gate follows the units after every action
+	hb->updateGateState();
 
 	if(hb->battleIsFinished())
 		return;
@@ -1166,8 +1168,12 @@ bool performAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & acti
 	case MCTSAction::Kind::HERO_SPELL:
 		// not a unit action: applyAction handles the turn after it
 		castHeroSpell(*hb, action, chance);
+		hb->updateGateState();
 		return false;
 	}
+
+	// BattleFlowProcessor::onActionMade: the gate follows the units after every action, before the morale roll
+	hb->updateGateState();
 
 	// BattleFlowProcessor::onActionMade: after a unit action, good morale gives the same unit another turn
 	if(chance.luckMorale && chance.rng && action.kind != MCTSAction::Kind::DEFEND && !hb->battleIsFinished())
