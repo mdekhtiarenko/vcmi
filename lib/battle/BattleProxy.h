@@ -37,7 +37,10 @@ public:
 	ObstacleCList getAllObstacles() const override;
 
 	PlayerColor getSidePlayer(BattleSide side) const override;
+	/// nullptr for a side the subject does not know: the army object of a hero's side is the hero, whose
+	/// spellbook, artifacts and secondary skills a player does not see
 	const CArmedInstance * getSideArmy(BattleSide side) const override;
+	/// nullptr for a side the subject does not know
 	const CGHeroInstance * getSideHero(BattleSide side) const override;
 
 	ui8 getTacticDist() const override;
@@ -53,6 +56,11 @@ public:
 	int32_t getHeroMana(BattleSide side) const override;
 
 	const IBonusBearer * getBonusBearer() const override;
+
+	//////////////////////////////////////////////////////////////////////////
+	// CBattleInfoEssentials: what a player sees of a hero, from the subject, also for a side whose hero object is hidden
+	bool battleHasHero(BattleSide side) const override;
+	InfoAboutHero battleGetHeroInfo(BattleSide side) const override;
 protected:
 	Subject subject;
 };

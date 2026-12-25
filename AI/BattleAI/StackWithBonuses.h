@@ -241,6 +241,10 @@ public:
 	const scripting::Pool & getScriptContextPool() const override;
 
 private:
+	friend class StackWithBonuses;
+	/// The side's army as the bonus parent of a unit added in the model, also for a side whose army getSideArmy hides
+	const CArmedInstance * armyForAddedUnit(BattleSide side) const { return subject->getBattle()->getSideArmy(side); }
+
 	std::map<EWallPart, EWallState> wallStates;
 	std::optional<EGateState> gateState;
 
