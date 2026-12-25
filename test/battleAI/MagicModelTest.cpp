@@ -106,8 +106,9 @@ public:
 		return callback->getBattle(BattleID(0));
 	}
 
-	/// Mirrored Castle armies, neutral morale and luck so that no turn depends on a roll
-	void resetArmies()
+	/// Mirrored Castle armies, neutral morale and luck so that no turn depends on a roll.
+	/// scale multiplies every stack, for spells that would otherwise kill both armies and end the battle
+	void resetArmies(int scale = 1)
 	{
 		battle()->stacks.clear();
 		battle()->obstacles = initialObstacles;
@@ -130,7 +131,7 @@ public:
 			{
 				// as BattleInfo::addUnit does it, but with a garrison slot of its own like a real army has; units added
 				// through BattleInfo::addUnit all share one slot, and then every tie in the turn queue depends on the order units are listed in
-				CStackBasicDescriptor base(creatureByName(slot.creature), slot.count);
+				CStackBasicDescriptor base(creatureByName(slot.creature), slot.count * scale);
 				const uint32_t id = battle()->battleNextUnitId();
 				auto created = std::make_unique<CStack>(&base, battle()->getSidePlayer(side), id, side, SlotID(static_cast<int>(&slot - army.data())));
 				created->initialPosition = BattleHex(side == BattleSide::ATTACKER ? 2 : 14, slot.y);
@@ -147,20 +148,26 @@ public:
 					first = st;
 			}
 		}
-		// the first attacking unit in the queue starts: a hero casts only on a turn of its own side
+		pickStarter(first);
+		for(auto * hero : {attackerSideHero, defenderSideHero})
+			hero->mana = 999;
+	}
+
+	/// The first living attacking unit in the queue starts: a hero casts only on a turn of its own side,
+	/// and the unit whose turn it is must be alive, as in a real battle
+	void pickStarter(const battle::Unit * fallback)
+	{
 		std::vector<battle::Units> queue;
 		serverView()->battleGetTurnOrder(queue, 20, 0);
-		const battle::Unit * starter = first;
+		const battle::Unit * starter = fallback;
 		if(!queue.empty())
 			for(const auto * u : queue.front())
-				if(u->unitSide() == BattleSide::ATTACKER)
+				if(u->unitSide() == BattleSide::ATTACKER && u->alive())
 				{
 					starter = u;
 					break;
 				}
 		battle()->activeStack = starter->unitId();
-		for(auto * hero : {attackerSideHero, defenderSideHero})
-			hero->mana = 999;
 	}
 
 	static std::string bonusText(const Bonus & b)
@@ -443,6 +450,12 @@ public:
 			hurt(4, battle()->battleGetUnitByID(4)->getAvailableHealth() / 2);
 			done += " pre:griffins-dead,swordsmen-half";
 		}
+		else if(key == "core:hypnotize")
+		{
+			// hypnotize works only on a unit with little health left (with HoMM3 numbers: at most 135 at spell power 5)
+			hurt(3, battle()->battleGetUnitByID(3)->getAvailableHealth() - 100);
+			done += " pre:unit3-100hp";
+		}
 		else if(key == "core:removeObstacle")
 			done += precast(SpellID::FORCE_FIELD, battle::Target{battle::Destination(BattleHex(93))});
 		return done;
@@ -450,9 +463,17 @@ public:
 
 	void runCase(const CSpell * spell, int mastery, int rounds, bool fullCast)
 	{
-		resetArmies();
+		// with HoMM3 numbers armageddon at spell power 5 deals up to 370 damage to every unit: both armies would die
+		// and the battle would end, so the armies are doubled for it
+		resetArmies(spell->getJsonKey() == "core:armageddon" ? 2 : 1);
 		setMagicMastery(attackerSideHero, mastery);
-		const std::string prepared = prepare(spell);
+		std::string prepared = prepare(spell);
+		// prepare() may kill the unit whose turn it was; the turn then goes to a living one
+		if(!battle()->battleGetUnitByID(battle()->activeStack)->alive())
+		{
+			pickStarter(nullptr);
+			prepared += " starter:unit" + std::to_string(battle()->activeStack);
+		}
 		teachSpell(attackerSideHero, spell->getId());
 		++cases;
 		const std::string label = "CASE spell=" + spell->getJsonKey() + " level=" + std::to_string(spell->getLevel()) + " mastery=" + std::to_string(mastery) + prepared;
