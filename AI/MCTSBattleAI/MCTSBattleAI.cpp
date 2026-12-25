@@ -598,8 +598,6 @@ CMCTSBattleAI::Settings CMCTSBattleAI::Settings::fromEnvironment()
 	s.maxMs = std::stoi(envOr("VCMI_MCTS_MAX_MS", "2000"));
 	s.statsFile = envOr("VCMI_MCTS_STATS", "");
 	s.label = "duelseed=" + envOr("VCMI_DUEL_SEED", "?");
-	s.randomDamage = envOr("VCMI_MCTS_DAMAGE", "random") != "average";
-	s.luckMorale = envOr("VCMI_MCTS_LUCK_MORALE", "1") != "0";
 	s.predictSamples = std::stoi(envOr("VCMI_MCTS_PREDICT_SAMPLES", "0"));
 	s.heroSpells = envOr("VCMI_MCTS_SPELLS", "1") != "0";
 	s.enemyHeroSpells = envOr("VCMI_MCTS_ENEMY_SPELLS", "1") != "0";
@@ -1189,39 +1187,7 @@ bool performAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & acti
 	{
 	case MCTSAction::Kind::ATTACK:
 	{
-		if(chance.rng)
-		{
-			resolveAttack(*hb, action, cache, chance);
-			hb->getForUpdate(action.unitId)->setTurnStatus(battle::UnitTurnStatus::ACTED);
-			break;
-		}
-
-		const auto * defender = hb->battleGetUnitByID(action.targetId);
-		BattleAttackInfo bai(unit, defender, action.distance, action.shooting);
-		AttackPossibility ap = AttackPossibility::evaluate(bai, action.shooting ? BattleHex::INVALID : action.from, cache, hb);
-
-		// same as BattleEvaluator.cpp applies a predicted attack
-		auto updated = hb->getForUpdate(action.unitId);
-		*updated = *ap.attackerState;
-
-		// GameStatePackVisitor::visitBattleAttack: the attack itself ends these, also on a unit of the same side
-		// (a berserk unit), where the damage does not count as a gain
-		updated->removeUnitBonus(Bonus::UntilAttack);
-		updated->removeUnitBonus(Bonus::UntilOwnAttack);
-		if(ap.attackerDamageReduce > 0)
-			updated->removeUnitBonus(Bonus::UntilBeingAttacked);
-
-		for(const auto & affected : ap.affectedUnits)
-		{
-			auto other = hb->getForUpdate(affected->unitId());
-			*other = *affected;
-
-			if(ap.defenderDamageReduce > 0)
-				other->removeUnitBonus(Bonus::UntilBeingAttacked);
-			if(ap.attackerDamageReduce > 0 && ap.attack.defender->unitId() == affected->unitId())
-				other->removeUnitBonus(Bonus::UntilAttack);
-		}
-
+		resolveAttack(*hb, action, cache, chance);
 		hb->getForUpdate(action.unitId)->setTurnStatus(battle::UnitTurnStatus::ACTED);
 		break;
 	}
@@ -1353,10 +1319,13 @@ bool CMCTSBattleAI::modelHeroSpell(std::shared_ptr<HypotheticBattle> hb, const M
 
 void CMCTSBattleAI::modelFinishTurn(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved)
 {
-	// without chance: no morale or fear rolls, but a berserk unit still attacks the nearest unit
+	// no morale or fear rolls, but a berserk unit still attacks the nearest unit, with damage rolled from a fixed seed
 	DamageCache cache;
 	cache.buildDamageCache(hb, hb->battleGetMySide());
-	finishTurn(hb, sideThatMoved, cache, MCTSChance{});
+	std::mt19937_64 rng(1);
+	MCTSChance chance;
+	chance.rng = &rng;
+	finishTurn(hb, sideThatMoved, cache, chance);
 }
 
 std::vector<MCTSAction> CMCTSBattleAI::currentActions(const BattleID & battleID, const CStack * stack) const
@@ -1375,13 +1344,10 @@ std::vector<MCTSPrediction> CMCTSBattleAI::sampleOutcomes(const BattleID & battl
 	cache.buildDamageCache(root, side);
 	std::mt19937_64 chanceRng;
 	MCTSChance chance;
-	if(settings.randomDamage)
-	{
-		chance.rng = &chanceRng;
-		chance.luckMorale = settings.luckMorale;
-		if(chance.luckMorale)
-			chance.loadTables(env->game()->getSettings());
-	}
+	// the model rolls damage, luck, death blow and morale as the server does
+	chance.rng = &chanceRng;
+	chance.luckMorale = true;
+	chance.loadTables(env->game()->getSettings());
 	for(int k = 0; k < samples; ++k)
 	{
 		chanceRng.seed(seed + k);
@@ -1564,13 +1530,10 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 	const uint64_t decision = decisionCounter++;
 	std::mt19937_64 chanceRng;
 	MCTSChance chance;
-	if(settings.randomDamage)
-	{
-		chance.rng = &chanceRng;
-		chance.luckMorale = settings.luckMorale;
-		if(chance.luckMorale)
-			chance.loadTables(env->game()->getSettings());
-	}
+	// the model rolls damage, luck, death blow and morale as the server does
+	chance.rng = &chanceRng;
+	chance.luckMorale = true;
+	chance.loadTables(env->game()->getSettings());
 
 	for(int it = 0; it < settings.iterations; ++it)
 	{
