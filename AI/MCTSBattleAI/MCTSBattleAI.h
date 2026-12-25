@@ -34,6 +34,10 @@
  *                     state (slow); "0": no spells in rollouts
  *   VCMI_MCTS_SPELL_CANDIDATES  how many of our hero's spells, each on its best target, the search tries in a
  *                     state (default 4)
+ *   VCMI_MCTS_REUSE   1 (default): the tree is kept between decisions of a battle; the next decision follows the actions
+ *                     seen in the battle since (ours and the enemy's) from the old root and goes on from the node they lead
+ *                     to, with its statistics; when an action seen is not an edge of the tree, the tree starts empty; 0: a
+ *                     new tree for every decision
  *   VCMI_MCTS_PREDICT_SAMPLES  how many model outcomes of the chosen action to sample for the
  *                     model-vs-server comparison of the duel harness (default 0: none)
  *
@@ -174,6 +178,7 @@ public:
 		bool greedyRollouts = true;
 		double rolloutEpsilon = 0.1;
 		enum class RolloutSpells : uint8_t { OFF, PLAN, EVAL } rolloutSpells = RolloutSpells::PLAN;
+		bool reuseTree = true;
 
 		static Settings fromEnvironment();
 	};
@@ -189,6 +194,7 @@ public:
 		std::string chosen;
 		int chosenVisits = 0;
 		double chosenMean = 0;
+		int reusedVisits = 0; ///< visits of the subtree kept from the previous decision; 0 when the tree started empty
 	};
 
 	CMCTSBattleAI();
@@ -206,6 +212,8 @@ public:
 	void battleSpellCast(const BattleID & battleID, const BattleSpellCast * sc) override;
 	void battleStacksEffectsSet(const BattleID & battleID, const SetStackEffect & sse) override;
 	void battleStacksAttacked(const BattleID & battleID, const std::vector<BattleStackAttacked> & bsa, bool ranged) override;
+	/// every action a player sees, ours and the enemy's, for the next decision to follow in the kept tree
+	void actionFinished(const BattleID & battleID, const BattleAction & action) override;
 
 	/// What the AI knows of the enemy hero, kept up to date at every decision and by the events above
 	MCTSEnemyHero enemyHero;
@@ -269,6 +277,10 @@ private:
 		bool damageSeen = false;
 	};
 	std::optional<EnemyCast> pendingEnemyCast;
+
+	/// The tree of the last decision and the actions seen since (VCMI_MCTS_REUSE)
+	struct SearchTree;
+	std::unique_ptr<SearchTree> searchTree;
 
 	void refreshEnemyHero(const BattleID & battleID);
 	MCTSAction search(const BattleID & battleID, const CStack * stack, DecisionStats & stats);
