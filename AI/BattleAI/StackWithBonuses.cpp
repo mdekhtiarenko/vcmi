@@ -745,6 +745,12 @@ void HypotheticBattle::recordPack(CPackForClient & pack)
 		{
 			castSpellsInModel[spellCast->side]++;
 			usedSpellsInModel[spellCast->side].push_back(spellCast->spellID);
+
+			// mana the opponent's familiars channel: the spell mechanics give it to a hero this view knows
+			// with SetMana, and report it here for a hero it does not see
+			const BattleSide opponent = otherSide(spellCast->side);
+			if(spellCast->manaGained > 0 && !battleDoWeKnowAbout(opponent))
+				heroManaSpent[opponent] -= spellCast->manaGained;
 		}
 	}
 }
