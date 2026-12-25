@@ -119,6 +119,11 @@ int32_t BattleProxy::getEnchanterCounter(BattleSide side) const
 	return subject->battleGetEnchanterCounter(side);
 }
 
+int32_t BattleProxy::getHeroMana(BattleSide side) const
+{
+	return subject->getBattle()->getHeroMana(side);
+}
+
 const IBonusBearer * BattleProxy::getBonusBearer() const
 {
 	return subject->getBonusBearer();
