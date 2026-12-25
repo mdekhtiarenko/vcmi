@@ -561,6 +561,8 @@ CMCTSBattleAI::Settings CMCTSBattleAI::Settings::fromEnvironment()
 	s.heroSpells = envOr("VCMI_MCTS_SPELLS", "1") != "0";
 	s.enemyHeroSpells = envOr("VCMI_MCTS_ENEMY_SPELLS", "1") != "0";
 	s.spellCandidates = std::stoi(envOr("VCMI_MCTS_SPELL_CANDIDATES", "4"));
+	s.greedyRollouts = envOr("VCMI_MCTS_ROLLOUT", "greedy") != "random";
+	s.rolloutEpsilon = std::stod(envOr("VCMI_MCTS_ROLLOUT_EPS", "0.1"));
 	return s;
 }
 
@@ -832,6 +834,7 @@ std::vector<MCTSAction> CMCTSBattleAI::generateActions(std::shared_ptr<Hypotheti
 		a.from = ap->from;
 		a.defenderPos = ap->attack.defenderPos;
 		a.distance = ap->attack.chargeDistance;
+		a.rolloutValue = ap->attackValue();
 		result.push_back(a);
 	}
 
@@ -871,6 +874,7 @@ std::vector<MCTSAction> CMCTSBattleAI::generateActions(std::shared_ptr<Hypotheti
 			a.unitId = attacker->unitId();
 			a.targetId = id;
 			a.from = best;
+			a.rolloutValue = -bestDistance;
 			result.push_back(a);
 		}
 	}
@@ -1028,6 +1032,31 @@ std::vector<MCTSAction> CMCTSBattleAI::generateSpellActions(std::shared_ptr<Hypo
 
 namespace
 {
+
+/// The rollout's simple policy for a unit: its most valuable attack when that gains something, else a move towards the
+/// nearest enemy it can't attack, else its best attack anyway, else defend (actions of CMCTSBattleAI::generateActions)
+const MCTSAction & greedyAction(const std::vector<MCTSAction> & actions)
+{
+	const MCTSAction * attack = nullptr;
+	const MCTSAction * move = nullptr;
+	const MCTSAction * defend = nullptr;
+	for(const auto & a : actions)
+	{
+		if(a.kind == MCTSAction::Kind::ATTACK && (!attack || a.rolloutValue > attack->rolloutValue))
+			attack = &a;
+		else if(a.kind == MCTSAction::Kind::MOVE && (!move || a.rolloutValue > move->rolloutValue))
+			move = &a;
+		else if(a.kind == MCTSAction::Kind::DEFEND)
+			defend = &a;
+	}
+	if(attack && attack->rolloutValue > 0)
+		return *attack;
+	if(move)
+		return *move;
+	if(attack)
+		return *attack;
+	return defend ? *defend : actions.front();
+}
 
 /// Our hero casts the stored spell on the model, with the same random rolls as the server when chance has a generator.
 /// Returns false when the cast can't be made in this state (a target died, no mana), and then nothing changes.
@@ -1308,6 +1337,7 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 	tree[0].actions = actionsOf(root, stack);
 	tree[0].actionsKnown = true;
 	tree[0].mover = stack->unitSide();
+
 	tree[0].children.assign(tree[0].actions.size(), -1);
 	stats.actions = static_cast<int>(tree[0].actions.size());
 
@@ -1437,7 +1467,11 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 				break;
 			auto actions = generateActions(hb, active, cache);
 			std::uniform_int_distribution<size_t> pick(0, actions.size() - 1);
-			applyAction(hb, actions[pick(rng)], cache, chance);
+			std::uniform_real_distribution<double> unit01(0.0, 1.0);
+			if(settings.greedyRollouts && (settings.rolloutEpsilon <= 0 || unit01(rng) >= settings.rolloutEpsilon))
+				applyAction(hb, greedyAction(actions), cache, chance);
+			else
+				applyAction(hb, actions[pick(rng)], cache, chance);
 		}
 
 		const double reward = evaluate(*hb);

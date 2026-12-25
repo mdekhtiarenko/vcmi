@@ -3,7 +3,7 @@
  *
  * A deliberately simple Monte Carlo Tree Search battle AI used to validate the
  * experimental setup: UCT over HypotheticBattle, a reduced action set
- * (one attack or one move per enemy, plus defend), random rollouts and an
+ * (one attack or one move per enemy, plus defend), greedy rollouts and an
  * army-value evaluation.
  *
  * Settings come from environment variables:
@@ -23,6 +23,9 @@
  *                     still acts after it, as on the server); 0: units only
  *   VCMI_MCTS_ENEMY_SPELLS  1 (default): the search also lets the enemy hero cast, in the enemy's turns, the spells
  *                     it has cast in this battle so far, guessed from what a player sees (MCTSEnemyHero); 0: off
+ *   VCMI_MCTS_ROLLOUT  "greedy" (default): in a rollout every unit takes its most valuable attack, or moves towards
+ *                     the nearest enemy it can't attack, or defends; "random": a random action of the reduced set
+ *   VCMI_MCTS_ROLLOUT_EPS  with greedy rollouts, the share of unit turns that take a random action instead (default 0.1)
  *   VCMI_MCTS_SPELL_CANDIDATES  how many of our hero's spells, each on its best target, the search tries in a
  *                     state (default 4)
  *   VCMI_MCTS_PREDICT_SAMPLES  how many model outcomes of the chosen action to sample for the
@@ -70,6 +73,7 @@ struct MCTSAction
 	SpellID spell = SpellID::NONE;
 	std::vector<std::pair<int32_t, BattleHex>> aims;
 	double spellScore = 0; // the quick estimate that picked this cast among the hero's spells (for the stats)
+	double rolloutValue = 0; // for the greedy rollout: an attack's value, or minus the distance a move leaves to its enemy
 
 	/// HERO_SPELL of a hero this view does not see (the enemy's): what the AI guesses of that hero for this spell,
 	/// kept in the action so that the cast plays the same way every time; unset for our own hero
@@ -161,6 +165,8 @@ public:
 		bool heroSpells = true;
 		bool enemyHeroSpells = true;
 		int spellCandidates = 4;
+		bool greedyRollouts = true;
+		double rolloutEpsilon = 0.1;
 
 		static Settings fromEnvironment();
 	};
