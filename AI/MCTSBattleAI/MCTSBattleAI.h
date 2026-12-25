@@ -18,6 +18,11 @@
  *   VCMI_MCTS_LUCK_MORALE  1 (default): with random damage, the model also rolls luck and death blow
  *                     for every attack, good morale (an extra turn) after a unit acts and bad morale
  *                     (a lost turn) when a unit gets its turn, with the chances of the game settings; 0: off
+ *   VCMI_MCTS_SPELLS  1 (default): the search also tries spells of our own hero, as one more action of the
+ *                     unit whose turn it is (the hero casts in our units' turns, once a round, and the unit
+ *                     still acts after it, as on the server); 0: units only
+ *   VCMI_MCTS_SPELL_CANDIDATES  how many of our hero's spells, each on its best target, the search tries in a
+ *                     state (default 4)
  *   VCMI_MCTS_PREDICT_SAMPLES  how many model outcomes of the chosen action to sample for the
  *                     model-vs-server comparison of the duel harness (default 0: none)
  *
@@ -29,6 +34,7 @@
 #include "../../lib/callback/CBattleGameInterface.h"
 
 #include "../../lib/battle/IBattleInfoCallback.h"
+#include "../../lib/constants/EntityIdentifiers.h"
 
 #include <random>
 
@@ -46,7 +52,7 @@ class Unit;
 /// One action of the reduced action set, stored as a description so that it can be replayed on a fresh state
 struct MCTSAction
 {
-	enum class Kind : uint8_t { ATTACK, MOVE, DEFEND };
+	enum class Kind : uint8_t { ATTACK, MOVE, DEFEND, HERO_SPELL };
 
 	Kind kind = Kind::DEFEND;
 	uint32_t unitId = 0;
@@ -55,6 +61,12 @@ struct MCTSAction
 	BattleHex from = BattleHex::INVALID; // melee: hex to attack from; move: destination
 	BattleHex defenderPos = BattleHex::INVALID;
 	int distance = 0; // movement distance for melee attacks, as PotentialTargets computes it
+
+	// HERO_SPELL: the hero of the side of unitId casts the spell; every aim is a unit (by id, wherever it stands
+	// then) or a hex when there is no unit
+	SpellID spell = SpellID::NONE;
+	std::vector<std::pair<int32_t, BattleHex>> aims;
+	double spellScore = 0; // the quick estimate that picked this cast among the hero's spells (for the stats)
 
 	std::string toString() const;
 };
@@ -103,6 +115,8 @@ public:
 		bool randomDamage = true;
 		bool luckMorale = true;
 		int predictSamples = 0;
+		bool heroSpells = true;
+		int spellCandidates = 4;
 
 		static Settings fromEnvironment();
 	};
@@ -143,6 +157,10 @@ public:
 
 	/// The reduced action set for the active unit of hb, in a fixed order: attacks, moves, defend
 	static std::vector<MCTSAction> generateActions(std::shared_ptr<HypotheticBattle> hb, const battle::Unit * unit, DamageCache & cache);
+	/// Spells our hero (the hero of a side this view knows) can cast now, in the turn of a unit of that side: for every
+	/// spell the best target by a quick estimate (the army value the cast takes or gives at once, plus a share of the
+	/// value of the units it puts an effect on), the `limit` best spells, best first. Empty when the hero can't cast.
+	static std::vector<MCTSAction> generateSpellActions(std::shared_ptr<HypotheticBattle> hb, const battle::Unit * unit, DamageCache & cache, int limit);
 	/// Applies an action of the active unit and passes the turn to the next unit (starting a new round if needed).
 	/// With a generator in chance, attacks roll their damage like the server; without one, damage is the average.
 	static void applyAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & action, DamageCache & cache, const MCTSChance & chance = {});
