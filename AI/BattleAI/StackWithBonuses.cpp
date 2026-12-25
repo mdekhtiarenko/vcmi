@@ -18,6 +18,7 @@
 #include "../../lib/spells/CSpellHandler.h"
 #include "../../lib/spells/ISpellMechanics.h"
 #include "../../lib/battle/CObstacleInstance.h"
+#include "../../lib/entities/building/TownFortifications.h"
 #include "../../lib/GameLibrary.h"
 #include "../../lib/IGameSettings.h"
 #include "../../lib/CStack.h"
@@ -662,6 +663,51 @@ void HypotheticBattle::setWallState(EWallPart partOfWall, EWallState state)
 	wallStates[partOfWall] = state;
 }
 
+EGateState HypotheticBattle::getGateState() const
+{
+	return gateState.value_or(BattleProxy::getGateState());
+}
+
+void HypotheticBattle::setGateState(EGateState state)
+{
+	gateState = state;
+}
+
+void HypotheticBattle::updateGateState()
+{
+	// BattleProcessor::checkBattleStateChanges: only a town with walls has a gate that moves
+	if(battleGetFortifications().wallsHealth <= 0)
+		return;
+
+	// BattleProcessor::updateGateState
+	const bool hasForceFieldOnBridge = !battleGetAllObstaclesOnPos(BattleHex(BattleHex::GATE_BRIDGE), true).empty();
+	const bool hasStackAtGateInner = battleGetUnitByPos(BattleHex(BattleHex::GATE_INNER), false) != nullptr;
+	const bool hasStackAtGateOuter = battleGetUnitByPos(BattleHex(BattleHex::GATE_OUTER), false) != nullptr;
+	const bool hasStackAtGateBridge = battleGetUnitByPos(BattleHex(BattleHex::GATE_BRIDGE), false) != nullptr;
+	const bool hasWideMoat = vstd::contains_if(battleGetAllObstaclesOnPos(BattleHex(BattleHex::GATE_BRIDGE), false), [](const std::shared_ptr<const CObstacleInstance> & obst)
+	{
+		return obst->obstacleType == CObstacleInstance::MOAT;
+	});
+
+	EGateState state = getGateState();
+	if(battleGetWallState(EWallPart::GATE) == EWallState::DESTROYED)
+		state = EGateState::DESTROYED;
+	else if(state == EGateState::OPENED)
+	{
+		const bool hasStackOnLongBridge = hasStackAtGateBridge && hasWideMoat;
+		const bool gateCanClose = !hasStackAtGateInner && !hasStackAtGateOuter && !hasStackOnLongBridge;
+		state = gateCanClose ? EGateState::CLOSED : EGateState::OPENED;
+	}
+	else // CLOSED or BLOCKED
+	{
+		const bool gateBlocked = hasForceFieldOnBridge || hasStackAtGateBridge;
+		state = gateBlocked ? EGateState::BLOCKED : EGateState::CLOSED;
+	}
+
+	if(state != getGateState())
+		gateState = state;
+}
+
 IBattleInfo::ObstacleCList HypotheticBattle::getAllObstacles() const
 {
 	if(localObstacles)
@@ -748,8 +794,27 @@ bool HypotheticBattle::moveUnitAlongPath(uint32_t id, const BattleHex & destinat
 	}
 	bool movementSuccess = true;
 
+	// BattleActionProcessor::moveStack: a defender may use the gate while it is neither destroyed nor blocked
+	EGateState gate = getGateState();
+	const bool canUseGate = battleGetFortifications().wallsHealth > 0 && unit->controllingSide() == BattleSide::DEFENDER
+		&& gate != EGateState::DESTROYED && gate != EGateState::BLOCKED;
+
+	const bool hasWideMoat = vstd::contains_if(battleGetAllObstaclesOnPos(BattleHex(BattleHex::GATE_BRIDGE), false), [](const std::shared_ptr<const CObstacleInstance> & obst)
+	{
+		return obst->obstacleType == CObstacleInstance::MOAT;
+	});
+
+	auto isGateDrawbridgeHex = [hasWideMoat](const BattleHex & hex)
+	{
+		return (hasWideMoat && hex == BattleHex::GATE_BRIDGE) || hex == BattleHex::GATE_OUTER || hex == BattleHex::GATE_INNER;
+	};
+
 	if(unit->hasBonusOfType(BonusType::FLYING))
 	{
+		// a flying defender that lands in the gate opens it
+		const BattleHex otherHex = unit->doubleWide() ? unit->occupiedHex(dest) : BattleHex();
+		if(canUseGate && gate != EGateState::OPENED && (isGateDrawbridgeHex(dest) || (otherHex.isValid() && isGateDrawbridgeHex(otherHex))))
+			setGateState(EGateState::OPENED);
 		moveUnit(id, dest);
 	}
 	else
@@ -758,6 +823,50 @@ bool HypotheticBattle::moveUnitAlongPath(uint32_t id, const BattleHex & destinat
 		const int tilesToMove = std::max<int>(static_cast<int>(path.size()) - range, 0);
 		int movementsLeft = static_cast<int>(path.size()) - 1;
 		path.insert(start);
+
+		// where on the way the gate opens and where it may close again, as the server finds them
+		BattleHex openGateAtHex;
+		BattleHex gateMayCloseAtHex;
+		if(canUseGate)
+		{
+			for(int i = static_cast<int>(path.size()) - 1; i >= 0; i--)
+			{
+				auto needOpenGates = [hasWideMoat, i, &path](const BattleHex & hex)
+				{
+					if(hasWideMoat && hex == BattleHex::GATE_BRIDGE)
+						return true;
+					if(hex == BattleHex::GATE_BRIDGE && i - 1 >= 0 && path[i - 1] == BattleHex::GATE_OUTER)
+						return true;
+					return hex == BattleHex::GATE_OUTER || hex == BattleHex::GATE_INNER;
+				};
+
+				const BattleHex hex = path[i];
+				if(!openGateAtHex.isValid() && gate != EGateState::OPENED)
+				{
+					if(needOpenGates(hex) || needOpenGates(unit->occupiedHex(hex)))
+						openGateAtHex = i + 1 < static_cast<int>(path.size()) ? path[i + 1] : start;
+
+					// the gate may open and then close during the move, but not the other way around
+					if(openGateAtHex.isValid())
+						gate = EGateState::OPENED;
+				}
+
+				if(!gateMayCloseAtHex.isValid() && gate != EGateState::CLOSED)
+				{
+					if(hex == BattleHex::GATE_INNER && i - 1 >= 0 && path[i - 1] != BattleHex::GATE_OUTER)
+						gateMayCloseAtHex = path[i - 1];
+					if(hasWideMoat)
+					{
+						if(hex == BattleHex::GATE_BRIDGE && i - 1 >= 0 && path[i - 1] != BattleHex::GATE_OUTER)
+							gateMayCloseAtHex = path[i - 1];
+						else if(hex == BattleHex::GATE_OUTER && i - 1 >= 0 && path[i - 1] != BattleHex::GATE_INNER && path[i - 1] != BattleHex::GATE_BRIDGE)
+							gateMayCloseAtHex = path[i - 1];
+					}
+					else if(hex == BattleHex::GATE_OUTER && i - 1 >= 0 && path[i - 1] != BattleHex::GATE_INNER)
+						gateMayCloseAtHex = path[i - 1];
+				}
+			}
+		}
 
 		// the obstacles that this model sees: our side's view, with what the model changed
 		auto obstacleOn = [this](const BattleHex & hex)
@@ -769,19 +878,28 @@ bool HypotheticBattle::moveUnitAlongPath(uint32_t id, const BattleHex & destinat
 		{
 			if(movementsLeft < tilesToMove)
 				break;
-			BattleHex reached;
-			for(bool obstacleHit = false; !obstacleHit && movementsLeft >= tilesToMove; --movementsLeft)
+			bool gateStateChanging = false;
+			// the gate opens before the first step when the unit stands right in front of it
+			if(openGateAtHex.isValid() && openGateAtHex == start)
+				gateStateChanging = true;
+			else
 			{
-				const BattleHex hex = path[movementsLeft];
-				reached = hex;
-				// a walk onto something ends this part of the movement, and that obstacle is checked
-				if(obstacleOn(hex) || (unit->doubleWide() && obstacleOn(unit->occupiedHex(hex))))
-					obstacleHit = true;
-				if(!obstacleHit)
-					passed.insert(hex);
+				BattleHex reached;
+				for(bool obstacleHit = false; !obstacleHit && !gateStateChanging && movementsLeft >= tilesToMove; --movementsLeft)
+				{
+					const BattleHex hex = path[movementsLeft];
+					reached = hex;
+					if((openGateAtHex.isValid() && openGateAtHex == hex) || (gateMayCloseAtHex.isValid() && gateMayCloseAtHex == hex))
+						gateStateChanging = true;
+					// a walk onto something ends this part of the movement, and that obstacle is checked
+					if(obstacleOn(hex) || (unit->doubleWide() && obstacleOn(unit->occupiedHex(hex))))
+						obstacleHit = true;
+					if(!obstacleHit)
+						passed.insert(hex);
+				}
+				if(reached.isValid())
+					moveUnit(id, reached);
 			}
-			if(reached.isValid())
-				moveUnit(id, reached);
 
 			// the destination is handled below, as on the server
 			if(unit->getPosition() == dest)
@@ -792,6 +910,21 @@ bool HypotheticBattle::moveUnitAlongPath(uint32_t id, const BattleHex & destinat
 				passed.insert(unit->getPosition());
 				if(unit->doubleWide())
 					passed.insert(unit->occupiedHex());
+			}
+			if(gateStateChanging)
+			{
+				if(unit->getPosition() == openGateAtHex)
+				{
+					openGateAtHex = BattleHex();
+					// only a unit that is still alive opens the gate
+					if(unit->alive())
+						setGateState(EGateState::OPENED);
+				}
+				else if(unit->getPosition() == gateMayCloseAtHex)
+				{
+					gateMayCloseAtHex = BattleHex();
+					updateGateState();
+				}
 			}
 		}
 	}
