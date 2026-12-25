@@ -731,5 +731,57 @@ TEST_F(MagicModelTest, ObstaclesOnTheWay)
 	EXPECT_EQ(modelFire.substr(modelFire.find(' ') + 1), serverFire);
 }
 
+/// Fear of an enemy (an Azure Dragon's ability, here certain): the frightened unit loses its turn on the server,
+/// and the model's turn loop (with chance rolls) passes it over the same way.
+TEST_F(MagicModelTest, FearSkipsTurn)
+{
+	startGame();
+	gameHandler->randomizer->setSeed(1);
+	startBattle();
+	battle()->stacks.clear();
+	const auto * ours = addStack(BattleSide::ATTACKER, creatureByName("core:pikeman"), BattleHex(2, 3), 25);
+	// the second defender gets the next turn after ours (the turn order is 0 2 1), unless fear takes it
+	const auto * other = addStack(BattleSide::DEFENDER, creatureByName("core:pikeman"), BattleHex(14, 3), 25);
+	const auto * frightened = addStack(BattleSide::DEFENDER, creatureByName("core:pikeman"), BattleHex(14, 9), 25);
+	const_cast<CStack *>(frightened)->addNewBonus(std::make_shared<Bonus>(BonusDuration::PERMANENT, BonusType::FEARFUL, BonusSource::OTHER, 100, BonusSourceID()));
+
+	callback = std::make_shared<CBattleCallback>(battle()->sideToPlayer(BattleSide::ATTACKER), &client);
+	callback->onBattleStarted(battle());
+	ai = AIFactory::createBattleAI("MCTSBattleAI");
+	ai->initBattleInterface(gameHandler, callback);
+	ai->battleStart(BattleID(0), attackerSideHero, defenderSideHero, int3(4, 4, 0), attackerSideHero, defenderSideHero, BattleSide::ATTACKER, false);
+	mcts = dynamic_cast<CMCTSBattleAI *>(ai.get());
+	ASSERT_NE(mcts, nullptr);
+	gameHandler->activities->addActivity(std::make_shared<BattleActivity>(gameHandler.get(), battle()));
+	beginCombat();
+
+	ASSERT_EQ(battle()->battleActiveUnit()->unitId(), ours->unitId());
+	{
+		std::vector<battle::Units> queue;
+		serverView()->battleGetTurnOrder(queue, 10, 1);
+		std::string order;
+		for(const auto & round : queue)
+			for(const auto * u : round)
+				order += " " + std::to_string(u->unitId());
+		out << "FEAR turn order" << order << std::endl;
+	}
+	MCTSAction defend;
+	defend.kind = MCTSAction::Kind::DEFEND;
+	defend.unitId = ours->unitId();
+	const auto predictions = mcts->sampleOutcomes(BattleID(0), defend, 4, 1);
+
+	EXPECT_TRUE(act(BattleAction::makeDefend(ours)));
+	const auto * serverNext = battle()->battleActiveUnit();
+	ASSERT_NE(serverNext, nullptr);
+	out << "FEAR server next=" << serverNext->unitId() << " frightened fear=" << frightened->fear << std::endl;
+	EXPECT_EQ(serverNext->unitId(), other->unitId());
+	EXPECT_TRUE(frightened->fear);
+	for(const auto & p : predictions)
+	{
+		out << "FEAR model next=" << p.nextActiveUnit << std::endl;
+		EXPECT_EQ(p.nextActiveUnit, static_cast<int32_t>(other->unitId()));
+	}
+}
+
 }
 #endif
