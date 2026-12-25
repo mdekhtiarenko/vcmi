@@ -10,6 +10,8 @@
 #include "StdInc.h"
 #include "StackWithBonuses.h"
 
+#include <chrono>
+
 #include <vcmi/events/EventBus.h>
 
 #include "../../lib/battle/BattleLayout.h"
@@ -22,6 +24,42 @@
 #include "../../lib/networkPacks/PacksForClient.h"
 #include "../../lib/networkPacks/PacksForClientBattle.h"
 #include "../../lib/networkPacks/SetStackEffect.h"
+
+thread_local bool HypotheticBattleProfile::enabled = false;
+thread_local bool HypotheticBattleProfile::timeBonusLists = false;
+thread_local int64_t HypotheticBattleProfile::unitCopies = 0;
+thread_local int64_t HypotheticBattleProfile::unitCopyNs = 0;
+thread_local int64_t HypotheticBattleProfile::bonusLists = 0;
+thread_local int64_t HypotheticBattleProfile::bonusListNs = 0;
+
+namespace
+{
+/// times its block into a HypotheticBattleProfile counter when profiling is on
+class ProfileScope
+{
+	int64_t * ns = nullptr;
+	std::chrono::steady_clock::time_point start;
+
+public:
+	ProfileScope(int64_t & count_, int64_t & ns_, bool timed = true)
+	{
+		if(HypotheticBattleProfile::enabled)
+		{
+			++count_;
+			if(timed)
+			{
+				ns = &ns_;
+				start = std::chrono::steady_clock::now();
+			}
+		}
+	}
+	~ProfileScope()
+	{
+		if(ns)
+			*ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+	}
+};
+}
 
 void actualizeEffect(TBonusListPtr target, const Bonus & ef)
 {
@@ -145,6 +183,7 @@ SlotID StackWithBonuses::unitSlot() const
 
 TConstBonusListPtr StackWithBonuses::getAllBonuses(const CSelector & selector, const std::string & cachingStr) const
 {
+	ProfileScope profile(HypotheticBattleProfile::bonusLists, HypotheticBattleProfile::bonusListNs, HypotheticBattleProfile::timeBonusLists);
 	auto ret = std::make_shared<BonusList>();
 	TConstBonusListPtr originalList = origBearer->getAllBonuses(selector, cachingStr);
 
@@ -338,6 +377,7 @@ std::shared_ptr<StackWithBonuses> HypotheticBattle::getForUpdate(uint32_t id)
 	{
 		const battle::Unit * s = subject->battleGetUnitByID(id);
 
+		ProfileScope profile(HypotheticBattleProfile::unitCopies, HypotheticBattleProfile::unitCopyNs);
 		auto ret = std::make_shared<StackWithBonuses>(this, s);
 		stackStates[id] = ret;
 		return ret;

@@ -1,11 +1,13 @@
 set(mctsBattleAI_SRCS
 		MCTSBattleAI.cpp
+		MCTSProfile.cpp
 )
 
 set(mctsBattleAI_HEADERS
 		StdInc.h
 
 		MCTSBattleAI.h
+		MCTSProfile.h
 )
 
 assign_source_group(${mctsBattleAI_SRCS} ${mctsBattleAI_HEADERS})
