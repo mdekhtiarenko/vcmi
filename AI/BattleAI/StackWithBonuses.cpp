@@ -970,6 +970,37 @@ bool HypotheticBattle::moveUnitAlongPath(uint32_t id, const BattleHex & destinat
 	return movementSuccess && unit->alive();
 }
 
+void HypotheticBattle::defendUnit(uint32_t id)
+{
+	auto unit = getForUpdate(id);
+	auto defenceBonus = [](BonusValueType valueType, int value)
+	{
+		Bonus b(BonusDuration::STACK_GETS_TURN, BonusType::PRIMARY_SKILL, BonusSource::OTHER, value, BonusSourceID(), BonusSubtypeID(PrimarySkill::DEFENSE));
+		b.valType = valueType;
+		return b;
+	};
+	const Bonus stance = defenceBonus(BonusValueType::ADDITIVE_VALUE, unit->valOfBonuses(BonusType::DEFENSIVE_STANCE));
+	const Bonus percentage = defenceBonus(BonusValueType::PERCENT_TO_ALL, 20);
+
+	auto defence = unit->getBonuses(Selector::typeSubtype(BonusType::PRIMARY_SKILL, BonusSubtypeID(PrimarySkill::DEFENSE)));
+	BonusList withDefend = *defence;
+	withDefend.push_back(std::make_shared<Bonus>(percentage));
+	withDefend.push_back(std::make_shared<Bonus>(stance));
+
+	std::vector<Bonus> bonuses;
+	// 20% of a defence below 5 rounds down to nothing, so such a unit gets one point instead
+	if(withDefend.totalValue() == defence->totalValue())
+		bonuses = {defenceBonus(BonusValueType::ADDITIVE_VALUE, 1), stance};
+	else
+		bonuses = {percentage, stance};
+	Bonus defending(BonusDuration::STACK_GETS_TURN, BonusType::UNIT_DEFENDING, BonusSource::OTHER, 0, BonusSourceID());
+	bonuses.push_back(defending);
+
+	unit->addUnitBonus(bonuses);
+	unit->setTurnStatus(battle::UnitTurnStatus::DEFENDED);
+	triggerObstaclesUnder(id);
+}
+
 void HypotheticBattle::triggerObstaclesUnder(uint32_t id)
 {
 	auto unit = getForUpdate(id);
