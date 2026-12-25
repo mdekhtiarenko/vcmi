@@ -417,6 +417,17 @@ bool strike(HypotheticBattle & hb, uint32_t attackerId, uint32_t defenderId, Bat
 	attacker->removeUnitBonus(Bonus::UntilAttack);
 	if(!counter)
 		attacker->removeUnitBonus(Bonus::UntilOwnAttack);
+
+	// BattleActionProcessor::handleAfterAttackCasting: blinding, petrifying, cursing and the like after every attack
+	if(attacker->hasBonusOfType(BonusType::SPELL_AFTER_ATTACK))
+	{
+		std::optional<ChanceGenerator> generator;
+		if(chance.rng)
+			generator.emplace(*chance.rng);
+		hb.setRandomGenerator(generator ? &*generator : nullptr);
+		hb.castAfterAttack(attackerId, defenderId, ranged);
+		hb.setRandomGenerator(nullptr);
+	}
 	return true;
 }
 
