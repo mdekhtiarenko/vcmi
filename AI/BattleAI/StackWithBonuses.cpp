@@ -15,6 +15,10 @@
 #include "../../lib/battle/BattleLayout.h"
 #include "../../lib/battle/actions/AutomaticActions.h"
 #include "../../lib/bonuses/BonusSelector.h"
+#include "../../lib/bonuses/BonusParameters.h"
+#include "../../lib/battleScripts/IBattleEventScript.h"
+#include "../../lib/scripting/ScriptService.h"
+#include "../../lib/spells/AbilityCaster.h"
 #include "../../lib/spells/CSpellHandler.h"
 #include "../../lib/spells/ISpellMechanics.h"
 #include "../../lib/battle/CObstacleInstance.h"
@@ -537,6 +541,124 @@ BattleID HypotheticBattle::getBattleID() const
 int32_t HypotheticBattle::getActiveStackID() const
 {
 	return activeUnitId;
+}
+
+void HypotheticBattle::collectEventTriggers(std::vector<EventTrigger> & pending, BattleEventType event, const battle::Unit * self, const battle::Unit * other) const
+{
+	auto add = [&pending, event, self, other](const std::shared_ptr<const Bonus> & bonus, int priority, const IBattleEventScript * script)
+	{
+		EventTrigger trigger;
+		trigger.event = event;
+		trigger.self = self->unitId();
+		if(other)
+			trigger.other = other->unitId();
+		trigger.priority = priority;
+		trigger.bonus = bonus;
+		trigger.script = script;
+		pending.push_back(trigger);
+	};
+
+	// predefined reactions name the event in their subtype and declare no priority
+	for(const auto & bonus : *self->getBonusesOfType(BonusType::ON_COMBAT_EVENT, BonusCustomSubtype(static_cast<int>(event))))
+		if(bonus->parameters)
+			add(bonus, 0, nullptr);
+
+	for(const auto & bonus : *self->getBonusesOfType(BonusType::BATTLE_EVENT_TRIGGER))
+	{
+		ScriptID scriptID = bonus->subtype.as<ScriptID>();
+		if(!scriptID.hasValue())
+			continue;
+		const auto & script = LIBRARY->scriptTypes()->getById(scriptID);
+		if(script.battleEventScript && script.battleEventScript->handlesEvent(*this, event))
+			add(bonus, script.priority, script.battleEventScript.get());
+	}
+}
+
+void HypotheticBattle::runEventTriggers(std::vector<EventTrigger> & pending, const BattleEventPayload & payload)
+{
+	std::ranges::stable_sort(pending, {}, &EventTrigger::priority);
+
+	for(const auto & trigger : pending)
+	{
+		// an earlier reaction may have removed either unit, so both are looked up again
+		const battle::Unit * self = battleGetUnitByID(trigger.self);
+		if(!self)
+			continue;
+		const battle::Unit * other = trigger.other ? battleGetUnitByID(*trigger.other) : nullptr;
+
+		if(!trigger.script)
+		{
+			// BattleActionProcessor::runPredefinedReaction
+			const auto parameters = trigger.bonus->parameters->toCustom<BonusParametersOnCombatEvent>();
+			for(const auto & effect : parameters.effects)
+			{
+				if(const auto * bonusEffect = std::get_if<BonusParametersOnCombatEvent::CombatEffectBonus>(&effect))
+				{
+					std::vector<Bonus> bonuses{*bonusEffect->bonus};
+					if(bonusEffect->targetEnemy && other)
+						addUnitBonus(other->unitId(), bonuses);
+					if(!bonusEffect->targetEnemy)
+						addUnitBonus(self->unitId(), bonuses);
+				}
+				if(const auto * spellEffect = std::get_if<BonusParametersOnCombatEvent::CombatEffectSpell>(&effect))
+				{
+					const CSpell * spell = spellEffect->spell.toSpell();
+					spells::AbilityCaster caster(self, spellEffect->masteryLevel);
+					spells::Target target;
+					if(spellEffect->targetEnemy && other)
+						target.emplace_back(other);
+					if(!spellEffect->targetEnemy)
+						target.emplace_back(self);
+					spells::BattleCast cast(this, &caster, spells::Mode::PASSIVE, spell);
+					auto mechanics = spell->battleMechanics(&cast);
+					if(mechanics->canBeCastAt(target))
+						cast.cast(getServerCallback(), target);
+				}
+			}
+			continue;
+		}
+
+		JsonNode parameters;
+		if(trigger.bonus->parameters)
+			parameters = trigger.bonus->parameters->toCustom<JsonNode>();
+		parameters["val"].Integer() = trigger.bonus->val;
+
+		trigger.script->run(getServerCallback(), *this, trigger.event, self, other, parameters, payload);
+	}
+}
+
+void HypotheticBattle::noteDeath(const battle::Unit * unit, const battle::Unit * killer, int64_t damage, int32_t killed)
+{
+	if(killed == 0)
+		return;
+	PendingDeath death{unit->unitId(), damage, killed, {}};
+	collectEventTriggers(death.triggers, BattleEventType::UNIT_DEATH, unit, killer);
+	pendingDeaths.push_back(std::move(death));
+}
+
+void HypotheticBattle::flushPendingDeaths()
+{
+	// a death reaction may kill more units, whose reactions run in the next batch
+	for(int guard = 0; guard < 16 && !pendingDeaths.empty(); ++guard)
+	{
+		auto batch = std::exchange(pendingDeaths, {});
+		BattleEventPayload payload;
+		std::vector<EventTrigger> pending;
+		for(const auto & death : batch)
+		{
+			const battle::Unit * unit = battleGetUnitByID(death.unit);
+			if(!unit)
+				continue;
+			AttackedTarget target;
+			target.unit = unit;
+			target.damage = death.damage;
+			target.killed = death.killed;
+			payload.targets.push_back(target);
+			pending.insert(pending.end(), death.triggers.begin(), death.triggers.end());
+		}
+		runEventTriggers(pending, payload);
+	}
+	pendingDeaths.clear();
 }
 
 void HypotheticBattle::nextRound()
@@ -1150,6 +1272,11 @@ void HypotheticBattle::HypotheticServerCallback::apply(SetStackEffect & pack)
 
 void HypotheticBattle::HypotheticServerCallback::apply(StacksInjured & pack)
 {
+	// ServerSpellCastEnvironment::apply: a unit killed by a spell or a script gets its death reactions
+	for(const auto & casualty : pack.stacks)
+		if(casualty.killed() && casualty.killedAmount > 0)
+			if(const auto * unit = owner->battleGetUnitByID(casualty.stackAttacked))
+				owner->noteDeath(unit, owner->battleGetUnitByID(casualty.attackerID), casualty.damageAmount, casualty.killedAmount);
 	BattleStatePackVisitor visitor(*owner);
 	pack.visit(visitor);
 }
