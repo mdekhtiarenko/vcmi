@@ -249,6 +249,7 @@ if(ENABLE_BATTLE_AI)
 		battleAI/SpellTargetsEvaluatorTest.cpp
 		battleAI/AIDuelTest.cpp
 		battleAI/MagicModelTest.cpp
+		battleAI/MCTSStateValueTest.cpp
 	)
 endif()
 
