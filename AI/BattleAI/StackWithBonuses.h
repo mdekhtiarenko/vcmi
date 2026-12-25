@@ -137,6 +137,8 @@ public:
 	int32_t roundsInModel = 0;
 
 	void recordPack(CPackForClient & pack);
+	/// mana a hero this view does not see pays for a cast in the model (a hero it sees pays with SetMana)
+	void spendHiddenHeroMana(BattleSide side, int32_t amount) { heroManaSpent[side] += amount; }
 
 	const Environment * env;
 

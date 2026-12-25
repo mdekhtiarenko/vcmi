@@ -21,6 +21,8 @@
  *   VCMI_MCTS_SPELLS  1 (default): the search also tries spells of our own hero, as one more action of the
  *                     unit whose turn it is (the hero casts in our units' turns, once a round, and the unit
  *                     still acts after it, as on the server); 0: units only
+ *   VCMI_MCTS_ENEMY_SPELLS  1 (default): the search also lets the enemy hero cast, in the enemy's turns, the spells
+ *                     it has cast in this battle so far, guessed from what a player sees (MCTSEnemyHero); 0: off
  *   VCMI_MCTS_SPELL_CANDIDATES  how many of our hero's spells, each on its best target, the search tries in a
  *                     state (default 4)
  *   VCMI_MCTS_PREDICT_SAMPLES  how many model outcomes of the chosen action to sample for the
@@ -36,6 +38,7 @@
 #include "../../lib/battle/IBattleInfoCallback.h"
 #include "../../lib/constants/EntityIdentifiers.h"
 
+#include <optional>
 #include <random>
 
 class HypotheticBattle;
@@ -68,6 +71,17 @@ struct MCTSAction
 	std::vector<std::pair<int32_t, BattleHex>> aims;
 	double spellScore = 0; // the quick estimate that picked this cast among the hero's spells (for the stats)
 
+	/// HERO_SPELL of a hero this view does not see (the enemy's): what the AI guesses of that hero for this spell,
+	/// kept in the action so that the cast plays the same way every time; unset for our own hero
+	struct GuessedHero
+	{
+		int32_t level = 0; // school level the spell is cast with
+		int32_t power = 0; // spell power, as the enemy hero's window shows it
+		int32_t duration = 0; // rounds the spell's effects last
+		double damageScale = 1.0; // damage against what level and power alone give (sorcery, specialty, artifacts)
+	};
+	std::optional<GuessedHero> guessedHero;
+
 	std::string toString() const;
 };
 
@@ -93,6 +107,35 @@ struct MCTSChance
 	bool rollPercent(int percentageChance) const;
 };
 
+/// What the AI knows of the enemy hero's spells, from what a player sees in VCMI's battle interface: the hero's
+/// window (primary skills, mana), the spells the hero cast in this battle, how many units each cast touched, the
+/// rounds its effects last and the damage it did. The spellbook, secondary skills and artifacts stay hidden, so
+/// the enemy is assumed to cast only the spells it has already cast, and the rest is guessed from the hero's level.
+struct MCTSEnemyHero
+{
+	struct KnownSpell
+	{
+		SpellID id;
+		int32_t minLevel = 0; // levels a cast left possible: the units it touched (mass or not) and the mana it took
+		int32_t maxLevel = 3;
+		int32_t duration = 0; // rounds its effects last, as seen; 0: not seen, the hero's spell power
+		double damageScale = 1.0; // damage done against the damage of the guessed level and the visible power
+	};
+
+	BattleSide side = BattleSide::NONE; // NONE: no enemy hero, or the search does not use its spells
+	int32_t power = 0;
+	int32_t typicalLevel = 0; // school level guessed from the hero's level, for a spell nothing else shows
+	int32_t mana = -1; // the hero's mana as its window last showed it, -1 before the first look
+	std::vector<KnownSpell> spells;
+
+	KnownSpell & spell(SpellID id);
+	MCTSAction::GuessedHero guessFor(const KnownSpell & known) const;
+	/// school level a hero of `heroLevel` typically has: 0 below level 5, 1 below 10, 2 below 15, then 3
+	static int32_t typicalSchoolLevel(int32_t heroLevel);
+	/// lowest school level at which a hero's cast of the spell is mass (affects every unit of a side), -1 if none
+	static int32_t massLevel(const SpellID & id);
+};
+
 /// Predicted state of every unit after an action, used to compare the search model with the server
 struct MCTSPrediction
 {
@@ -116,6 +159,7 @@ public:
 		bool luckMorale = true;
 		int predictSamples = 0;
 		bool heroSpells = true;
+		bool enemyHeroSpells = true;
 		int spellCandidates = 4;
 
 		static Settings fromEnvironment();
@@ -144,6 +188,14 @@ public:
 	void activeStack(const BattleID & battleID, const CStack * stack) override;
 	void yourTacticPhase(const BattleID & battleID, int distance) override;
 	void battleStart(const BattleID & battleID, const CCreatureSet * army1, const CCreatureSet * army2, int3 tile, const CGHeroInstance * hero1, const CGHeroInstance * hero2, BattleSide side, bool replayAllowed) override;
+	/// what a player sees of the enemy hero's casts: the spell and the units it touched, the effects and their rounds,
+	/// the damage
+	void battleSpellCast(const BattleID & battleID, const BattleSpellCast * sc) override;
+	void battleStacksEffectsSet(const BattleID & battleID, const SetStackEffect & sse) override;
+	void battleStacksAttacked(const BattleID & battleID, const std::vector<BattleStackAttacked> & bsa, bool ranged) override;
+
+	/// What the AI knows of the enemy hero, kept up to date at every decision and by the events above
+	MCTSEnemyHero enemyHero;
 
 	/// Statistics of every decision made so far
 	std::vector<DecisionStats> decisions;
@@ -160,7 +212,9 @@ public:
 	/// Spells our hero (the hero of a side this view knows) can cast now, in the turn of a unit of that side: for every
 	/// spell the best target by a quick estimate (the army value the cast takes or gives at once, plus a share of the
 	/// value of the units it puts an effect on), the `limit` best spells, best first. Empty when the hero can't cast.
-	static std::vector<MCTSAction> generateSpellActions(std::shared_ptr<HypotheticBattle> hb, const battle::Unit * unit, DamageCache & cache, int limit);
+	/// With `enemyHero`, a unit of the enemy's side gets the known spells of the enemy hero the same way, cast by a guess
+	/// of that hero (MCTSAction::guessedHero).
+	static std::vector<MCTSAction> generateSpellActions(std::shared_ptr<HypotheticBattle> hb, const battle::Unit * unit, DamageCache & cache, int limit, const MCTSEnemyHero * enemyHero = nullptr);
 	/// Applies an action of the active unit and passes the turn to the next unit (starting a new round if needed).
 	/// With a generator in chance, attacks roll their damage like the server; without one, damage is the average.
 	static void applyAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & action, DamageCache & cache, const MCTSChance & chance = {});
@@ -180,6 +234,8 @@ public:
 	/// Test helpers: the search model built on the current battle state, and the end of a turn in it
 	std::shared_ptr<HypotheticBattle> modelBattle(const BattleID & battleID) const;
 	static void modelFinishTurn(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved);
+	/// Test helper: a HERO_SPELL action cast in full on the model, without the turn that follows; false when it can't be cast
+	static bool modelHeroSpell(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & action);
 	BattleAction toBattleAction(const BattleID & battleID, const CStack * stack, const MCTSAction & action) const;
 
 private:
@@ -190,6 +246,18 @@ private:
 	std::mt19937 rng;
 	uint64_t decisionCounter = 0;
 
+	/// enemy hero cast seen last, until our next decision: its effects and damage come in the next events
+	/// The enemy hero's last cast, until the damage and the effects it did have been seen
+	struct EnemyCast
+	{
+		SpellID spell;
+		int32_t level = 0; // the level guessed at the cast
+		std::vector<uint32_t> affected; // the units the cast touched
+		bool damageSeen = false;
+	};
+	std::optional<EnemyCast> pendingEnemyCast;
+
+	void refreshEnemyHero(const BattleID & battleID);
 	MCTSAction search(const BattleID & battleID, const CStack * stack, DecisionStats & stats);
 	void writeStats(const BattleID & battleID, const CStack * stack, const DecisionStats & stats) const;
 };
