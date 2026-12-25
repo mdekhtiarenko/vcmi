@@ -857,6 +857,39 @@ std::vector<MCTSAction> CMCTSBattleAI::generateActions(std::shared_ptr<Hypotheti
 	std::vector<MCTSAction> result;
 	const auto * attacker = hb->battleGetUnitByID(unit->unitId());
 
+	// a war machine whose hero controls it (the model plays the others by the server's rule): a first aid tent heals
+	// a unit of its side, a catapult shoots the walls; a ballista or an arrow tower shoots like any shooter, below
+	if(attacker->isFirstAidTent() || attacker->isCatapult())
+	{
+		if(attacker->isFirstAidTent())
+		{
+			for(const auto * healed : hb->battleGetUnitsIf([&](const battle::Unit * u) { return u->alive() && u->unitSide() == attacker->unitSide(); }))
+			{
+				const int64_t lost = static_cast<int64_t>(healed->getMaxHealth()) - healed->getFirstHPleft();
+				if(lost <= 0 || !hb->canFirstAid(*attacker, *healed))
+					continue;
+				MCTSAction heal;
+				heal.kind = MCTSAction::Kind::HEAL;
+				heal.unitId = attacker->unitId();
+				heal.targetId = healed->unitId();
+				heal.rolloutValue = static_cast<double>(lost);
+				result.push_back(heal);
+			}
+		}
+		else if(!hb->getAttackableWallParts().empty())
+		{
+			MCTSAction shot;
+			shot.kind = MCTSAction::Kind::CATAPULT;
+			shot.unitId = attacker->unitId();
+			result.push_back(shot);
+		}
+		MCTSAction defend;
+		defend.kind = MCTSAction::Kind::DEFEND;
+		defend.unitId = attacker->unitId();
+		result.push_back(defend);
+		return result;
+	}
+
 	PotentialTargets targets(attacker, cache, hb);
 
 	// one attack per enemy: the one with the highest attack value
@@ -1097,7 +1130,10 @@ const MCTSAction & greedyAction(const std::vector<MCTSAction> & actions)
 	const MCTSAction * defend = nullptr;
 	for(const auto & a : actions)
 	{
-		if(a.kind == MCTSAction::Kind::ATTACK && (!attack || a.rolloutValue > attack->rolloutValue))
+		// a war machine: the tent heals the unit that lost the most, the catapult shoots
+		if((a.kind == MCTSAction::Kind::HEAL || a.kind == MCTSAction::Kind::CATAPULT) && (!attack || a.rolloutValue > attack->rolloutValue))
+			attack = &a;
+		else if(a.kind == MCTSAction::Kind::ATTACK && (!attack || a.rolloutValue > attack->rolloutValue))
 			attack = &a;
 		else if(a.kind == MCTSAction::Kind::MOVE && (!move || a.rolloutValue > move->rolloutValue))
 			move = &a;
@@ -1274,6 +1310,21 @@ void CMCTSBattleAI::applyAction(std::shared_ptr<HypotheticBattle> hb, const MCTS
 	}
 	if(!performAction(hb, action, cache, chance))
 		finishTurn(hb, moverSide, cache, chance);
+}
+
+double CMCTSBattleAI::stateValue(std::optional<BattleSide> winner, BattleSide ourSide, double ownShare, double enemyShare)
+{
+	if(winner)
+	{
+		if(*winner != BattleSide::ATTACKER && *winner != BattleSide::DEFENDER)
+			return 0.0; // draw: both armies are gone, scored like a loss
+		// units that don't keep the battle going (summoned, clones) don't count for the side that is left
+		if(*winner == ourSide)
+			enemyShare = 0.0;
+		else
+			ownShare = 0.0;
+	}
+	return std::clamp(0.5 + 0.5 * (ownShare - enemyShare), 0.0, 1.0);
 }
 
 double CMCTSBattleAI::armyValue(const CBattleInfoCallback & battle, BattleSide armySide, const DamageCache & cache)
@@ -1504,17 +1555,9 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 
 	auto evaluate = [&](const HypotheticBattle & hb) -> double
 	{
-		if(auto winner = hb.battleIsFinished())
-		{
-			if(*winner == side)
-				return 1.0;
-			if(*winner == enemySide)
-				return 0.0;
-			return 0.5;
-		}
 		const double own = armyValue(hb, side, cache) / ownStart;
 		const double enemy = armyValue(hb, enemySide, cache) / enemyStart;
-		return std::clamp(0.5 + 0.5 * (own - enemy), 0.0, 1.0);
+		return stateValue(hb.battleIsFinished(), side, own, enemy);
 	};
 
 	const double C = 1.4;
@@ -1728,20 +1771,11 @@ void CMCTSBattleAI::activeStack(const BattleID & battleID, const CStack * stack)
 	lastSamples.clear();
 	auto battle = cb->getBattle(battleID);
 
-	// war machines are not searched: behave like StupidAI
+	// only a war machine whose hero controls it gets here, the server plays the others by itself: the search picks the
+	// ballista's or tower's target and the unit the tent heals. The catapult shoots the walls, the spell picks the section
 	if(stack->isCatapult())
 	{
 		cb->battleMakeUnitAction(battleID, battle->getAttackableWallParts().empty() ? BattleAction::makeDefend(stack) : BattleAction::makeCatapultShot(stack));
-		return;
-	}
-	if(stack->isFirstAidTent())
-	{
-		cb->battleMakeUnitAction(battleID, BattleAction::makeHeal(stack));
-		return;
-	}
-	if(stack->hasBonusOfType(BonusType::SIEGE_WEAPON))
-	{
-		cb->battleMakeUnitAction(battleID, BattleAction::makeDefend(stack));
 		return;
 	}
 
