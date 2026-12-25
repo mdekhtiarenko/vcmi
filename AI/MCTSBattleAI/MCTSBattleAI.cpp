@@ -550,7 +550,7 @@ CMCTSBattleAI::Settings CMCTSBattleAI::Settings::fromEnvironment()
 {
 	Settings s;
 	s.iterations = std::stoi(envOr("VCMI_MCTS_ITERS", "100"));
-	s.rolloutDepth = std::stoi(envOr("VCMI_MCTS_DEPTH", "6"));
+	s.rolloutDepth = std::stoi(envOr("VCMI_MCTS_DEPTH", "42"));
 	s.seed = static_cast<uint32_t>(std::stoul(envOr("VCMI_MCTS_SEED", "1")));
 	s.maxMs = std::stoi(envOr("VCMI_MCTS_MAX_MS", "2000"));
 	s.statsFile = envOr("VCMI_MCTS_STATS", "");
