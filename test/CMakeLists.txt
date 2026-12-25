@@ -250,6 +250,7 @@ if(ENABLE_BATTLE_AI)
 		battleAI/AIDuelTest.cpp
 		battleAI/MagicModelTest.cpp
 		battleAI/EnemyHeroVisibilityTest.cpp
+		battleAI/MCTSStateValueTest.cpp
 		battleAI/WarMachineModelTest.cpp
 	)
 endif()

@@ -211,6 +211,8 @@ public:
 	/// on the unit of its side that lost the most health. Uses the generator of setRandomGenerator for the amount.
 	/// Returns false if nothing was healed
 	bool applyFirstAid(uint32_t healerId, std::optional<uint32_t> healedId);
+	/// heal.lua canHeal: the healer's first aid would heal this unit (its side, not immune)
+	bool canFirstAid(const battle::Unit & healer, const battle::Unit & healed) const;
 	/// A catapult shot as catapult.lua applies it: the spell of the unit's CATAPULT ability, the wall section picked
 	/// by the spell, with the extra shots of CATAPULT_EXTRA_SHOTS. Returns false if there is no wall to shoot
 	bool applyCatapultShot(uint32_t catapultId);
