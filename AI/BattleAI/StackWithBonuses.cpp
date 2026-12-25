@@ -96,7 +96,7 @@ StackWithBonuses::StackWithBonuses(const HypotheticBattle * Owner, const battle:
 
 	// as CStack::localInit for a stack without a garrison base: bonuses of the side's army (and, through it,
 	// of the hero and the battle) and of the creature type
-	if(const CArmedInstance * army = Owner->getSideArmy(side))
+	if(const CArmedInstance * army = Owner->armyForAddedUnit(side))
 	{
 		CStackBasicDescriptor base(info.type, info.count);
 		addedUnitBearer = std::make_shared<CStack>(&base, player, id, side, *army, Owner->battleTerrainType());
@@ -408,6 +408,18 @@ const CSpell * abilitySpell(const battle::Unit & unit, BonusType ability)
 }
 }
 
+bool HypotheticBattle::canFirstAid(const battle::Unit & healer, const battle::Unit & healed) const
+{
+	// heal.lua canHeal: a unit of the healer's side that the spell would affect, never an immune one
+	const CSpell * spell = abilitySpell(healer, BonusType::HEALER);
+	if(!spell || !healed.alive() || healed.unitSide() != healer.unitSide())
+		return false;
+	const spells::BattleCast check(this, &healer, spells::Mode::SPELL_LIKE_ATTACK, spell);
+	const auto mechanics = spell->battleMechanics(&check);
+	const spells::Target target = {battle::Destination(&healed, healed.getPosition())};
+	return mechanics->canBeCastAt(target) && mechanics->isReceptive(&healed);
+}
+
 bool HypotheticBattle::applyFirstAid(uint32_t healerId, std::optional<uint32_t> healedId)
 {
 	const auto * healer = battleGetUnitByID(healerId);
@@ -417,16 +429,7 @@ bool HypotheticBattle::applyFirstAid(uint32_t healerId, std::optional<uint32_t> 
 	if(!spell)
 		return false;
 
-	// heal.lua canHeal: a unit of the healer's side that the spell would affect, never an immune one
-	auto canHeal = [&](const battle::Unit * healed)
-	{
-		if(healed->unitSide() != healer->unitSide())
-			return false;
-		const spells::BattleCast check(this, healer, spells::Mode::SPELL_LIKE_ATTACK, spell);
-		const auto mechanics = spell->battleMechanics(&check);
-		const spells::Target target = {battle::Destination(healed, healed->getPosition())};
-		return mechanics->canBeCastAt(target) && mechanics->isReceptive(healed);
-	};
+	auto canHeal = [&](const battle::Unit * healed) { return canFirstAid(*healer, *healed); };
 
 	const battle::Unit * healed = nullptr;
 	if(healedId)
