@@ -369,7 +369,7 @@ bool strike(HypotheticBattle & hb, uint32_t attackerId, uint32_t defenderId, Bat
 	if(!attacker->alive() || !defender->alive())
 		return false;
 
-	const battle::Units attacked = hb.getAttackedBattleUnits(attacker.get(), defender.get(), targetHex, ranged, attacker->getPosition(), defender->getPosition());
+	const battle::Units attacked = CMCTSBattleAI::attackedUnits(hb, attacker.get(), targetHex, ranged);
 
 	std::vector<std::pair<std::shared_ptr<StackWithBonuses>, bool>> victims; // state, secondary
 	victims.emplace_back(defender, false);
@@ -1339,6 +1339,45 @@ double CMCTSBattleAI::armyValue(const CBattleInfoCallback & battle, BattleSide a
 		value += cache.getOriginalValue(u) * static_cast<double>(u->getAvailableHealth()) / std::max<uint32_t>(1, u->getMaxHealth());
 
 	return value;
+}
+
+battle::Units CMCTSBattleAI::attackedUnits(const CBattleInfoCallback & battle, const battle::Unit * attacker, BattleHex targetHex, bool ranged)
+{
+	battle::Units result;
+	AttackableTiles at;
+	if(ranged)
+		at = battle.getPotentiallyShootableHexes(attacker, targetHex, BattleHex::INVALID);
+	else
+	{
+		try
+		{
+			at = battle.getPotentiallyAttackableHexes(attacker, targetHex, BattleHex::INVALID);
+		}
+		catch(const std::runtime_error &)
+		{
+			return result;
+		}
+	}
+
+	// a double wide unit is found through both of its hexes
+	const auto addOnce = [&result](const battle::Unit * unit)
+	{
+		if(!vstd::contains(result, unit))
+			result.push_back(unit);
+	};
+	for(const BattleHex & tile : at.hostileCreaturePositions)
+	{
+		const auto * unit = battle.battleGetUnitByPos(tile, true);
+		if(unit && battle.battleGetOwner(unit) != battle.battleGetOwner(attacker) && !unit->isInvincible())
+			addOnce(unit);
+	}
+	for(const BattleHex & tile : at.friendlyCreaturePositions)
+	{
+		const auto * unit = battle.battleGetUnitByPos(tile, true);
+		if(unit && !unit->isInvincible())
+			addOnce(unit);
+	}
+	return result;
 }
 
 std::shared_ptr<HypotheticBattle> CMCTSBattleAI::modelBattle(const BattleID & battleID) const
