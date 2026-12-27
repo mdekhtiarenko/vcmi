@@ -17,8 +17,11 @@
 #include "../../lib/bonuses/Bonus.h"
 #include "../../lib/battle/BattleProxy.h"
 #include "../../lib/battle/CUnitState.h"
+#include "../../lib/battle/BattleAction.h"
+#include "../../lib/battleScripts/BattleEventPayload.h"
 
 class HypotheticBattle;
+class IBattleEventScript;
 class CStack;
 struct SpellCreatedObstacle;
 
@@ -121,6 +124,9 @@ public:
 	void spendMana(ServerCallback * server, const int spellCost) const override;
 	std::string getDescription() const override;
 
+	/// as CStack::magicResistance: with the resistance aura of an adjacent unit of the same player (unicorns)
+	int32_t magicResistance() const override;
+
 private:
 	const IBonusBearer * origBearer;
 	/// a unit added during the battle (summoned, cloned) gets its bonuses as the server's CStack::localInit
@@ -176,12 +182,25 @@ public:
 	void moveUnit(uint32_t id, const BattleHex & destination) override;
 	void removeUnit(uint32_t id) override;
 
+	/// BattleInfo::updateUnit: a unit that died or came back loses its spell effects, and a killed original takes its
+	/// clone along. Call after a unit's health changed outside updateUnit (a hit in the model)
+	void unitStateChanged(uint32_t id, bool wasAlive);
+	/// BattleFlowProcessor::removeGhosts: summoned, cloned and disintegrated units that died leave the battle
+	void removeGhosts();
+
 	void addUnitBonus(uint32_t id, const std::vector<Bonus> & bonus) override;
 	void updateUnitBonus(uint32_t id, const std::vector<Bonus> & bonus) override;
 	void removeUnitBonus(uint32_t id, const std::vector<Bonus> & bonus) override;
 
 	EWallState getWallState(EWallPart partOfWall) const override;
 	void setWallState(EWallPart partOfWall, EWallState state) override;
+
+	/// The gate as the model left it, else as the live battle shows it
+	EGateState getGateState() const override;
+	void setGateState(EGateState state);
+	/// BattleProcessor::updateGateState after an action: the gate stays open while a unit stands in it, closes behind
+	/// the last one, a unit or a force field on the bridge blocks it, and it is destroyed with its wall part
+	void updateGateState();
 
 	/// Obstacles the model knows about: what the live battle shows to our side, changed by the model.
 	/// Hidden obstacles of the other side are not in the live view, so they are not in the model either.
@@ -205,12 +224,81 @@ public:
 
 	void makeWait(const battle::Unit * activeStack);
 
-	/// Walks the unit to the destination as BattleActionProcessor::moveStack does outside a siege:
-	/// tile by tile, stopping at obstacles, which trigger (mines, fire wall) and may end the move (quicksand).
+	/// War machines as the server plays them (AutomaticActions::chooseWarMachineAction): the action the CPU makes for
+	/// the unit, or nothing when the unit is no such machine or its player controls it this turn. Whether the hero of
+	/// the unit's side controls the machine is known for the side this view plays; the other side's secondary skills
+	/// are hidden from a player, so its machines are taken to act on their own. `rng` rolls a control chance below 100
+	std::optional<BattleAction> automaticWarMachineAction(const battle::Unit & unit, vstd::RNG * rng) const;
+	/// True when the hero of the unit's side controls the war machine this turn, as far as this view knows
+	bool knowsManualControl(const battle::Unit & unit, CreatureID machine, vstd::RNG * rng) const;
+	/// First aid as heal.lua applies it: the spell of the unit's HEALER ability on `healedId`, or without a target
+	/// on the unit of its side that lost the most health. Uses the generator of setRandomGenerator for the amount.
+	/// Returns false if nothing was healed
+	bool applyFirstAid(uint32_t healerId, std::optional<uint32_t> healedId);
+	/// heal.lua canHeal: the healer's first aid would heal this unit (its side, not immune)
+	bool canFirstAid(const battle::Unit & healer, const battle::Unit & healed) const;
+	/// A catapult shot as catapult.lua applies it: the spell of the unit's CATAPULT ability, the wall section picked
+	/// by the spell, with the extra shots of CATAPULT_EXTRA_SHOTS. Returns false if there is no wall to shoot
+	bool applyCatapultShot(uint32_t catapultId);
+
+	/// A reaction of a unit to a battle event, as BattleActionProcessor collects it: a predefined reaction of an
+	/// ON_COMBAT_EVENT bonus (no script) or the battle event script of a BATTLE_EVENT_TRIGGER bonus
+	struct EventTrigger
+	{
+		BattleEventType event;
+		uint32_t self;
+		std::optional<uint32_t> other;
+		int priority;
+		std::shared_ptr<const Bonus> bonus;
+		const IBattleEventScript * script;
+	};
+	/// deaths during the current action whose reactions have not run yet
+	struct PendingDeath
+	{
+		uint32_t unit;
+		int64_t damage;
+		int32_t killed;
+		std::vector<EventTrigger> triggers;
+	};
+	std::vector<PendingDeath> pendingDeaths;
+	/// BattleActionProcessor::collectEventTriggers: the reactions of `self` to the event
+	void collectEventTriggers(std::vector<EventTrigger> & pending, BattleEventType event, const battle::Unit * self, const battle::Unit * other) const;
+	/// BattleActionProcessor::runEventTriggers: runs the reactions in the order of their priority, with the same
+	/// scripts as the server and the generator of setRandomGenerator for their rolls
+	void runEventTriggers(std::vector<EventTrigger> & pending, const BattleEventPayload & payload);
+	/// BattleActionProcessor::noteDeaths: the death reactions of a unit that dies to the given damage, run when the
+	/// action ends (flushPendingDeaths)
+	void noteDeath(const battle::Unit * unit, const battle::Unit * killer, int64_t damage, int32_t killed);
+	/// BattleActionProcessor::flushPendingEvents at the end of an action: the death reactions noted during it,
+	/// such as a phoenix's rebirth
+	void flushPendingDeaths();
+
+	/// Walks the unit to the destination as BattleActionProcessor::moveStack does: tile by tile, stopping at
+	/// obstacles, which trigger (mines, fire wall) and may end the move (quicksand). A defender opens the gate
+	/// when it steps into it, and the gate may close behind it on the way.
 	/// Returns false when an obstacle stopped the unit or it died on the way.
 	bool moveUnitAlongPath(uint32_t id, const BattleHex & destination);
 	/// The obstacles under a unit trigger, as the server does at the end of a defend, wait, shot or attack without moving
 	void triggerObstaclesUnder(uint32_t id);
+	/// Regeneration as BattleFlowProcessor::getNextStack gives it to the unit next in the turn order: the health
+	/// that HP_REGENERATION restores, if the unit has not waited in this round
+	void regenerateUnit(uint32_t id);
+	/// The effects of BattleFlowProcessor::stackTurnTrigger when the unit gets a turn that the server does not
+	/// play by itself: the unit is freed when its binder is gone, poison takes more health (not after a wait),
+	/// a mana-draining unit drains the opposing hero once a round. Fear is rolled by the caller
+	void startUnitTurn(uint32_t id);
+	/// BattleFlowProcessor::removeBrokenBindings after every action: a unit whose binder died or is no longer
+	/// adjacent is freed
+	void removeBrokenBindings();
+
+	/// The spells of the attacker's SPELL_AFTER_ATTACK abilities, as BattleActionProcessor::handleAfterAttackCasting
+	/// casts them after every attack, a retaliation included, while both units are alive. Rolls each chance with the
+	/// generator of setRandomGenerator
+	void castAfterAttack(uint32_t attackerId, uint32_t defenderId, bool ranged);
+
+	/// A defend as defend.lua applies it: +20% defence (or +1 when that rounds down to nothing) and the DEFENSIVE_STANCE
+	/// bonus until the unit's next turn, the unit marked as defending, then the obstacles under it trigger
+	void defendUnit(uint32_t id);
 
 	void resetActiveUnit()
 	{
@@ -228,7 +316,16 @@ public:
 	const scripting::Pool & getScriptContextPool() const override;
 
 private:
+	/// CStack::magicResistance reads the positions and owners of the real battle; while a unit with a resistance
+	/// aura is on the battlefield, every unit is kept as a model state, which reads them from the model
+	void keepAllUnitsForResistanceAura();
+
+	friend class StackWithBonuses;
+	/// The side's army as the bonus parent of a unit added in the model, also for a side whose army getSideArmy hides
+	const CArmedInstance * armyForAddedUnit(BattleSide side) const { return subject->getBattle()->getSideArmy(side); }
+
 	std::map<EWallPart, EWallState> wallStates;
+	std::optional<EGateState> gateState;
 
 	/// set once the model changes an obstacle; until then the obstacles are read from the live battle
 	std::optional<ObstacleCList> localObstacles;

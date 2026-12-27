@@ -17,6 +17,8 @@
 #include "../../lib/IGameSettings.h"
 #include "../../lib/callback/IGameInfoCallback.h"
 #include "../../lib/battle/BattleAction.h"
+#include "../../lib/battle/CObstacleInstance.h"
+#include "../../lib/bonuses/BonusParameters.h"
 #include "../../lib/battle/actions/AutomaticActions.h"
 #include "../../lib/battle/actions/BattleActionType.h"
 #include "../../lib/battle/CPlayerBattleCallback.h"
@@ -81,16 +83,17 @@ const CGHeroInstance * knownHero(const HypotheticBattle & hb, BattleSide heroSid
 	return hb.battleGetFightingHero(heroSide);
 }
 
-/// The destinations of a stored cast, on the state the cast is played on: a unit wherever it stands now
-std::optional<spells::Target> spellTarget(const HypotheticBattle & hb, const MCTSAction & action)
+/// The destinations of stored aims, on the state the cast is played on: a unit wherever it stands now, or its corpse
+/// (resurrection, animate dead, summoning on a corpse); whether the spell can be cast at it is the spell's to say
+std::optional<spells::Target> aimsTarget(const CBattleInfoCallback & hb, const std::vector<std::pair<int32_t, BattleHex>> & aims)
 {
 	spells::Target target;
-	for(const auto & [id, hex] : action.aims)
+	for(const auto & [id, hex] : aims)
 	{
 		if(id >= 0)
 		{
 			const auto * u = hb.battleGetUnitByID(id);
-			if(!u || !u->alive())
+			if(!u || u->isGhost() || !u->getPosition().isValid())
 				return std::nullopt;
 			target.emplace_back(u);
 		}
@@ -98,6 +101,11 @@ std::optional<spells::Target> spellTarget(const HypotheticBattle & hb, const MCT
 			target.emplace_back(hex);
 	}
 	return target;
+}
+
+std::optional<spells::Target> spellTarget(const HypotheticBattle & hb, const MCTSAction & action)
+{
+	return aimsTarget(hb, action.aims);
 }
 
 /// Spell effects a unit carries, to see which units a cast put an effect on
@@ -192,6 +200,154 @@ struct Node
 	int depth = 0;
 };
 
+/// An action a player sees in the battle: who acted, how, and each destination as a unit (-1: none) and its hex
+struct SeenAction
+{
+	BattleActionID type = BattleActionID::NONE;
+	BattleSide side = BattleSide::NONE;
+	int32_t unitId = -1;
+	SpellID spell = SpellID::NONE;
+	std::vector<std::pair<int32_t, BattleHex>> aims;
+};
+
+bool aimIs(const std::pair<int32_t, BattleHex> & seen, uint32_t unitId, BattleHex hex)
+{
+	return seen.first >= 0 ? seen.first == static_cast<int32_t>(unitId) : seen.second == hex;
+}
+
+/// Whether a seen action is the action of a tree edge from a node where `mover` acts. Without exactHex a melee attack
+/// on the same unit from another hex also counts.
+bool sameAction(const MCTSAction & a, BattleSide mover, const SeenAction & s, bool exactHex)
+{
+	if(a.kind == MCTSAction::Kind::HERO_SPELL)
+	{
+		if(s.type != BattleActionID::HERO_SPELL || s.side != mover || s.spell != a.spell)
+			return false;
+		if(a.aims.empty())
+			return true;
+		if(a.aims.size() != s.aims.size())
+			return false;
+		for(size_t i = 0; i < a.aims.size(); ++i)
+			if(a.aims[i].first >= 0 ? s.aims[i].first != a.aims[i].first : s.aims[i].second != a.aims[i].second)
+				return false;
+		return true;
+	}
+	if(s.unitId != static_cast<int32_t>(a.unitId))
+		return false;
+	switch(a.kind)
+	{
+	case MCTSAction::Kind::ATTACK:
+		if(a.shooting)
+			return s.type == BattleActionID::RANGED_ATTACK && !s.aims.empty() && aimIs(s.aims.front(), a.targetId, a.defenderPos);
+		// meleeAttack.lua and the attacks built on it: the hex to attack from, then the defender
+		if(s.type != BattleActionID::MELEE_ATTACK && s.type != BattleActionID::MELEE_ATTACK_AND_RETURN && s.type != BattleActionID::LONG_WEAPON_ATTACK)
+			return false;
+		return s.aims.size() >= 2 && (!exactHex || s.aims[0].second == a.from) && aimIs(s.aims[1], a.targetId, a.defenderPos);
+	case MCTSAction::Kind::MOVE:
+		return s.type == BattleActionID::MOVE && !s.aims.empty() && s.aims.back().second == a.from;
+	case MCTSAction::Kind::DEFEND:
+		return s.type == BattleActionID::DEFEND;
+	case MCTSAction::Kind::WAIT:
+		return s.type == BattleActionID::WAIT;
+	case MCTSAction::Kind::HEAL:
+		return s.type == BattleActionID::HEAL && (a.automaticTarget || s.aims.empty() || aimIs(s.aims.front(), a.targetId, BattleHex::INVALID));
+	case MCTSAction::Kind::CATAPULT:
+		return s.type == BattleActionID::CATAPULT;
+	case MCTSAction::Kind::CREATURE_SPELL:
+		if(a.randomSpell)
+			return s.type == BattleActionID::RANDOM_SPELL && !s.aims.empty() && !a.aims.empty() && aimIs(s.aims.front(), a.aims.front().first, a.aims.front().second);
+		if(s.type != BattleActionID::UNIT_SPELL || s.spell != a.spell)
+			return false;
+		if(a.aims.empty())
+			return true;
+		if(a.aims.size() != s.aims.size())
+			return false;
+		for(size_t i = 0; i < a.aims.size(); ++i)
+			if(a.aims[i].first >= 0 ? s.aims[i].first != a.aims[i].first : s.aims[i].second != a.aims[i].second)
+				return false;
+		return true;
+	default:
+		return false;
+	}
+}
+
+/// Whether two actions are the same edge (the estimates that ranked them aside)
+bool sameEdge(const MCTSAction & a, const MCTSAction & b)
+{
+	return a.kind == b.kind && a.unitId == b.unitId && a.targetId == b.targetId && a.shooting == b.shooting && a.from == b.from
+		&& a.defenderPos == b.defenderPos && a.spell == b.spell && a.aims == b.aims && a.guessedHero.has_value() == b.guessedHero.has_value()
+		&& a.automaticTarget == b.automaticTarget;
+}
+
+/// The node the seen actions lead to from the root, or -1 when one of them is not an edge of the tree
+int followSeen(const std::vector<Node> & nodes, const std::vector<SeenAction> & seen)
+{
+	if(nodes.empty() || seen.empty())
+		return -1;
+	int node = 0;
+	for(const auto & s : seen)
+	{
+		// bad morale has no edge: the model rolls it when the unit's turn comes
+		if(s.type == BattleActionID::BAD_MORALE)
+			continue;
+		const Node & n = nodes[node];
+		if(!n.actionsKnown || n.terminal)
+			return -1;
+		int next = -1;
+		for(const bool exactHex : {true, false})
+			for(size_t i = 0; i < n.actions.size() && next < 0; ++i)
+				if(n.children[i] >= 0 && sameAction(n.actions[i], n.mover, s, exactHex))
+					next = n.children[i];
+		if(next < 0)
+			return -1;
+		node = next;
+	}
+	return node;
+}
+
+/// The subtree under `top` as a tree of its own. Its root gets `rootActions`, the actions of the real state, and keeps
+/// the child of `top` for each of them that `top` has, with its statistics.
+std::vector<Node> subtree(const std::vector<Node> & nodes, int top, const std::vector<MCTSAction> & rootActions)
+{
+	std::vector<Node> result(1);
+	result[0].actionsKnown = true;
+	result[0].actions = rootActions;
+	result[0].mover = nodes[top].mover;
+	result[0].children.assign(rootActions.size(), -1);
+
+	std::vector<std::pair<int, int>> copied; // (index in nodes, index in result)
+	const Node & old = nodes[top];
+	for(size_t i = 0; i < rootActions.size(); ++i)
+		for(size_t j = 0; j < old.actions.size(); ++j)
+			if(old.children[j] >= 0 && sameEdge(rootActions[i], old.actions[j]))
+			{
+				copied.emplace_back(old.children[j], static_cast<int>(result.size()));
+				result[0].children[i] = static_cast<int>(result.size());
+				result[0].visits += nodes[old.children[j]].visits;
+				result[0].total += nodes[old.children[j]].total;
+				result.push_back(nodes[old.children[j]]);
+				result.back().parent = 0;
+				break;
+			}
+
+	for(size_t k = 0; k < copied.size(); ++k)
+	{
+		const auto [from, to] = copied[k];
+		result[to].depth = result[result[to].parent].depth + 1;
+		for(size_t c = 0; c < nodes[from].children.size(); ++c)
+		{
+			const int child = nodes[from].children[c];
+			if(child < 0)
+				continue;
+			copied.emplace_back(child, static_cast<int>(result.size()));
+			result[to].children[c] = static_cast<int>(result.size());
+			result.push_back(nodes[child]);
+			result.back().parent = to;
+		}
+	}
+	return result;
+}
+
 /// The server's AutomaticActions::chooseBadMoraleAction: a unit with negative morale may lose its turn
 bool rollBadMorale(const StackWithBonuses & unit, const MCTSChance & chance)
 {
@@ -206,15 +362,27 @@ bool rollBadMorale(const StackWithBonuses & unit, const MCTSChance & chance)
 void finishTurn(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved, DamageCache & cache, const MCTSChance & chance);
 bool performAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & action, DamageCache & cache, const MCTSChance & chance);
 
-/// AutomaticActions::chooseBerserkAction as an action of the model: the unit attacks the nearest unit of either side,
-/// or walks towards it. Empty when the unit skips its turn.
-std::optional<MCTSAction> berserkAction(HypotheticBattle & hb, const battle::Unit & unit)
+/// An action the server makes for the unit by itself (AutomaticActions), as an action of the model.
+/// Empty when the unit skips its turn.
+std::optional<MCTSAction> modelAction(HypotheticBattle & hb, const battle::Unit & unit, const BattleAction & ba)
 {
-	const BattleAction ba = AutomaticActions::chooseBerserkAction(hb, unit);
 	const battle::Target target = ba.getTarget(&hb);
 
 	MCTSAction a;
 	a.unitId = unit.unitId();
+	if(ba.actionType == BattleActionID::HEAL)
+	{
+		a.kind = MCTSAction::Kind::HEAL;
+		a.automaticTarget = target.empty() || !target[0].unitValue;
+		if(!a.automaticTarget)
+			a.targetId = target[0].unitValue->unitId();
+		return a;
+	}
+	if(ba.actionType == BattleActionID::CATAPULT)
+	{
+		a.kind = MCTSAction::Kind::CATAPULT;
+		return a;
+	}
 	if(ba.actionType == BattleActionID::RANGED_ATTACK && !target.empty())
 	{
 		const battle::Unit * defender = target[0].unitValue ? target[0].unitValue : hb.battleGetUnitByPos(target[0].hexValue, true);
@@ -249,9 +417,20 @@ std::optional<MCTSAction> berserkAction(HypotheticBattle & hb, const battle::Uni
 	return std::nullopt;
 }
 
+/// AutomaticActions::chooseBerserkAction as an action of the model: the unit attacks the nearest unit of either side,
+/// or walks towards it. Empty when the unit skips its turn.
+std::optional<MCTSAction> berserkAction(HypotheticBattle & hb, const battle::Unit & unit)
+{
+	return modelAction(hb, unit, AutomaticActions::chooseBerserkAction(hb, unit));
+}
+
 void finishTurnOnce(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved)
 {
 	hb->resetActiveUnit();
+	// BattleFlowProcessor::onActionMade: the gate follows the units after every action, and a unit whose binder
+	// died or moved away is freed
+	hb->updateGateState();
+	hb->removeBrokenBindings();
 
 	if(hb->battleIsFinished())
 		return;
@@ -273,6 +452,11 @@ void finishTurnOnce(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMov
 	}
 
 	const battle::Unit * next = queue.front().front();
+	// BattleFlowProcessor::activateNextStack: dead ghosts leave before the next unit acts
+	hb->removeGhosts();
+
+	// BattleFlowProcessor::getNextStack: regeneration comes before everything else
+	hb->regenerateUnit(next->unitId());
 	hb->nextTurn(next->unitId(), BattleUnitTurnReason::TURN_QUEUE);
 }
 
@@ -309,7 +493,30 @@ void finishTurn(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved, 
 			continue;
 		}
 
-		// BattleFlowProcessor::stackTurnTrigger: fear of an enemy, then the unit skips its turn
+		// AutomaticActions::chooseWarMachineAction: a war machine whose hero does not control it acts by its own
+		// rule (a ballista or tower shoots the server's pick, a tent heals the most wounded unit, a catapult shoots)
+		std::optional<ChanceGenerator> generator;
+		if(chance.rng)
+			generator.emplace(*chance.rng);
+		if(const auto automatic = hb->automaticWarMachineAction(*state, generator ? &*generator : nullptr))
+		{
+			const auto forced = modelAction(*hb, *state, *automatic);
+			if(forced && performAction(hb, *forced, cache, chance))
+				continue; // good morale: the same unit acts again
+			if(!forced)
+				state->setTurnStatus(battle::UnitTurnStatus::ACTED);
+			finishTurnOnce(hb, unitSide);
+			continue;
+		}
+
+		// BattleFlowProcessor::stackTurnTrigger: a broken binding, poison and mana drain, then fear of an enemy,
+		// which makes the unit skip its turn
+		hb->startUnitTurn(state->unitId());
+		if(!state->alive())
+		{
+			finishTurnOnce(hb, unitSide);
+			continue;
+		}
 		if(chance.luckMorale && chance.rng && state->hasBonusOfType(BonusType::FEARFUL)
 			&& chance.rollPercent(state->valOfBonuses(BonusType::FEARFUL)))
 		{
@@ -326,20 +533,41 @@ void finishTurn(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved, 
 /// One attack of attackerId on defenderId with rolled damage, as BattleActionProcessor::makeAttack does it:
 /// the primary target and every secondary target of a multi-hex attack get their own damage roll.
 /// Returns false if the attack did not happen because one of the two units is dead.
-bool strike(HypotheticBattle & hb, uint32_t attackerId, uint32_t defenderId, BattleHex targetHex, int distance, bool ranged, bool counter, const MCTSChance & chance)
+bool strike(HypotheticBattle & hb, uint32_t attackerId, uint32_t defenderId, BattleHex targetHex, int distance, bool ranged, bool counter, const MCTSChance & chance, int attackIndex = 0)
 {
 	auto attacker = hb.getForUpdate(attackerId);
 	auto defender = hb.getForUpdate(defenderId);
 	if(!attacker->alive() || !defender->alive())
 		return false;
 
-	const battle::Units attacked = hb.getAttackedBattleUnits(attacker.get(), defender.get(), targetHex, ranged, attacker->getPosition(), defender->getPosition());
+	const battle::Units attacked = CMCTSBattleAI::attackedUnits(hb, attacker.get(), targetHex, ranged);
 
 	std::vector<std::pair<std::shared_ptr<StackWithBonuses>, bool>> victims; // state, secondary
 	victims.emplace_back(defender, false);
 	for(const auto * u : attacked)
 		if(u->unitId() != attackerId && u->unitId() != defenderId && u->alive())
 			victims.emplace_back(hb.getForUpdate(u->unitId()), true);
+
+	// BattleActionProcessor::collectSecondaryTargets: a shot of a unit with a spell-like attack (lich, magog) also
+	// hits every unit in the spell's area around the target, own units included
+	const auto areaBonus = attacker->getBonus(Selector::type()(BonusType::SPELL_LIKE_ATTACK));
+	if(areaBonus && ranged && areaBonus->subtype.hasValue())
+	{
+		const CSpell * spell = areaBonus->subtype.as<SpellID>().toSpell();
+		spells::BattleCast cast(&hb, attacker.get(), spells::Mode::SPELL_LIKE_ATTACK, spell);
+		cast.setSpellLevel(areaBonus->val);
+		spells::Target target;
+		target.emplace_back(defender.get(), targetHex);
+		for(const CStack * stack : spell->battleMechanics(&cast)->getAffectedStacks(target))
+		{
+			if(!stack || stack->unitId() == defenderId)
+				continue;
+			const bool already = vstd::contains_if(victims, [stack](const auto & v){ return v.first->unitId() == stack->unitId(); });
+			auto unit = hb.getForUpdate(stack->unitId());
+			if(!already && unit->alive())
+				victims.emplace_back(unit, true);
+		}
+	}
 
 	// BattleActionProcessor::rollAttackFlags
 	bool lucky = false;
@@ -352,15 +580,25 @@ bool strike(HypotheticBattle & hb, uint32_t attackerId, uint32_t defenderId, Bat
 		lucky = luck > 0 && chance.rollTable(chance.goodLuckChance, chance.luckDice, luck);
 		unlucky = luck < 0 && chance.rollTable(chance.badLuckChance, chance.luckDice, -luck);
 		deathBlow = chance.rollPercent(attacker->valOfBonuses(BonusType::DOUBLE_DAMAGE_CHANCE));
-		// hero artillery skill doubles ballista damage. The enemy hero's secondary skills are hidden from the player
+		// hero artillery skill doubles ballista damage. As on the server, the skill is that of the hero of the unit's
+		// own side, also while the unit is hypnotized. The enemy hero's secondary skills are hidden from the player
 		// (VCMI shows only what they do to the units), so for an enemy ballista the model does not know the skill
-		const BattleSide ownerSide = hb.playerToSide(hb.battleGetOwner(attacker.get()));
+		const BattleSide unitSide = attacker->unitSide();
 		const BattleSide viewSide = hb.battleGetMySide();
-		const bool known = ownerSide != BattleSide::NONE && (viewSide == BattleSide::ALL_KNOWING || viewSide == ownerSide);
-		const auto * hero = known ? hb.battleGetOwnerHero(attacker.get()) : nullptr;
+		const bool known = viewSide == BattleSide::ALL_KNOWING || viewSide == unitSide;
+		const auto * hero = known ? hb.battleGetFightingHero(unitSide) : nullptr;
 		if(hero)
 			doubleDamage = chance.rollPercent(hero->valOfBonuses(BonusType::BONUS_DAMAGE_CHANCE, BonusSubtypeID(attacker->creatureId())));
 	}
+
+	// BattleActionProcessor::makeAttack: the reactions to the hit are collected before it lands, so a unit that dies
+	// to it still answers with the abilities it had
+	BattleEventPayload payload;
+	payload.ranged = ranged;
+	payload.isCounter = counter;
+	payload.attackIndex = attackIndex;
+	std::vector<HypotheticBattle::EventTrigger> reactions;
+	hb.collectEventTriggers(reactions, BattleEventType::AFTER_ATTACK, attacker.get(), defender.get());
 
 	for(auto & [victim, secondary] : victims)
 	{
@@ -373,19 +611,79 @@ bool strike(HypotheticBattle & hb, uint32_t attackerId, uint32_t defenderId, Bat
 		bai.unluckyStrike = unlucky;
 		const DamageEstimation range = hb.calculateDmgRange(bai);
 		int64_t damage = CMCTSBattleAI::rollDamage(range.damage, attacker->getCount(), *chance.rng);
+
+		// BattleActionProcessor::applyBattleEffects: what the scripts learn about the hit
+		AttackedTarget target;
+		target.unit = victim.get();
+		target.healthBeforeAttack = victim->getAvailableHealth();
+		target.damageBeforeDefense = range.damage.max > 0 ? damage * range.damageBeforeDefense.max / range.damage.max : 0;
+		hb.collectEventTriggers(reactions, BattleEventType::AFTER_ATTACKED, victim.get(), attacker.get());
+
+		const int32_t countBefore = victim->getCount();
+		const bool dies = damage >= victim->getAvailableHealth();
+		if(dies)
+			hb.noteDeath(victim.get(), attacker.get(), std::min<int64_t>(damage, victim->getAvailableHealth()), countBefore);
 		victim->damage(damage);
 		victim->removeUnitBonus(Bonus::UntilBeingAttacked);
+		// BattleActionProcessor::makeAttack: a unit hit beside the target took indirect damage
+		if(secondary)
+			victim->removeUnitBonus(Bonus::UntilTakingIndirectDamage);
+
+		hb.unitStateChanged(victim->unitId(), true);
+
+
+		target.damage = damage;
+		target.killed = countBefore - victim->getCount();
+		payload.targets.push_back(target);
 	}
 
 	attacker->afterAttack(ranged, counter);
 	attacker->removeUnitBonus(Bonus::UntilAttack);
 	if(!counter)
 		attacker->removeUnitBonus(Bonus::UntilOwnAttack);
+
+	// BattleActionProcessor::runEventTriggers after the hit: life drain, death stare, fire shield and the other
+	// reactions of both sides run with the server's scripts, in the order of their priority
+	if(!reactions.empty())
+	{
+		ChanceGenerator generator(*chance.rng);
+		hb.setRandomGenerator(&generator);
+		hb.runEventTriggers(reactions, payload);
+		hb.setRandomGenerator(nullptr);
+	}
+
+
+	// BattleActionProcessor::handleAfterAttackCasting: blinding, petrifying, cursing and the like after every attack
+	if(attacker->hasBonusOfType(BonusType::SPELL_AFTER_ATTACK))
+	{
+		std::optional<ChanceGenerator> generator;
+		if(chance.rng)
+			generator.emplace(*chance.rng);
+		hb.setRandomGenerator(generator ? &*generator : nullptr);
+		hb.castAfterAttack(attackerId, defenderId, ranged);
+		hb.setRandomGenerator(nullptr);
+	}
 	return true;
 }
 
 /// A whole attack action with rolled damage, in the order of BattleActionProcessor::performAttackSequence
 /// (melee) and makeRangedAttack (shooting): first strike, the attacks, one retaliation, double attacks.
+/// BattleActionProcessor::performAttackSequence: the bonuses that end after a full sequence of attacks and counterattacks
+/// (UNTIL_AFTER_ATTACK_SEQUENCE). Taken before the sequence, so that those it adds, such as Blind, survive it
+std::vector<Bonus> bonusesUntilAfterAttackSequence(const battle::Unit & unit)
+{
+	std::vector<Bonus> result;
+	for(const auto & bonus : *unit.getAllBonuses(Bonus::untilAfterAttackSequence))
+		result.push_back(*bonus);
+	return result;
+}
+
+void removeBonusesAfterAttackSequence(HypotheticBattle & hb, uint32_t unitId, const std::vector<Bonus> & bonuses)
+{
+	if(!bonuses.empty())
+		hb.removeUnitBonus(unitId, bonuses);
+}
+
 void resolveAttack(HypotheticBattle & hb, const MCTSAction & action, [[maybe_unused]] DamageCache & cache, const MCTSChance & chance)
 {
 	const uint32_t attackerId = action.unitId;
@@ -395,6 +693,9 @@ void resolveAttack(HypotheticBattle & hb, const MCTSAction & action, [[maybe_unu
 	{
 		auto attacker = hb.getForUpdate(attackerId);
 		auto defender = hb.getForUpdate(defenderId);
+		// meleeAttack.lua: where the unit started and how far it could go, for a unit that returns after the strike
+		const BattleHex startPosition = attacker->getPosition();
+		const int startMovementRange = static_cast<int>(attacker->getMovementRange(0));
 		const bool moves = action.from.isValid() && action.from != attacker->getPosition();
 		// an action planned in another state of the battle may no longer reach its target here; the server
 		// would refuse such an attack, so nothing happens
@@ -416,17 +717,37 @@ void resolveAttack(HypotheticBattle & hb, const MCTSAction & action, [[maybe_unu
 		// the server attacks the hex the defender stands on (makeAutomaticAttack is given defenderPos)
 		const BattleHex targetHex = action.defenderPos.isValid() && defender->coversPos(action.defenderPos) ? action.defenderPos : defender->getPosition();
 
+		const auto attackerBonusesToRemove = bonusesUntilAfterAttackSequence(*attacker);
+		const auto defenderBonusesToRemove = bonusesUntilAfterAttackSequence(*defender);
+
 		for(int i = 0; i < totalAttacks; ++i)
 		{
 			if(i == 0 && firstStrike && defender->ableToRetaliate() && retaliationAllowed)
 				strike(hb, defenderId, attackerId, attacker->getPosition(), 0, false, true, chance);
 
 			if(attacker->alive() && !attacker->hasBonusOfType(BonusType::NOT_ACTIVE) && defender->alive())
-				strike(hb, attackerId, defenderId, targetHex, i ? 0 : action.distance, false, false, chance);
+				strike(hb, attackerId, defenderId, targetHex, i ? 0 : action.distance, false, false, chance, i);
 
 			if(attacker->alive() && retaliationAllowed && i == 0 && !firstStrike && defender->alive() && defender->ableToRetaliate())
 				strike(hb, defenderId, attackerId, attacker->getPosition(), 0, false, true, chance);
 		}
+
+		// meleeAttackAndReturn.lua: a RETURN_AFTER_STRIKE unit (harpies) goes back towards where it started; speed lost
+		// during the attack shortens the way back, which starts at the position to return to
+		if(attacker->alive()
+			&& attacker->getPosition() != startPosition
+			&& attacker->hasBonusOfType(BonusType::RETURN_AFTER_STRIKE)
+			&& !attacker->hasBonusOfType(BonusType::NOT_ACTIVE)
+			&& !attacker->hasBonusOfType(BonusType::BIND_EFFECT))
+		{
+			const auto path = hb.getPath(attacker->getPosition(), startPosition, attacker.get()).first;
+			const int stepsLost = std::max(0, startMovementRange - static_cast<int>(attacker->getMovementRange(0)));
+			if(stepsLost < static_cast<int>(path.size()))
+				hb.moveUnitAlongPath(attackerId, path[stepsLost]);
+		}
+
+		removeBonusesAfterAttackSequence(hb, attackerId, attackerBonusesToRemove);
+		removeBonusesAfterAttackSequence(hb, defenderId, defenderBonusesToRemove);
 		// attacking without moving triggers the obstacle under the attacker; a unit that moved was charged on the way
 		if(!moves)
 			hb.triggerObstaclesUnder(attackerId);
@@ -444,6 +765,10 @@ void resolveAttack(HypotheticBattle & hb, const MCTSAction & action, [[maybe_unu
 	if(!firstStrike && attacker->shots.canUse())
 		strike(hb, attackerId, defenderId, targetHex, 0, true, false, chance);
 
+	// BattleActionProcessor::makeShooting takes these after the opening shot
+	const auto attackerBonusesToRemove = bonusesUntilAfterAttackSequence(*attacker);
+	const auto defenderBonusesToRemove = bonusesUntilAfterAttackSequence(*defender);
+
 	if(defender->alive()
 		&& defender->hasBonusOfType(BonusType::RANGED_RETALIATION)
 		&& !attacker->hasBonusOfType(BonusType::BLOCKS_RANGED_RETALIATION)
@@ -457,13 +782,25 @@ void resolveAttack(HypotheticBattle & hb, const MCTSAction & action, [[maybe_unu
 	const int totalRangedAttacks = attacker->getTotalAttacks(true);
 	for(int i = firstStrike ? 0 : 1; i < totalRangedAttacks; ++i)
 		if(attacker->alive() && defender->alive() && attacker->shots.canUse())
-			strike(hb, attackerId, defenderId, targetHex, 0, true, false, chance);
+			strike(hb, attackerId, defenderId, targetHex, 0, true, false, chance, i);
+
+	removeBonusesAfterAttackSequence(hb, attackerId, attackerBonusesToRemove);
+	removeBonusesAfterAttackSequence(hb, defenderId, defenderBonusesToRemove);
 
 	// rangedAttack.lua: the obstacle under the shooter triggers after the shot
 	hb.triggerObstaclesUnder(attackerId);
 }
 
 }
+
+struct CMCTSBattleAI::SearchTree
+{
+	BattleID battleID = BattleID::NONE;
+	std::vector<Node> nodes;
+	double ownStart = 1; // the army values the rewards in nodes are relative to
+	double enemyStart = 1;
+	std::vector<SeenAction> seen; // since the decision that left this tree
+};
 
 void MCTSChance::loadTables(const IGameSettings & settings)
 {
@@ -542,8 +879,19 @@ std::string MCTSAction::toString() const
 			text += id >= 0 ? " unit " + std::to_string(id) : " hex " + std::to_string(hex.toInt());
 		return text;
 	}
+	case Kind::CREATURE_SPELL:
+	{
+		std::string text = randomSpell ? "random spell" : "unit spell " + spell.toSpell()->getJsonKey();
+		for(const auto & [id, hex] : aims)
+			text += id >= 0 ? " unit " + std::to_string(id) : " hex " + std::to_string(hex.toInt());
+		return text;
+	}
 	case Kind::WAIT:
 		return "wait";
+	case Kind::HEAL:
+		return automaticTarget ? "heal most wounded" : "heal " + std::to_string(targetId);
+	case Kind::CATAPULT:
+		return "catapult shot";
 	default:
 		return "defend";
 	}
@@ -558,17 +906,18 @@ CMCTSBattleAI::Settings CMCTSBattleAI::Settings::fromEnvironment()
 	s.maxMs = std::stoi(envOr("VCMI_MCTS_MAX_MS", "2000"));
 	s.statsFile = envOr("VCMI_MCTS_STATS", "");
 	s.label = "duelseed=" + envOr("VCMI_DUEL_SEED", "?");
-	s.randomDamage = envOr("VCMI_MCTS_DAMAGE", "random") != "average";
-	s.luckMorale = envOr("VCMI_MCTS_LUCK_MORALE", "1") != "0";
 	s.predictSamples = std::stoi(envOr("VCMI_MCTS_PREDICT_SAMPLES", "0"));
 	s.heroSpells = envOr("VCMI_MCTS_SPELLS", "1") != "0";
 	s.enemyHeroSpells = envOr("VCMI_MCTS_ENEMY_SPELLS", "1") != "0";
 	s.spellCandidates = std::stoi(envOr("VCMI_MCTS_SPELL_CANDIDATES", "4"));
-	s.profile = std::stoi(envOr("VCMI_MCTS_PROFILE", "0"));
 	s.greedyRollouts = envOr("VCMI_MCTS_ROLLOUT", "greedy") != "random";
 	s.rolloutEpsilon = std::stod(envOr("VCMI_MCTS_ROLLOUT_EPS", "0.1"));
+	s.reuseTree = envOr("VCMI_MCTS_REUSE", "1") != "0";
+	s.profile = std::stoi(envOr("VCMI_MCTS_PROFILE", "0"));
 	const std::string rolloutSpells = envOr("VCMI_MCTS_ROLLOUT_SPELLS", "plan");
 	s.rolloutSpells = rolloutSpells == "0" ? Settings::RolloutSpells::OFF : rolloutSpells == "eval" ? Settings::RolloutSpells::EVAL : Settings::RolloutSpells::PLAN;
+	const std::string actionSet = envOr("VCMI_MCTS_ACTIONS", "all");
+	s.actionSet = actionSet == "reduced" ? Settings::ActionSet::REDUCED : actionSet == "units" ? Settings::ActionSet::UNITS : Settings::ActionSet::ALL;
 	return s;
 }
 
@@ -605,6 +954,7 @@ void CMCTSBattleAI::battleStart(const BattleID & battleID, const CCreatureSet *,
 	side = Side;
 	enemyHero = MCTSEnemyHero();
 	pendingEnemyCast.reset();
+	searchTree.reset();
 	// the enemy hero's mana at the start, so that the cost of a cast before any of our turns is seen too
 	try
 	{
@@ -813,10 +1163,70 @@ void CMCTSBattleAI::battleStacksAttacked(const BattleID & battleID, const std::v
 	known.damageScale = std::clamp(exact ? seen : std::max(known.damageScale, seen), 0.5, 4.0);
 }
 
+void CMCTSBattleAI::actionFinished(const BattleID & battleID, const BattleAction & action)
+{
+	if(!searchTree || searchTree->battleID != battleID || !cb->getActiveBattles().count(battleID))
+		return;
+	auto battle = cb->getBattle(battleID);
+	SeenAction seen;
+	seen.type = action.actionType;
+	seen.side = action.side;
+	seen.unitId = action.stackNumber;
+	seen.spell = action.spell;
+	for(const auto & destination : action.target)
+	{
+		int32_t unitId = destination.unitValue >= 0 ? destination.unitValue : -1;
+		if(unitId < 0 && destination.hexValue.isValid())
+		{
+			// a defender the action killed is still at its hex
+			const auto * unit = battle->battleGetUnitByPos(destination.hexValue, true);
+			if(!unit)
+				unit = battle->battleGetUnitByPos(destination.hexValue, false);
+			if(unit)
+				unitId = static_cast<int32_t>(unit->unitId());
+		}
+		seen.aims.emplace_back(unitId, destination.hexValue);
+	}
+	searchTree->seen.push_back(seen);
+}
+
 std::vector<MCTSAction> CMCTSBattleAI::generateActions(std::shared_ptr<HypotheticBattle> hb, const battle::Unit * unit, DamageCache & cache)
 {
 	std::vector<MCTSAction> result;
 	const auto * attacker = hb->battleGetUnitByID(unit->unitId());
+
+	// a war machine whose hero controls it (the model plays the others by the server's rule): a first aid tent heals
+	// a unit of its side, a catapult shoots the walls; a ballista or an arrow tower shoots like any shooter, below
+	if(attacker->isFirstAidTent() || attacker->isCatapult())
+	{
+		if(attacker->isFirstAidTent())
+		{
+			for(const auto * healed : hb->battleGetUnitsIf([&](const battle::Unit * u) { return u->alive() && u->unitSide() == attacker->unitSide(); }))
+			{
+				const int64_t lost = static_cast<int64_t>(healed->getMaxHealth()) - healed->getFirstHPleft();
+				if(lost <= 0 || !hb->canFirstAid(*attacker, *healed))
+					continue;
+				MCTSAction heal;
+				heal.kind = MCTSAction::Kind::HEAL;
+				heal.unitId = attacker->unitId();
+				heal.targetId = healed->unitId();
+				heal.rolloutValue = static_cast<double>(lost);
+				result.push_back(heal);
+			}
+		}
+		else if(!hb->getAttackableWallParts().empty())
+		{
+			MCTSAction shot;
+			shot.kind = MCTSAction::Kind::CATAPULT;
+			shot.unitId = attacker->unitId();
+			result.push_back(shot);
+		}
+		MCTSAction defend;
+		defend.kind = MCTSAction::Kind::DEFEND;
+		defend.unitId = attacker->unitId();
+		result.push_back(defend);
+		return result;
+	}
 
 	PotentialTargets targets(attacker, cache, hb);
 
@@ -903,25 +1313,23 @@ std::vector<MCTSAction> CMCTSBattleAI::generateActions(std::shared_ptr<Hypotheti
 	return result;
 }
 
-std::vector<MCTSAction> CMCTSBattleAI::generateSpellActions(std::shared_ptr<HypotheticBattle> hb, const battle::Unit * unit, DamageCache & cache, int limit, const MCTSEnemyHero * enemyHero)
+namespace
 {
-	std::vector<MCTSAction> result;
-	if(limit <= 0 || !unit || hb->battleIsFinished())
-		return result;
-
-	// the hero casts in a turn of a unit of its side (BattleActionType hero spell: the active unit's side):
-	// our hero with every spell of its book, the enemy's with the spells it is known to have
-	const BattleSide casterSide = unit->unitSide();
+/// The spells the hero of `casterSide` can cast now, in a turn of a unit of its side (BattleActionType hero spell: the
+/// active unit's side): our hero with every spell of its book, the enemy's with the spells it is known to have, each
+/// with the guess of the enemy hero it is cast by. Empty when the hero can't cast now.
+std::vector<std::pair<const CSpell *, std::optional<MCTSAction::GuessedHero>>> heroSpellCandidates(HypotheticBattle & hb, BattleSide casterSide, const MCTSEnemyHero * enemyHero)
+{
 	std::vector<std::pair<const CSpell *, std::optional<MCTSAction::GuessedHero>>> candidates;
-	if(const CGHeroInstance * hero = knownHero(*hb, casterSide))
+	if(const CGHeroInstance * hero = knownHero(hb, casterSide))
 	{
-		if(hb->battleCanCastSpell(hero, spells::Mode::HERO) != ESpellCastProblem::OK)
-			return result;
+		if(hb.battleCanCastSpell(hero, spells::Mode::HERO) != ESpellCastProblem::OK)
+			return candidates;
 		for(const auto * s : LIBRARY->spellh->getObjects())
-			if(s->isCombat() && s->canBeCast(hb.get(), spells::Mode::HERO, hero))
+			if(s->isCombat() && s->canBeCast(&hb, spells::Mode::HERO, hero))
 				candidates.emplace_back(s, std::nullopt);
 	}
-	else if(enemyHero && enemyHero->side == casterSide && !seesSide(*hb, casterSide))
+	else if(enemyHero && enemyHero->side == casterSide && !seesSide(hb, casterSide))
 	{
 		for(const auto & known : enemyHero->spells)
 		{
@@ -929,11 +1337,130 @@ std::vector<MCTSAction> CMCTSBattleAI::generateSpellActions(std::shared_ptr<Hypo
 			if(!s || !s->isCombat())
 				continue;
 			const auto guess = enemyHero->guessFor(known);
-			const auto caster = sideCaster(*hb, casterSide, guess);
-			if(caster.get() && s->canBeCast(hb.get(), spells::Mode::HERO, caster.get()))
+			const auto caster = sideCaster(hb, casterSide, guess);
+			if(caster.get() && s->canBeCast(&hb, spells::Mode::HERO, caster.get()))
 				candidates.emplace_back(s, guess);
 		}
 	}
+	return candidates;
+}
+
+using SpellAims = std::vector<std::pair<int32_t, BattleHex>>;
+
+/// Every legal target of a cast, as the aims of MCTSAction, in a fixed order: no destination; every unit or corpse;
+/// every hex; every hex with an obstacle; for a spell with two destinations (teleport, sacrifice) every legal pair, the
+/// first checked on its own as the battle window does. Casts at hexes that touch the same units are listed once (the
+/// first such hex), except for spells that place an obstacle (neutral spells), where every hex is a different cast.
+std::vector<SpellAims> legalAims(const CBattleInfoCallback & hb, const spells::Mechanics & mechanics)
+{
+	std::vector<SpellAims> result;
+	const auto types = mechanics.getTargetTypes();
+	if(types.empty() || types.front() == spells::AimType::NOTHING)
+	{
+		if(mechanics.canBeCastAt(spells::Target()))
+			result.emplace_back();
+		return result;
+	}
+
+	auto units = hb.battleGetUnitsIf([](const battle::Unit * u) { return !u->isGhost() && u->getPosition().isValid(); });
+	std::ranges::sort(units, [](const battle::Unit * a, const battle::Unit * b) { return a->unitId() < b->unitId(); });
+
+	auto candidates = [&](spells::AimType type)
+	{
+		SpellAims out;
+		if(type == spells::AimType::CREATURE)
+		{
+			for(const auto * u : units)
+				out.emplace_back(static_cast<int32_t>(u->unitId()), BattleHex::INVALID);
+			return out;
+		}
+		for(si16 i = 0; i < GameConstants::BFIELD_SIZE; ++i)
+		{
+			const BattleHex hex(i);
+			if(!hex.isAvailable())
+				continue;
+			if(type == spells::AimType::OBSTACLE && hb.battleGetAllObstaclesOnPos(hex, false).empty())
+				continue;
+			out.emplace_back(-1, hex);
+		}
+		return out;
+	};
+
+	const bool collapse = types.size() == 1 && !mechanics.isNeutralSpell() && types.front() != spells::AimType::CREATURE;
+	std::set<std::vector<int64_t>> touched;
+
+	std::vector<SpellAims> partial(1);
+	for(size_t step = 0; step < types.size(); ++step)
+	{
+		std::vector<SpellAims> next;
+		const auto options = candidates(types[step]);
+		for(const auto & aims : partial)
+		{
+			for(const auto & option : options)
+			{
+				SpellAims extended = aims;
+				extended.push_back(option);
+				const auto target = aimsTarget(hb, extended);
+				if(!target || !mechanics.canBeCastAt(*target))
+					continue;
+				if(collapse)
+				{
+					// what the cast touches: the living units on the hexes it reaches, or the obstacles it removes
+					std::vector<int64_t> key;
+					if(types.front() == spells::AimType::OBSTACLE)
+					{
+						for(const auto & obstacle : hb.battleGetAllObstaclesOnPos(option.second, false))
+							key.push_back(obstacle->uniqueID);
+					}
+					else
+					{
+						for(const auto & hex : mechanics.rangeInHexes(option.second))
+							if(const auto * u = hb.battleGetUnitByPos(hex, true))
+								key.push_back(u->unitId());
+					}
+					std::ranges::sort(key);
+					key.erase(std::unique(key.begin(), key.end()), key.end());
+					if(!touched.insert(key).second)
+						continue;
+				}
+				next.push_back(std::move(extended));
+			}
+		}
+		partial = std::move(next);
+	}
+	return partial;
+}
+
+/// The SPELLCASTER spell a unit rolls for its turn (a faerie dragon), as CBattleInfoCallback::getRandomCastedSpell
+/// rolls it for the battle window: by the weights of the abilities that have one
+SpellID rollWeightedSpell(const battle::Unit & unit, std::mt19937_64 & rng)
+{
+	std::vector<SpellID> spells;
+	std::vector<int> weights;
+	for(const auto & b : *unit.getBonusesOfType(BonusType::SPELLCASTER))
+	{
+		if(b->parameters && b->parameters->toNumber() > 0 && b->subtype.as<SpellID>().hasValue())
+		{
+			spells.push_back(b->subtype.as<SpellID>());
+			weights.push_back(b->parameters->toNumber());
+		}
+	}
+	if(spells.empty())
+		return SpellID::NONE;
+	std::discrete_distribution<size_t> pick(weights.begin(), weights.end());
+	return spells.at(pick(rng));
+}
+
+}
+
+std::vector<MCTSAction> CMCTSBattleAI::generateSpellActions(std::shared_ptr<HypotheticBattle> hb, const battle::Unit * unit, DamageCache & cache, int limit, const MCTSEnemyHero * enemyHero)
+{
+	std::vector<MCTSAction> result;
+	if(limit <= 0 || !unit || hb->battleIsFinished())
+		return result;
+
+	const BattleSide casterSide = unit->unitSide();
+	const auto candidates = heroSpellCandidates(*hb, casterSide, enemyHero);
 	if(candidates.empty())
 		return result;
 
@@ -1046,6 +1573,233 @@ std::vector<MCTSAction> CMCTSBattleAI::generateSpellActions(std::shared_ptr<Hypo
 	return result;
 }
 
+std::vector<MCTSAction> CMCTSBattleAI::generateAllActions(std::shared_ptr<HypotheticBattle> hb, const battle::Unit * unit, DamageCache & cache, std::mt19937_64 * rng)
+{
+	const auto * attacker = hb->battleGetUnitByID(unit->unitId());
+	// a berserk unit's action is forced: it attacks the nearest unit or walks towards it; a controlled first aid tent
+	// or catapult already has every action of its own in the reduced set (every heal, the wall shot, defend)
+	if(attacker->hasBonusOfType(BonusType::ATTACKS_NEAREST_CREATURE) || attacker->isFirstAidTent() || attacker->isCatapult())
+		return generateActions(hb, unit, cache);
+
+	std::vector<MCTSAction> result;
+
+	// a shot at every enemy it can shoot, a melee attack on every enemy from every hex it can attack from (the
+	// attacked half of a two-hex enemy is the one AttackPossibility finds best from that hex), most valuable first
+	PotentialTargets targets(attacker, cache, hb);
+	std::vector<const AttackPossibility *> attacks;
+	for(const auto & ap : targets.possibleAttacks)
+		attacks.push_back(&ap);
+	std::ranges::stable_sort(attacks, [](const AttackPossibility * a, const AttackPossibility * b) { return a->attackValue() > b->attackValue(); });
+	for(const auto * ap : attacks)
+	{
+		MCTSAction a;
+		a.kind = MCTSAction::Kind::ATTACK;
+		a.unitId = attacker->unitId();
+		a.targetId = ap->attack.defender->unitId();
+		a.shooting = ap->attack.shooting;
+		a.from = ap->from;
+		a.defenderPos = ap->attack.defenderPos;
+		a.distance = ap->attack.chargeDistance;
+		a.rolloutValue = ap->attackValue();
+		result.push_back(a);
+	}
+
+	const auto spells = generateCreatureSpellActions(hb, attacker, rng);
+	result.insert(result.end(), spells.begin(), spells.end());
+
+	MCTSAction defend;
+	defend.kind = MCTSAction::Kind::DEFEND;
+	defend.unitId = attacker->unitId();
+	result.push_back(defend);
+
+	const auto * unitState = dynamic_cast<const battle::CUnitState *>(attacker);
+	if(!attacker->waited() && (!unitState || !unitState->waitedThisRound()))
+	{
+		MCTSAction wait;
+		wait.kind = MCTSAction::Kind::WAIT;
+		wait.unitId = attacker->unitId();
+		result.push_back(wait);
+	}
+
+	// a move to every hex it can reach, the hexes nearest to an enemy first
+	auto enemies = hb->battleGetUnitsIf([attacker](const battle::Unit * u)
+	{
+		return u->alive() && !u->isGhost() && u->unitSide() != attacker->unitSide() && u->getPosition().isValid();
+	});
+	std::ranges::sort(enemies, [](const battle::Unit * a, const battle::Unit * b) { return a->unitId() < b->unitId(); });
+	auto reachability = hb->getReachability(attacker);
+	std::set<BattleHex> hexes;
+	for(const auto & hex : hb->battleGetAvailableHexes(reachability, attacker, false))
+		if(hex.isValid() && hex != attacker->getPosition())
+			hexes.insert(hex);
+	std::vector<MCTSAction> moves;
+	for(const auto & hex : hexes)
+	{
+		MCTSAction a;
+		a.kind = MCTSAction::Kind::MOVE;
+		a.unitId = attacker->unitId();
+		a.from = hex;
+		int nearest = std::numeric_limits<int>::max();
+		for(const auto * enemy : enemies)
+		{
+			const int d = BattleHex::getDistance(hex, enemy->getPosition());
+			if(d < nearest)
+			{
+				nearest = d;
+				a.targetId = enemy->unitId();
+			}
+		}
+		a.rolloutValue = enemies.empty() ? 0 : -nearest;
+		moves.push_back(a);
+	}
+	std::ranges::stable_sort(moves, [](const MCTSAction & a, const MCTSAction & b) { return a.rolloutValue > b.rolloutValue; });
+	result.insert(result.end(), moves.begin(), moves.end());
+	return result;
+}
+
+std::vector<MCTSAction> CMCTSBattleAI::generateCreatureSpellActions(std::shared_ptr<HypotheticBattle> hb, const battle::Unit * unit, std::mt19937_64 * rng)
+{
+	std::vector<MCTSAction> result;
+	const auto * caster = unit ? hb->battleGetUnitByID(unit->unitId()) : nullptr;
+	if(!caster || hb->battleIsFinished() || hb->battleTacticDist() || !caster->alive() || !caster->canCast())
+		return result;
+
+	// UnitSpellAction: every SPELLCASTER spell without a weight; of the weighted ones (a faerie dragon) only the one the
+	// battle window rolls for the turn
+	std::vector<SpellID> spellIds;
+	for(const auto & b : *caster->getBonusesOfType(BonusType::SPELLCASTER))
+		if(!b->parameters && b->subtype.as<SpellID>().hasValue() && !vstd::contains(spellIds, b->subtype.as<SpellID>()))
+			spellIds.push_back(b->subtype.as<SpellID>());
+	if(rng)
+		if(const SpellID rolled = rollWeightedSpell(*caster, *rng); rolled.hasValue() && !vstd::contains(spellIds, rolled))
+			spellIds.push_back(rolled);
+
+	for(const auto & id : spellIds)
+	{
+		const CSpell * spell = id.toSpell();
+		spells::BattleCast temp(hb.get(), caster, spells::Mode::CREATURE_ACTIVE, spell);
+		const auto mechanics = spell->battleMechanics(&temp);
+		for(auto & aims : legalAims(*hb, *mechanics))
+		{
+			MCTSAction a;
+			a.kind = MCTSAction::Kind::CREATURE_SPELL;
+			a.unitId = caster->unitId();
+			a.spell = id;
+			a.aims = std::move(aims);
+			result.push_back(a);
+		}
+	}
+
+	// randomSpell.lua (a master genie): a unit of its side, not itself, that one of the beneficial spells is of use to
+	if(caster->hasBonusOfType(BonusType::RANDOM_SPELLCASTER))
+	{
+		auto subjects = hb->battleGetUnitsIf([caster](const battle::Unit * u)
+		{
+			return u->alive() && !u->isGhost() && u->unitId() != caster->unitId() && u->getPosition().isValid();
+		});
+		std::ranges::sort(subjects, [](const battle::Unit * a, const battle::Unit * b) { return a->unitId() < b->unitId(); });
+		for(const auto * subject : subjects)
+		{
+			if(hb->battleMatchOwner(caster, subject, false) || genieSpells(*hb, caster, subject).empty())
+				continue;
+			MCTSAction a;
+			a.kind = MCTSAction::Kind::CREATURE_SPELL;
+			a.unitId = caster->unitId();
+			a.randomSpell = true;
+			a.aims.emplace_back(static_cast<int32_t>(subject->unitId()), BattleHex::INVALID);
+			result.push_back(a);
+		}
+	}
+	return result;
+}
+
+std::vector<const CSpell *> CMCTSBattleAI::genieSpells(const CBattleInfoCallback & battle, const battle::Unit * caster, const battle::Unit * subject)
+{
+	std::vector<const CSpell *> result;
+	if(!caster || !subject)
+		return result;
+
+	auto hasEnemy = [&](const std::function<bool(const battle::Unit *)> & predicate)
+	{
+		return !battle.battleGetUnitsIf([&](const battle::Unit * u) { return battle.battleMatchOwner(subject, u, false) && u->isValidTarget(false) && predicate(u); }).empty();
+	};
+	const BattleSide otherSide = subject->unitSide() == BattleSide::ATTACKER ? BattleSide::DEFENDER : BattleSide::ATTACKER;
+	const bool enemyHero = battle.battleHasHero(otherSide);
+	auto melee = [](const battle::Unit * u) { return !u->canShoot(); };
+	auto shooter = [](const battle::Unit * u) { return u->canShoot(); };
+
+	// the candidates of randomSpell.lua, in its order, with its checks of use
+	const std::vector<std::pair<std::string, std::function<bool()>>> candidates = {
+		{"shield", [&] { return hasEnemy(melee); }},
+		{"airShield", [&] { return hasEnemy(shooter); }},
+		{"fireShield", [&] { return hasEnemy(melee); }},
+		{"protectAir", [&] { return enemyHero; }},
+		{"protectFire", [&] { return enemyHero; }},
+		{"protectWater", [&] { return enemyHero; }},
+		{"protectEarth", [&] { return enemyHero; }},
+		{"antiMagic", [&] { return enemyHero; }},
+		{"magicMirror", [&] { return enemyHero; }},
+		{"cure", [&] { return subject->getFirstHPleft() < subject->getMaxHealth(); }},
+		{"bless", nullptr},
+		{"bloodlust", [&] { return !subject->canShoot(); }},
+		{"precision", [&] { return subject->canShoot(); }},
+		{"stoneSkin", nullptr},
+		{"prayer", nullptr},
+		{"mirth", nullptr},
+		{"fortune", nullptr},
+		{"haste", nullptr},
+		{"slayer", [&] { return hasEnemy([](const battle::Unit * u) { return u->hasBonusOfType(BonusType::KING); }); }},
+		{"counterstrike", nullptr},
+	};
+
+	std::set<SpellID> active;
+	for(const auto & b : *subject->getBonuses(Selector::sourceTypeSel(BonusSource::SPELL_EFFECT)))
+		active.insert(b->sid.as<SpellWithMasteryID>().getSpellID());
+
+	const spells::Target target = {battle::Destination(subject)};
+	for(const auto & [name, check] : candidates)
+	{
+		const CSpell * spell = nullptr;
+		for(const auto * s : LIBRARY->spellh->getObjects())
+			if(s->getJsonKey() == name || s->getJsonKey() == "core:" + name)
+				spell = s;
+		if(!spell || active.count(spell->getId()))
+			continue;
+		const spells::BattleCast cast(&battle, caster, spells::Mode::CREATURE_ACTIVE, spell);
+		if(!spell->battleMechanics(&cast)->canBeCastAt(target))
+			continue;
+		if(check && !check())
+			continue;
+		result.push_back(spell);
+	}
+	return result;
+}
+
+std::vector<MCTSAction> CMCTSBattleAI::generateAllHeroSpellActions(std::shared_ptr<HypotheticBattle> hb, const battle::Unit * unit, const MCTSEnemyHero * enemyHero)
+{
+	std::vector<MCTSAction> result;
+	if(!unit || hb->battleIsFinished())
+		return result;
+	const BattleSide casterSide = unit->unitSide();
+	for(const auto & [s, guess] : heroSpellCandidates(*hb, casterSide, enemyHero))
+	{
+		const auto caster = sideCaster(*hb, casterSide, guess);
+		spells::BattleCast temp(hb.get(), caster.get(), spells::Mode::HERO, s);
+		const auto mechanics = s->battleMechanics(&temp);
+		for(auto & aims : legalAims(*hb, *mechanics))
+		{
+			MCTSAction a;
+			a.kind = MCTSAction::Kind::HERO_SPELL;
+			a.unitId = unit->unitId();
+			a.spell = s->getId();
+			a.guessedHero = guess;
+			a.aims = std::move(aims);
+			result.push_back(a);
+		}
+	}
+	return result;
+}
+
 namespace
 {
 
@@ -1058,7 +1812,10 @@ const MCTSAction & greedyAction(const std::vector<MCTSAction> & actions)
 	const MCTSAction * defend = nullptr;
 	for(const auto & a : actions)
 	{
-		if(a.kind == MCTSAction::Kind::ATTACK && (!attack || a.rolloutValue > attack->rolloutValue))
+		// a war machine: the tent heals the unit that lost the most, the catapult shoots
+		if((a.kind == MCTSAction::Kind::HEAL || a.kind == MCTSAction::Kind::CATAPULT) && (!attack || a.rolloutValue > attack->rolloutValue))
+			attack = &a;
+		else if(a.kind == MCTSAction::Kind::ATTACK && (!attack || a.rolloutValue > attack->rolloutValue))
 			attack = &a;
 		else if(a.kind == MCTSAction::Kind::MOVE && (!move || a.rolloutValue > move->rolloutValue))
 			move = &a;
@@ -1100,12 +1857,83 @@ bool castHeroSpell(HypotheticBattle & hb, const MCTSAction & action, const MCTSC
 	return true;
 }
 
+/// The unit casts its stored spell on the model, as BattleActionType::makeStartAction and then UnitSpellAction (or, for a
+/// master genie, randomSpell.lua) do on the server: the turn status and the spell cast this turn, the cast at the
+/// level the server gives it, the obstacle under the caster. Returns the spell cast, or nullptr when it can't be cast
+/// in this state (a target died, the unit can't cast), and then nothing changes.
+const CSpell * castCreatureSpell(HypotheticBattle & hb, const MCTSAction & action, const MCTSChance & chance)
+{
+	const auto * unit = hb.battleGetUnitByID(action.unitId);
+	if(!unit || !unit->alive() || !unit->canCast())
+		return nullptr;
+	auto target = spellTarget(hb, action);
+	if(!target)
+		return nullptr;
+
+	const CSpell * spell = nullptr;
+	int32_t level = 0;
+	if(action.randomSpell)
+	{
+		const auto * subject = target->empty() ? nullptr : target->front().unitValue;
+		if(!subject || !subject->alive() || hb.battleMatchOwner(unit, subject, false))
+			return nullptr;
+		const auto options = CMCTSBattleAI::genieSpells(hb, unit, subject);
+		if(options.empty())
+			return nullptr;
+		// env:rngInt: one of them at random
+		spell = options.at(chance.rng ? std::uniform_int_distribution<size_t>(0, options.size() - 1)(*chance.rng) : 0);
+		const auto ability = unit->getBonus(Selector::type()(BonusType::RANDOM_SPELLCASTER));
+		level = unit->getAbilitySpellLevel(std::max(0, ability ? ability->val : 0), spell);
+		// the action aims at the subject's hex
+		*target = {battle::Destination(subject->getPosition())};
+	}
+	else
+	{
+		spell = action.spell.toSpell();
+		if(!spell || !unit->hasBonus(Selector::typeSubtype(BonusType::SPELLCASTER, BonusSubtypeID(action.spell))))
+			return nullptr;
+		const spells::BattleCast check(&hb, unit, spells::Mode::CREATURE_ACTIVE, spell);
+		if(!spell->battleMechanics(&check)->canBeCastAt(*target))
+			return nullptr;
+		level = unit->getSpellSchoolLevel(spell);
+	}
+
+	auto state = hb.getForUpdate(action.unitId);
+	if(action.randomSpell || !spell->canCastWithoutSkip())
+		state->setTurnStatus(battle::UnitTurnStatus::ACTED);
+	state->setCastSpellThisTurn(true);
+
+	spells::BattleCast cast(&hb, hb.battleGetUnitByID(action.unitId), spells::Mode::CREATURE_ACTIVE, spell);
+	cast.setSpellLevel(level);
+	std::optional<ChanceGenerator> generator;
+	if(chance.rng)
+		generator.emplace(*chance.rng);
+	hb.setRandomGenerator(generator ? &*generator : nullptr);
+	cast.cast(hb.getServerCallback(), *target);
+	hb.setRandomGenerator(nullptr);
+	if(const auto * after = hb.battleGetUnitByID(action.unitId); after && after->alive())
+		hb.triggerObstaclesUnder(action.unitId);
+	return spell;
+}
+
 }
 
 namespace
 {
 
 /// One action of a unit, without the turn that follows. Returns true when good morale gives the unit another turn.
+void flushPendingDeaths(HypotheticBattle & hb, const MCTSChance & chance)
+{
+	if(hb.pendingDeaths.empty())
+		return;
+	std::optional<ChanceGenerator> generator;
+	if(chance.rng)
+		generator.emplace(*chance.rng);
+	hb.setRandomGenerator(generator ? &*generator : nullptr);
+	hb.flushPendingDeaths();
+	hb.setRandomGenerator(nullptr);
+}
+
 bool performAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & action, DamageCache & cache, const MCTSChance & chance)
 {
 	const auto * unit = hb->battleGetUnitByID(action.unitId);
@@ -1114,39 +1942,7 @@ bool performAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & acti
 	{
 	case MCTSAction::Kind::ATTACK:
 	{
-		if(chance.rng)
-		{
-			resolveAttack(*hb, action, cache, chance);
-			hb->getForUpdate(action.unitId)->setTurnStatus(battle::UnitTurnStatus::ACTED);
-			break;
-		}
-
-		const auto * defender = hb->battleGetUnitByID(action.targetId);
-		BattleAttackInfo bai(unit, defender, action.distance, action.shooting);
-		AttackPossibility ap = AttackPossibility::evaluate(bai, action.shooting ? BattleHex::INVALID : action.from, cache, hb);
-
-		// same as BattleEvaluator.cpp applies a predicted attack
-		auto updated = hb->getForUpdate(action.unitId);
-		*updated = *ap.attackerState;
-
-		// GameStatePackVisitor::visitBattleAttack: the attack itself ends these, also on a unit of the same side
-		// (a berserk unit), where the damage does not count as a gain
-		updated->removeUnitBonus(Bonus::UntilAttack);
-		updated->removeUnitBonus(Bonus::UntilOwnAttack);
-		if(ap.attackerDamageReduce > 0)
-			updated->removeUnitBonus(Bonus::UntilBeingAttacked);
-
-		for(const auto & affected : ap.affectedUnits)
-		{
-			auto other = hb->getForUpdate(affected->unitId());
-			*other = *affected;
-
-			if(ap.defenderDamageReduce > 0)
-				other->removeUnitBonus(Bonus::UntilBeingAttacked);
-			if(ap.attackerDamageReduce > 0 && ap.attack.defender->unitId() == affected->unitId())
-				other->removeUnitBonus(Bonus::UntilAttack);
-		}
-
+		resolveAttack(*hb, action, cache, chance);
 		hb->getForUpdate(action.unitId)->setTurnStatus(battle::UnitTurnStatus::ACTED);
 		break;
 	}
@@ -1156,9 +1952,8 @@ bool performAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & acti
 		hb->getForUpdate(action.unitId)->setTurnStatus(battle::UnitTurnStatus::ACTED);
 		break;
 	case MCTSAction::Kind::DEFEND:
-		hb->getForUpdate(action.unitId)->setTurnStatus(battle::UnitTurnStatus::DEFENDED);
-		// defend.lua: the obstacle under the unit triggers
-		hb->triggerObstaclesUnder(action.unitId);
+		// defend.lua: +20% defence until the next turn, then the obstacle under the unit triggers
+		hb->defendUnit(action.unitId);
 		break;
 	case MCTSAction::Kind::WAIT:
 		// wait.lua: the unit acts again at the end of the round, and the obstacle under it triggers
@@ -1168,8 +1963,52 @@ bool performAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & acti
 	case MCTSAction::Kind::HERO_SPELL:
 		// not a unit action: applyAction handles the turn after it
 		castHeroSpell(*hb, action, chance);
+		flushPendingDeaths(*hb, chance);
+		hb->updateGateState();
+		// BattleFlowProcessor::onActionMade: corpses that leave no remains go now, the caster may keep its turn
+		hb->removeGhosts();
 		return false;
+	case MCTSAction::Kind::HEAL:
+	case MCTSAction::Kind::CATAPULT:
+	{
+		// heal.lua and catapult.lua: the spell of the unit's ability, with the rolls of the model's generator
+		std::optional<ChanceGenerator> generator;
+		if(chance.rng)
+			generator.emplace(*chance.rng);
+		hb->setRandomGenerator(generator ? &*generator : nullptr);
+		if(action.kind == MCTSAction::Kind::HEAL)
+			hb->applyFirstAid(action.unitId, action.automaticTarget ? std::nullopt : std::optional<uint32_t>(action.targetId));
+		else
+			hb->applyCatapultShot(action.unitId);
+		hb->setRandomGenerator(nullptr);
+		hb->getForUpdate(action.unitId)->setTurnStatus(battle::UnitTurnStatus::ACTED);
+		break;
 	}
+	case MCTSAction::Kind::CREATURE_SPELL:
+	{
+		const CSpell * cast = castCreatureSpell(*hb, action, chance);
+		if(!cast)
+		{
+			// the stored cast can't be made in this state of the iteration: the unit's turn passes
+			hb->getForUpdate(action.unitId)->setTurnStatus(battle::UnitTurnStatus::ACTED);
+			return false;
+		}
+		// BattleFlowProcessor::onActionMade: after a spell that doesn't skip the turn the unit acts again, with no morale
+		if(!action.randomSpell && cast->canCastWithoutSkip() && !hb->battleIsFinished())
+		{
+			const auto * after = hb->battleGetUnitByID(action.unitId);
+			return after && after->alive();
+		}
+		break;
+	}
+	}
+
+	// BattleActionProcessor::makeBattleAction: the death reactions of the action (a phoenix's rebirth) run at its end
+	flushPendingDeaths(*hb, chance);
+
+	// BattleFlowProcessor::onActionMade: the gate follows the units after every action, before the morale roll
+	hb->updateGateState();
+	hb->removeGhosts();
 
 	// BattleFlowProcessor::onActionMade: after a unit action, good morale gives the same unit another turn
 	if(chance.luckMorale && chance.rng && action.kind != MCTSAction::Kind::DEFEND && !hb->battleIsFinished())
@@ -1195,6 +2034,7 @@ void CMCTSBattleAI::applyAction(std::shared_ptr<HypotheticBattle> hb, const MCTS
 	if(action.kind == MCTSAction::Kind::HERO_SPELL)
 	{
 		performAction(hb, action, cache, chance);
+		hb->removeBrokenBindings();
 		// BattleFlowProcessor::onActionMade after a hero's spell: the unit whose turn it was keeps it, unless the spell
 		// killed it, it can't move (blind, stone, paralysis) or it got berserk, which makes it attack at once
 		const auto * active = hb->battleActiveUnit();
@@ -1215,6 +2055,23 @@ void CMCTSBattleAI::applyAction(std::shared_ptr<HypotheticBattle> hb, const MCTS
 	}
 	if(!performAction(hb, action, cache, chance))
 		finishTurn(hb, moverSide, cache, chance);
+	else
+		hb->removeBrokenBindings(); // good morale: the same unit acts again
+}
+
+double CMCTSBattleAI::stateValue(std::optional<BattleSide> winner, BattleSide ourSide, double ownShare, double enemyShare)
+{
+	if(winner)
+	{
+		if(*winner != BattleSide::ATTACKER && *winner != BattleSide::DEFENDER)
+			return 0.0; // draw: both armies are gone, scored like a loss
+		// units that don't keep the battle going (summoned, clones) don't count for the side that is left
+		if(*winner == ourSide)
+			enemyShare = 0.0;
+		else
+			ownShare = 0.0;
+	}
+	return std::clamp(0.5 + 0.5 * (ownShare - enemyShare), 0.0, 1.0);
 }
 
 double CMCTSBattleAI::armyValue(const CBattleInfoCallback & battle, BattleSide armySide, const DamageCache & cache)
@@ -1231,6 +2088,45 @@ double CMCTSBattleAI::armyValue(const CBattleInfoCallback & battle, BattleSide a
 	return value;
 }
 
+battle::Units CMCTSBattleAI::attackedUnits(const CBattleInfoCallback & battle, const battle::Unit * attacker, BattleHex targetHex, bool ranged)
+{
+	battle::Units result;
+	AttackableTiles at;
+	if(ranged)
+		at = battle.getPotentiallyShootableHexes(attacker, targetHex, BattleHex::INVALID);
+	else
+	{
+		try
+		{
+			at = battle.getPotentiallyAttackableHexes(attacker, targetHex, BattleHex::INVALID);
+		}
+		catch(const std::runtime_error &)
+		{
+			return result;
+		}
+	}
+
+	// a double wide unit is found through both of its hexes
+	const auto addOnce = [&result](const battle::Unit * unit)
+	{
+		if(!vstd::contains(result, unit))
+			result.push_back(unit);
+	};
+	for(const BattleHex & tile : at.hostileCreaturePositions)
+	{
+		const auto * unit = battle.battleGetUnitByPos(tile, true);
+		if(unit && battle.battleGetOwner(unit) != battle.battleGetOwner(attacker) && !unit->isInvincible())
+			addOnce(unit);
+	}
+	for(const BattleHex & tile : at.friendlyCreaturePositions)
+	{
+		const auto * unit = battle.battleGetUnitByPos(tile, true);
+		if(unit && !unit->isInvincible())
+			addOnce(unit);
+	}
+	return result;
+}
+
 std::shared_ptr<HypotheticBattle> CMCTSBattleAI::modelBattle(const BattleID & battleID) const
 {
 	return std::make_shared<HypotheticBattle>(env.get(), cb->getBattle(battleID));
@@ -1243,10 +2139,13 @@ bool CMCTSBattleAI::modelHeroSpell(std::shared_ptr<HypotheticBattle> hb, const M
 
 void CMCTSBattleAI::modelFinishTurn(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved)
 {
-	// without chance: no morale or fear rolls, but a berserk unit still attacks the nearest unit
+	// no morale or fear rolls, but a berserk unit still attacks the nearest unit, with damage rolled from a fixed seed
 	DamageCache cache;
 	cache.buildDamageCache(hb, hb->battleGetMySide());
-	finishTurn(hb, sideThatMoved, cache, MCTSChance{});
+	std::mt19937_64 rng(1);
+	MCTSChance chance;
+	chance.rng = &rng;
+	finishTurn(hb, sideThatMoved, cache, chance);
 }
 
 std::vector<MCTSAction> CMCTSBattleAI::currentActions(const BattleID & battleID, const CStack * stack) const
@@ -1265,13 +2164,10 @@ std::vector<MCTSPrediction> CMCTSBattleAI::sampleOutcomes(const BattleID & battl
 	cache.buildDamageCache(root, side);
 	std::mt19937_64 chanceRng;
 	MCTSChance chance;
-	if(settings.randomDamage)
-	{
-		chance.rng = &chanceRng;
-		chance.luckMorale = settings.luckMorale;
-		if(chance.luckMorale)
-			chance.loadTables(env->game()->getSettings());
-	}
+	// the model rolls damage, luck, death blow and morale as the server does
+	chance.rng = &chanceRng;
+	chance.luckMorale = true;
+	chance.loadTables(env->game()->getSettings());
 	for(int k = 0; k < samples; ++k)
 	{
 		chanceRng.seed(seed + k);
@@ -1315,7 +2211,10 @@ BattleAction CMCTSBattleAI::toBattleAction(const BattleID & battleID, const CSta
 	case MCTSAction::Kind::MOVE:
 		return BattleAction::makeMove(stack, action.from);
 	case MCTSAction::Kind::HERO_SPELL:
+	case MCTSAction::Kind::CREATURE_SPELL:
 	{
+		if(action.randomSpell)
+			return BattleAction::makeRandomSpell(stack, battle->battleGetUnitByID(action.aims.front().first)->getPosition());
 		battle::Target target;
 		for(const auto & [id, hex] : action.aims)
 		{
@@ -1324,13 +2223,70 @@ BattleAction CMCTSBattleAI::toBattleAction(const BattleID & battleID, const CSta
 			else
 				target.emplace_back(hex);
 		}
+		if(action.kind == MCTSAction::Kind::CREATURE_SPELL)
+			return BattleAction::makeUnitSpell(stack, target, action.spell);
 		return BattleAction::makeHeroSpell(stack->unitSide(), target, action.spell);
 	}
 	case MCTSAction::Kind::WAIT:
 		return BattleAction::makeWait(stack);
+	case MCTSAction::Kind::HEAL:
+		if(action.automaticTarget)
+			return BattleAction::makeHeal(stack);
+		return BattleAction::makeHeal(stack, battle->battleGetUnitByID(action.targetId));
+	case MCTSAction::Kind::CATAPULT:
+		return BattleAction::makeCatapultShot(stack);
 	default:
 		return BattleAction::makeDefend(stack);
 	}
+}
+
+namespace
+{
+bool sameCast(const MCTSAction & a, const MCTSAction & b)
+{
+	return a.kind == b.kind && a.spell == b.spell && a.aims == b.aims && a.guessedHero.has_value() == b.guessedHero.has_value();
+}
+}
+
+std::vector<MCTSAction> CMCTSBattleAI::treeActionsOf(std::shared_ptr<HypotheticBattle> state, const battle::Unit * unit, DamageCache & cache, std::mt19937_64 * spellRoll) const
+{
+	const MCTSEnemyHero * enemyHeroView = enemyHero.side != BattleSide::NONE ? &enemyHero : nullptr;
+	if(settings.actionSet == Settings::ActionSet::REDUCED)
+	{
+		auto actions = generateActions(state, unit, cache);
+		if(settings.heroSpells)
+		{
+			auto spells = generateSpellActions(state, unit, cache, settings.spellCandidates, enemyHeroView);
+			actions.insert(actions.end(), spells.begin(), spells.end());
+		}
+		return actions;
+	}
+
+	auto actions = generateAllActions(state, unit, cache, spellRoll);
+	if(!settings.heroSpells)
+		return actions;
+
+	// the best hero casts by the quick estimate are tried right after the unit's attacks and spells, before defend,
+	// wait and the moves; with every action, the hero's other casts come last
+	auto best = generateSpellActions(state, unit, cache, settings.spellCandidates, enemyHeroView);
+	auto firstPassive = std::ranges::find_if(actions, [](const MCTSAction & a) { return a.kind == MCTSAction::Kind::DEFEND || a.kind == MCTSAction::Kind::WAIT || a.kind == MCTSAction::Kind::MOVE; });
+	actions.insert(firstPassive, best.begin(), best.end());
+	if(settings.actionSet == Settings::ActionSet::ALL)
+	{
+		for(auto & cast : generateAllHeroSpellActions(state, unit, enemyHeroView))
+			if(!std::ranges::any_of(best, [&cast](const MCTSAction & b) { return sameCast(b, cast); }))
+				actions.push_back(std::move(cast));
+	}
+	return actions;
+}
+
+std::vector<MCTSAction> CMCTSBattleAI::treeActions(const BattleID & battleID, const CStack * stack) const
+{
+	auto hb = std::make_shared<HypotheticBattle>(env.get(), cb->getBattle(battleID));
+	DamageCache cache;
+	cache.buildDamageCache(hb, side);
+	std::mt19937_64 spellRoll(settings.seed);
+	return treeActionsOf(hb, stack, cache, &spellRoll);
 }
 
 MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack, DecisionStats & stats)
@@ -1375,24 +2331,65 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 	DamageCache cache;
 	cache.buildDamageCache(root, side);
 
-	const double ownStart = std::max(1e-9, armyValue(*root, side, cache));
-	const double enemyStart = std::max(1e-9, armyValue(*root, enemySide, cache));
+	double ownStart = std::max(1e-9, armyValue(*root, side, cache));
+	double enemyStart = std::max(1e-9, armyValue(*root, enemySide, cache));
 
+	// the spell a faerie dragon rolls for a turn in the tree: from a generator of this decision, so that a node keeps
+	// the roll it was listed with
+	const uint64_t decision = decisionCounter++;
+	std::mt19937_64 spellRollRng(iterationSeed(settings.seed, decision, 3000000000ULL));
 	auto actionsOf = [&](std::shared_ptr<HypotheticBattle> state, const battle::Unit * unit)
 	{
-		auto actions = generateActions(state, unit, cache);
-		if(settings.heroSpells)
-		{
-			auto spells = generateSpellActions(state, unit, cache, settings.spellCandidates, enemyHero.side != BattleSide::NONE ? &enemyHero : nullptr);
-			actions.insert(actions.end(), spells.begin(), spells.end());
-		}
+		auto actions = treeActionsOf(state, unit, cache, &spellRollRng);
+		stats.expanded++;
+		stats.expandedActions += static_cast<int64_t>(actions.size());
 		return actions;
 	};
 
-	std::vector<Node> tree(1);
-	tree[0].actions = actionsOf(root, stack);
-	tree[0].actionsKnown = true;
-	tree[0].mover = stack->unitSide();
+	// go on from the node of the kept tree the actions seen since the last decision lead to, if it is this unit's turn there
+	auto rootActions = actionsOf(root, stack);
+	std::vector<Node> tree;
+	setupScope.reset(); // the kept tree is timed apart
+	if(settings.reuseTree && searchTree && searchTree->battleID == battleID)
+	{
+		MCTSProfile::Scope timed(prof, MCTSProfile::TREE_REUSE);
+		const auto & kept = searchTree->nodes;
+		const int top = followSeen(kept, searchTree->seen);
+		if(top >= 0 && kept[top].actionsKnown && !kept[top].actions.empty() && kept[top].mover == stack->unitSide()
+			&& kept[top].actions.front().unitId == stack->unitId())
+			tree = subtree(kept, top, rootActions);
+		if(!tree.empty() && tree[0].visits > 0)
+		{
+			// the kept rewards are relative to the armies of the decision that started the tree
+			ownStart = searchTree->ownStart;
+			enemyStart = searchTree->enemyStart;
+			stats.reusedVisits = tree[0].visits;
+		}
+		else
+			tree.clear();
+	}
+	setupScope.emplace(prof, MCTSProfile::SETUP);
+	if(tree.empty())
+	{
+		tree.resize(1);
+		tree[0].actions = std::move(rootActions);
+		tree[0].actionsKnown = true;
+		tree[0].mover = stack->unitSide();
+		tree[0].children.assign(tree[0].actions.size(), -1);
+	}
+	auto keepTree = [&]()
+	{
+		if(!settings.reuseTree)
+			return;
+		if(!searchTree)
+			searchTree = std::make_unique<SearchTree>();
+		searchTree->battleID = battleID;
+		searchTree->nodes = std::move(tree);
+		searchTree->ownStart = ownStart;
+		searchTree->enemyStart = enemyStart;
+		searchTree->seen.clear();
+	};
+	stats.heroSpellActions = static_cast<int>(std::ranges::count_if(tree[0].actions, [](const MCTSAction & a) { return a.kind == MCTSAction::Kind::HERO_SPELL; }));
 
 	// rollout spells: each side's spells ranked by the quick estimate once, at the start of the decision, as if the
 	// side could cast now (the round limit is checked again in the rollout); a cast's target side is kept with it
@@ -1460,43 +2457,32 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 		}
 		return std::nullopt;
 	};
-	tree[0].children.assign(tree[0].actions.size(), -1);
 	stats.actions = static_cast<int>(tree[0].actions.size());
 
 	if(tree[0].actions.size() == 1)
 	{
-		stats.nodes = 1;
+		stats.nodes = static_cast<int>(tree.size());
 		stats.chosen = tree[0].actions.front().toString();
-		return tree[0].actions.front();
+		const MCTSAction only = tree[0].actions.front();
+		keepTree();
+		return only;
 	}
 
 	auto evaluate = [&](const HypotheticBattle & hb) -> double
 	{
-		if(auto winner = hb.battleIsFinished())
-		{
-			if(*winner == side)
-				return 1.0;
-			if(*winner == enemySide)
-				return 0.0;
-			return 0.5;
-		}
 		const double own = armyValue(hb, side, cache) / ownStart;
 		const double enemy = armyValue(hb, enemySide, cache) / enemyStart;
-		return std::clamp(0.5 + 0.5 * (own - enemy), 0.0, 1.0);
+		return stateValue(hb.battleIsFinished(), side, own, enemy);
 	};
 
 	setupScope.reset();
 	const double C = 1.4;
-	const uint64_t decision = decisionCounter++;
 	std::mt19937_64 chanceRng;
 	MCTSChance chance;
-	if(settings.randomDamage)
-	{
-		chance.rng = &chanceRng;
-		chance.luckMorale = settings.luckMorale;
-		if(chance.luckMorale)
-			chance.loadTables(env->game()->getSettings());
-	}
+	// the model rolls damage, luck, death blow and morale as the server does
+	chance.rng = &chanceRng;
+	chance.luckMorale = true;
+	chance.loadTables(env->game()->getSettings());
 
 	for(int it = 0; it < settings.iterations; ++it)
 	{
@@ -1715,7 +2701,9 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 		}
 	}
 
-	return tree[0].actions[bestIndex];
+	const MCTSAction chosen = tree[0].actions[bestIndex];
+	keepTree();
+	return chosen;
 }
 
 void CMCTSBattleAI::writeStats(const BattleID & battleID, const CStack * stack, const DecisionStats & s) const
@@ -1734,7 +2722,11 @@ void CMCTSBattleAI::writeStats(const BattleID & battleID, const CStack * stack, 
 		<< " chosen=\"" << s.chosen << "\""
 		<< " visits=" << s.chosenVisits
 		<< " mean=" << s.chosenMean
-		<< " timeout=" << (s.timedOut ? 1 : 0);
+		<< " reused=" << s.reusedVisits
+		<< " timeout=" << (s.timedOut ? 1 : 0)
+		<< " expanded=" << s.expanded
+		<< " branching=" << (s.expanded ? static_cast<double>(s.expandedActions) / s.expanded : 0.0)
+		<< " herospells=" << s.heroSpellActions;
 	if(!s.profile.empty())
 		out << " " << s.profile;
 	out << "\n";
@@ -1747,20 +2739,11 @@ void CMCTSBattleAI::activeStack(const BattleID & battleID, const CStack * stack)
 	lastSamples.clear();
 	auto battle = cb->getBattle(battleID);
 
-	// war machines are not searched: behave like StupidAI
+	// only a war machine whose hero controls it gets here, the server plays the others by itself: the search picks the
+	// ballista's or tower's target and the unit the tent heals. The catapult shoots the walls, the spell picks the section
 	if(stack->isCatapult())
 	{
 		cb->battleMakeUnitAction(battleID, battle->getAttackableWallParts().empty() ? BattleAction::makeDefend(stack) : BattleAction::makeCatapultShot(stack));
-		return;
-	}
-	if(stack->isFirstAidTent())
-	{
-		cb->battleMakeUnitAction(battleID, BattleAction::makeHeal(stack));
-		return;
-	}
-	if(stack->hasBonusOfType(BonusType::SIEGE_WEAPON))
-	{
-		cb->battleMakeUnitAction(battleID, BattleAction::makeDefend(stack));
 		return;
 	}
 
