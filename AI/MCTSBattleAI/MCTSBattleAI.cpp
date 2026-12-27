@@ -451,11 +451,11 @@ void finishTurnOnce(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMov
 	}
 
 	const battle::Unit * next = queue.front().front();
-	// BattleFlowProcessor::activateNextStack: dead ghosts leave before the next unit acts
-	hb->removeGhosts();
-
 	// BattleFlowProcessor::getNextStack: regeneration comes before everything else
 	hb->regenerateUnit(next->unitId());
+
+	// BattleFlowProcessor::activateNextStack: dead ghosts leave before the next unit acts
+	hb->removeGhosts();
 	hb->nextTurn(next->unitId(), BattleUnitTurnReason::TURN_QUEUE);
 }
 
@@ -624,33 +624,22 @@ bool strike(HypotheticBattle & hb, uint32_t attackerId, uint32_t defenderId, Bat
 			hb.noteDeath(victim.get(), attacker.get(), std::min<int64_t>(damage, victim->getAvailableHealth()), countBefore);
 		victim->damage(damage);
 		victim->removeUnitBonus(Bonus::UntilBeingAttacked);
-		// BattleActionProcessor::makeAttack: a unit hit beside the target took indirect damage
-		if(secondary)
-			victim->removeUnitBonus(Bonus::UntilTakingIndirectDamage);
-
-		hb.unitStateChanged(victim->unitId(), true);
-
 
 		target.damage = damage;
 		target.killed = countBefore - victim->getCount();
 		payload.targets.push_back(target);
+
+		hb.unitStateChanged(victim->unitId(), true);
+
+		// BattleActionProcessor::makeAttack: a unit hit beside the target took indirect damage
+		if(secondary)
+			victim->removeUnitBonus(Bonus::UntilTakingIndirectDamage);
 	}
 
 	attacker->afterAttack(ranged, counter);
 	attacker->removeUnitBonus(Bonus::UntilAttack);
 	if(!counter)
 		attacker->removeUnitBonus(Bonus::UntilOwnAttack);
-
-	// BattleActionProcessor::runEventTriggers after the hit: life drain, death stare, fire shield and the other
-	// reactions of both sides run with the server's scripts, in the order of their priority
-	if(!reactions.empty())
-	{
-		ChanceGenerator generator(*chance.rng);
-		hb.setRandomGenerator(&generator);
-		hb.runEventTriggers(reactions, payload);
-		hb.setRandomGenerator(nullptr);
-	}
-
 
 	// BattleActionProcessor::handleAfterAttackCasting: blinding, petrifying, cursing and the like after every attack
 	if(attacker->hasBonusOfType(BonusType::SPELL_AFTER_ATTACK))
@@ -660,6 +649,17 @@ bool strike(HypotheticBattle & hb, uint32_t attackerId, uint32_t defenderId, Bat
 			generator.emplace(*chance.rng);
 		hb.setRandomGenerator(generator ? &*generator : nullptr);
 		hb.castAfterAttack(attackerId, defenderId, ranged);
+		hb.setRandomGenerator(nullptr);
+	}
+
+
+	// BattleActionProcessor::runEventTriggers after the hit: life drain, death stare, fire shield and the other
+	// reactions of both sides run with the server's scripts, in the order of their priority
+	if(!reactions.empty())
+	{
+		ChanceGenerator generator(*chance.rng);
+		hb.setRandomGenerator(&generator);
+		hb.runEventTriggers(reactions, payload);
 		hb.setRandomGenerator(nullptr);
 	}
 	return true;
@@ -730,6 +730,9 @@ void resolveAttack(HypotheticBattle & hb, const MCTSAction & action, [[maybe_unu
 			if(attacker->alive() && retaliationAllowed && i == 0 && !firstStrike && defender->alive() && defender->ableToRetaliate())
 				strike(hb, defenderId, attackerId, attacker->getPosition(), 0, false, true, chance);
 		}
+		removeBonusesAfterAttackSequence(hb, attackerId, attackerBonusesToRemove);
+		removeBonusesAfterAttackSequence(hb, defenderId, defenderBonusesToRemove);
+
 
 		// meleeAttackAndReturn.lua: a RETURN_AFTER_STRIKE unit (harpies) goes back towards where it started; speed lost
 		// during the attack shortens the way back, which starts at the position to return to
@@ -745,8 +748,6 @@ void resolveAttack(HypotheticBattle & hb, const MCTSAction & action, [[maybe_unu
 				hb.moveUnitAlongPath(attackerId, path[stepsLost]);
 		}
 
-		removeBonusesAfterAttackSequence(hb, attackerId, attackerBonusesToRemove);
-		removeBonusesAfterAttackSequence(hb, defenderId, defenderBonusesToRemove);
 		// attacking without moving triggers the obstacle under the attacker; a unit that moved was charged on the way
 		if(!moves)
 			hb.triggerObstaclesUnder(attackerId);
