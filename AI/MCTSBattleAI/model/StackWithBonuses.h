@@ -270,6 +270,15 @@ public:
 	bool moveUnitAlongPath(uint32_t id, const BattleHex & destination);
 	/// The obstacles under a unit trigger, as the server does at the end of a defend, wait, shot or attack without moving
 	void triggerObstaclesUnder(uint32_t id);
+	/// A defend as defend.lua applies it: +20% defence (or +1 when that rounds down to nothing) and the DEFENSIVE_STANCE
+	/// bonus until the unit's next turn, the unit marked as defending, then the obstacles under it trigger
+	void defendUnit(uint32_t id);
+
+	/// The spells of the attacker's SPELL_AFTER_ATTACK abilities, as BattleActionProcessor::handleAfterAttackCasting
+	/// casts them after every attack, a retaliation included, while both units are alive. Rolls each chance with the
+	/// generator of setRandomGenerator
+	void castAfterAttack(uint32_t attackerId, uint32_t defenderId, bool ranged);
+
 	/// Regeneration as BattleFlowProcessor::getNextStack gives it to the unit next in the turn order: the health
 	/// that HP_REGENERATION restores, if the unit has not waited in this round
 	void regenerateUnit(uint32_t id);
@@ -280,15 +289,6 @@ public:
 	/// BattleFlowProcessor::removeBrokenBindings after every action: a unit whose binder died or is no longer
 	/// adjacent is freed
 	void removeBrokenBindings();
-
-	/// The spells of the attacker's SPELL_AFTER_ATTACK abilities, as BattleActionProcessor::handleAfterAttackCasting
-	/// casts them after every attack, a retaliation included, while both units are alive. Rolls each chance with the
-	/// generator of setRandomGenerator
-	void castAfterAttack(uint32_t attackerId, uint32_t defenderId, bool ranged);
-
-	/// A defend as defend.lua applies it: +20% defence (or +1 when that rounds down to nothing) and the DEFENSIVE_STANCE
-	/// bonus until the unit's next turn, the unit marked as defending, then the obstacles under it trigger
-	void defendUnit(uint32_t id);
 
 	void resetActiveUnit()
 	{
