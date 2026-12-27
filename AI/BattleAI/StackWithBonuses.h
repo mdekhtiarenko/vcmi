@@ -18,8 +18,10 @@
 #include "../../lib/battle/BattleProxy.h"
 #include "../../lib/battle/CUnitState.h"
 #include "../../lib/battle/BattleAction.h"
+#include "../../lib/battleScripts/BattleEventPayload.h"
 
 class HypotheticBattle;
+class IBattleEventScript;
 class CStack;
 struct SpellCreatedObstacle;
 
@@ -216,6 +218,38 @@ public:
 	/// A catapult shot as catapult.lua applies it: the spell of the unit's CATAPULT ability, the wall section picked
 	/// by the spell, with the extra shots of CATAPULT_EXTRA_SHOTS. Returns false if there is no wall to shoot
 	bool applyCatapultShot(uint32_t catapultId);
+
+	/// A reaction of a unit to a battle event, as BattleActionProcessor collects it: a predefined reaction of an
+	/// ON_COMBAT_EVENT bonus (no script) or the battle event script of a BATTLE_EVENT_TRIGGER bonus
+	struct EventTrigger
+	{
+		BattleEventType event;
+		uint32_t self;
+		std::optional<uint32_t> other;
+		int priority;
+		std::shared_ptr<const Bonus> bonus;
+		const IBattleEventScript * script;
+	};
+	/// deaths during the current action whose reactions have not run yet
+	struct PendingDeath
+	{
+		uint32_t unit;
+		int64_t damage;
+		int32_t killed;
+		std::vector<EventTrigger> triggers;
+	};
+	std::vector<PendingDeath> pendingDeaths;
+	/// BattleActionProcessor::collectEventTriggers: the reactions of `self` to the event
+	void collectEventTriggers(std::vector<EventTrigger> & pending, BattleEventType event, const battle::Unit * self, const battle::Unit * other) const;
+	/// BattleActionProcessor::runEventTriggers: runs the reactions in the order of their priority, with the same
+	/// scripts as the server and the generator of setRandomGenerator for their rolls
+	void runEventTriggers(std::vector<EventTrigger> & pending, const BattleEventPayload & payload);
+	/// BattleActionProcessor::noteDeaths: the death reactions of a unit that dies to the given damage, run when the
+	/// action ends (flushPendingDeaths)
+	void noteDeath(const battle::Unit * unit, const battle::Unit * killer, int64_t damage, int32_t killed);
+	/// BattleActionProcessor::flushPendingEvents at the end of an action: the death reactions noted during it,
+	/// such as a phoenix's rebirth
+	void flushPendingDeaths();
 
 	/// Walks the unit to the destination as BattleActionProcessor::moveStack does: tile by tile, stopping at
 	/// obstacles, which trigger (mines, fire wall) and may end the move (quicksand). A defender opens the gate
