@@ -428,6 +428,17 @@ bool strike(HypotheticBattle & hb, uint32_t attackerId, uint32_t defenderId, Bat
 	attacker->removeUnitBonus(Bonus::UntilAttack);
 	if(!counter)
 		attacker->removeUnitBonus(Bonus::UntilOwnAttack);
+
+	// BattleActionProcessor::handleAfterAttackCasting: blinding, petrifying, cursing and the like after every attack
+	if(attacker->hasBonusOfType(BonusType::SPELL_AFTER_ATTACK))
+	{
+		std::optional<ChanceGenerator> generator;
+		if(chance.rng)
+			generator.emplace(*chance.rng);
+		hb.setRandomGenerator(generator ? &*generator : nullptr);
+		hb.castAfterAttack(attackerId, defenderId, ranged);
+		hb.setRandomGenerator(nullptr);
+	}
 	return true;
 }
 
@@ -1242,9 +1253,8 @@ bool performAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & acti
 		hb->getForUpdate(action.unitId)->setTurnStatus(battle::UnitTurnStatus::ACTED);
 		break;
 	case MCTSAction::Kind::DEFEND:
-		hb->getForUpdate(action.unitId)->setTurnStatus(battle::UnitTurnStatus::DEFENDED);
-		// defend.lua: the obstacle under the unit triggers
-		hb->triggerObstaclesUnder(action.unitId);
+		// defend.lua: +20% defence until the next turn, then the obstacle under the unit triggers
+		hb->defendUnit(action.unitId);
 		break;
 	case MCTSAction::Kind::WAIT:
 		// wait.lua: the unit acts again at the end of the round, and the obstacle under it triggers
