@@ -211,6 +211,8 @@ public:
 	/// on the unit of its side that lost the most health. Uses the generator of setRandomGenerator for the amount.
 	/// Returns false if nothing was healed
 	bool applyFirstAid(uint32_t healerId, std::optional<uint32_t> healedId);
+	/// heal.lua canHeal: the healer's first aid would heal this unit (its side, not immune)
+	bool canFirstAid(const battle::Unit & healer, const battle::Unit & healed) const;
 	/// A catapult shot as catapult.lua applies it: the spell of the unit's CATAPULT ability, the wall section picked
 	/// by the spell, with the extra shots of CATAPULT_EXTRA_SHOTS. Returns false if there is no wall to shoot
 	bool applyCatapultShot(uint32_t catapultId);
@@ -226,6 +228,10 @@ public:
 	/// casts them after every attack, a retaliation included, while both units are alive. Rolls each chance with the
 	/// generator of setRandomGenerator
 	void castAfterAttack(uint32_t attackerId, uint32_t defenderId, bool ranged);
+
+	/// A defend as defend.lua applies it: +20% defence (or +1 when that rounds down to nothing) and the DEFENSIVE_STANCE
+	/// bonus until the unit's next turn, the unit marked as defending, then the obstacles under it trigger
+	void defendUnit(uint32_t id);
 
 	void resetActiveUnit()
 	{
@@ -243,6 +249,10 @@ public:
 	const scripting::Pool & getScriptContextPool() const override;
 
 private:
+	friend class StackWithBonuses;
+	/// The side's army as the bonus parent of a unit added in the model, also for a side whose army getSideArmy hides
+	const CArmedInstance * armyForAddedUnit(BattleSide side) const { return subject->getBattle()->getSideArmy(side); }
+
 	std::map<EWallPart, EWallState> wallStates;
 	std::optional<EGateState> gateState;
 

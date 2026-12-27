@@ -97,7 +97,7 @@ StackWithBonuses::StackWithBonuses(const HypotheticBattle * Owner, const battle:
 
 	// as CStack::localInit for a stack without a garrison base: bonuses of the side's army (and, through it,
 	// of the hero and the battle) and of the creature type
-	if(const CArmedInstance * army = Owner->getSideArmy(side))
+	if(const CArmedInstance * army = Owner->armyForAddedUnit(side))
 	{
 		CStackBasicDescriptor base(info.type, info.count);
 		addedUnitBearer = std::make_shared<CStack>(&base, player, id, side, *army, Owner->battleTerrainType());
@@ -409,6 +409,18 @@ const CSpell * abilitySpell(const battle::Unit & unit, BonusType ability)
 }
 }
 
+bool HypotheticBattle::canFirstAid(const battle::Unit & healer, const battle::Unit & healed) const
+{
+	// heal.lua canHeal: a unit of the healer's side that the spell would affect, never an immune one
+	const CSpell * spell = abilitySpell(healer, BonusType::HEALER);
+	if(!spell || !healed.alive() || healed.unitSide() != healer.unitSide())
+		return false;
+	const spells::BattleCast check(this, &healer, spells::Mode::SPELL_LIKE_ATTACK, spell);
+	const auto mechanics = spell->battleMechanics(&check);
+	const spells::Target target = {battle::Destination(&healed, healed.getPosition())};
+	return mechanics->canBeCastAt(target) && mechanics->isReceptive(&healed);
+}
+
 bool HypotheticBattle::applyFirstAid(uint32_t healerId, std::optional<uint32_t> healedId)
 {
 	const auto * healer = battleGetUnitByID(healerId);
@@ -418,16 +430,7 @@ bool HypotheticBattle::applyFirstAid(uint32_t healerId, std::optional<uint32_t> 
 	if(!spell)
 		return false;
 
-	// heal.lua canHeal: a unit of the healer's side that the spell would affect, never an immune one
-	auto canHeal = [&](const battle::Unit * healed)
-	{
-		if(healed->unitSide() != healer->unitSide())
-			return false;
-		const spells::BattleCast check(this, healer, spells::Mode::SPELL_LIKE_ATTACK, spell);
-		const auto mechanics = spell->battleMechanics(&check);
-		const spells::Target target = {battle::Destination(healed, healed->getPosition())};
-		return mechanics->canBeCastAt(target) && mechanics->isReceptive(healed);
-	};
+	auto canHeal = [&](const battle::Unit * healed) { return canFirstAid(*healer, *healed); };
 
 	const battle::Unit * healed = nullptr;
 	if(healedId)
@@ -1061,6 +1064,37 @@ void HypotheticBattle::castAfterAttack(uint32_t attackerId, uint32_t defenderId,
 		if(castMe)
 			parameters.cast(getServerCallback(), target);
 	}
+}
+
+void HypotheticBattle::defendUnit(uint32_t id)
+{
+	auto unit = getForUpdate(id);
+	auto defenceBonus = [](BonusValueType valueType, int value)
+	{
+		Bonus b(BonusDuration::STACK_GETS_TURN, BonusType::PRIMARY_SKILL, BonusSource::OTHER, value, BonusSourceID(), BonusSubtypeID(PrimarySkill::DEFENSE));
+		b.valType = valueType;
+		return b;
+	};
+	const Bonus stance = defenceBonus(BonusValueType::ADDITIVE_VALUE, unit->valOfBonuses(BonusType::DEFENSIVE_STANCE));
+	const Bonus percentage = defenceBonus(BonusValueType::PERCENT_TO_ALL, 20);
+
+	auto defence = unit->getBonuses(Selector::typeSubtype(BonusType::PRIMARY_SKILL, BonusSubtypeID(PrimarySkill::DEFENSE)));
+	BonusList withDefend = *defence;
+	withDefend.push_back(std::make_shared<Bonus>(percentage));
+	withDefend.push_back(std::make_shared<Bonus>(stance));
+
+	std::vector<Bonus> bonuses;
+	// 20% of a defence below 5 rounds down to nothing, so such a unit gets one point instead
+	if(withDefend.totalValue() == defence->totalValue())
+		bonuses = {defenceBonus(BonusValueType::ADDITIVE_VALUE, 1), stance};
+	else
+		bonuses = {percentage, stance};
+	Bonus defending(BonusDuration::STACK_GETS_TURN, BonusType::UNIT_DEFENDING, BonusSource::OTHER, 0, BonusSourceID());
+	bonuses.push_back(defending);
+
+	unit->addUnitBonus(bonuses);
+	unit->setTurnStatus(battle::UnitTurnStatus::DEFENDED);
+	triggerObstaclesUnder(id);
 }
 
 void HypotheticBattle::triggerObstaclesUnder(uint32_t id)
