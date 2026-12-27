@@ -15,8 +15,16 @@
 #include "../../lib/battle/BattleLayout.h"
 #include "../../lib/battle/actions/AutomaticActions.h"
 #include "../../lib/bonuses/BonusSelector.h"
+#include "../../lib/bonuses/BonusParameters.h"
+#include "../../lib/battleScripts/IBattleEventScript.h"
+#include "../../lib/scripting/ScriptService.h"
+#include "../../lib/spells/AbilityCaster.h"
+
+#include "../../lib/bonuses/BonusParameters.h"
 #include "../../lib/spells/CSpellHandler.h"
 #include "../../lib/spells/ISpellMechanics.h"
+#include "../../lib/spells/AbilityCaster.h"
+#include "../../lib/bonuses/BonusParameters.h"
 #include "../../lib/battle/CObstacleInstance.h"
 #include "../../lib/entities/building/TownFortifications.h"
 #include "../../lib/GameLibrary.h"
@@ -33,7 +41,8 @@ void actualizeEffect(TBonusListPtr target, const Bonus & ef)
 {
 	for(auto & bonus : *target) //TODO: optimize
 	{
-		if(bonus->source == BonusSource::SPELL_EFFECT && bonus->type == ef.type && bonus->subtype == ef.subtype)
+		// the same match as BattleInfo::addOrUpdateUnitBonus
+		if(bonus->source == BonusSource::SPELL_EFFECT && bonus->sid == ef.sid && bonus->type == ef.type && bonus->subtype == ef.subtype && bonus->valType == ef.valType)
 		{
 			if(bonus->turnsRemain < ef.turnsRemain)
 			{
@@ -191,7 +200,7 @@ TConstBonusListPtr StackWithBonuses::getAllBonuses(const CSelector & selector, c
 	{
 		if(selector(&bonus))
 		{
-			if(ret->getFirst(Selector::source(BonusSource::SPELL_EFFECT, bonus.sid).And(Selector::typeSubtype(bonus.type, bonus.subtype))))
+			if(ret->getFirst(Selector::source(BonusSource::SPELL_EFFECT, bonus.sid).And(Selector::typeSubtypeValueType(bonus.type, bonus.subtype, bonus.valType))))
 			{
 				actualizeEffect(ret, bonus);
 			}
@@ -229,9 +238,30 @@ void StackWithBonuses::addUnitBonus(const std::vector<Bonus> & bonus)
 
 void StackWithBonuses::updateUnitBonus(const std::vector<Bonus> & bonus)
 {
-	//TODO: optimize, actualize to last value
-
-	vstd::concatenate(bonusesToUpdate, bonus);
+	for(const Bonus & one : bonus)
+	{
+		// BattleInfo::addOrUpdateUnitBonus: a spell effect that the unit already has gets the longer duration. Here the
+		// effect may already be a local copy (reduceDurations moves the stack's timed effects into bonusesToAdd), or an
+		// earlier update; a second entry would count the effect twice
+		const auto sameEffect = [&one](const Bonus & b)
+		{
+			return b.source == BonusSource::SPELL_EFFECT && one.source == b.source && b.sid == one.sid
+				&& b.type == one.type && b.subtype == one.subtype && b.valType == one.valType;
+		};
+		auto added = std::find_if(bonusesToAdd.begin(), bonusesToAdd.end(), sameEffect);
+		if(added != bonusesToAdd.end())
+		{
+			vstd::amax(added->turnsRemain, one.turnsRemain);
+			continue;
+		}
+		auto updated = std::find_if(bonusesToUpdate.begin(), bonusesToUpdate.end(), sameEffect);
+		if(updated != bonusesToUpdate.end())
+		{
+			vstd::amax(updated->turnsRemain, one.turnsRemain);
+			continue;
+		}
+		bonusesToUpdate.push_back(one);
+	}
 	treeVersionLocal++;
 }
 
@@ -318,6 +348,24 @@ void StackWithBonuses::reduceDurations()
 		treeVersionLocal++;
 }
 
+int32_t StackWithBonuses::magicResistance() const
+{
+	int32_t resistance = AFactionMember::magicResistance();
+
+	int32_t aura = 0;
+	for(const auto * one : owner->battleAdjacentUnits(this))
+	{
+		// a hypnotized unicorn protects units of the player controlling it
+		if(owner->battleGetOwner(one) == owner->battleGetOwner(this))
+			vstd::amax(aura, one->valOfBonuses(BonusType::SPELL_RESISTANCE_AURA));
+	}
+	vstd::abetween(aura, 0, 100);
+	vstd::abetween(resistance, 0, 100);
+	const float castChance = (100 - resistance) * (100 - aura) / 100.0;
+
+	return static_cast<int32_t>(100 - castChance);
+}
+
 std::string StackWithBonuses::getDescription() const
 {
 	std::ostringstream oss;
@@ -350,6 +398,21 @@ HypotheticBattle::HypotheticBattle(const Environment * ENV, Subject realBattle)
 
 	localEnvironment.reset(new HypotheticEnvironment(this, env));
 	serverCallback.reset(new HypotheticServerCallback(this));
+
+	keepAllUnitsForResistanceAura();
+}
+
+void HypotheticBattle::keepAllUnitsForResistanceAura()
+{
+	const auto all = getUnitsIf([](const battle::Unit *) { return true; });
+	const bool aura = std::any_of(all.begin(), all.end(), [](const battle::Unit * unit)
+	{
+		return unit->hasBonusOfType(BonusType::SPELL_RESISTANCE_AURA);
+	});
+	if(!aura)
+		return;
+	for(const auto * unit : all)
+		getForUpdate(unit->unitId());
 }
 
 bool HypotheticBattle::unitHasAmmoCart(const battle::Unit * unit) const
@@ -539,6 +602,124 @@ int32_t HypotheticBattle::getActiveStackID() const
 	return activeUnitId;
 }
 
+void HypotheticBattle::collectEventTriggers(std::vector<EventTrigger> & pending, BattleEventType event, const battle::Unit * self, const battle::Unit * other) const
+{
+	auto add = [&pending, event, self, other](const std::shared_ptr<const Bonus> & bonus, int priority, const IBattleEventScript * script)
+	{
+		EventTrigger trigger;
+		trigger.event = event;
+		trigger.self = self->unitId();
+		if(other)
+			trigger.other = other->unitId();
+		trigger.priority = priority;
+		trigger.bonus = bonus;
+		trigger.script = script;
+		pending.push_back(trigger);
+	};
+
+	// predefined reactions name the event in their subtype and declare no priority
+	for(const auto & bonus : *self->getBonusesOfType(BonusType::ON_COMBAT_EVENT, BonusCustomSubtype(static_cast<int>(event))))
+		if(bonus->parameters)
+			add(bonus, 0, nullptr);
+
+	for(const auto & bonus : *self->getBonusesOfType(BonusType::BATTLE_EVENT_TRIGGER))
+	{
+		ScriptID scriptID = bonus->subtype.as<ScriptID>();
+		if(!scriptID.hasValue())
+			continue;
+		const auto & script = LIBRARY->scriptTypes()->getById(scriptID);
+		if(script.battleEventScript && script.battleEventScript->handlesEvent(*this, event))
+			add(bonus, script.priority, script.battleEventScript.get());
+	}
+}
+
+void HypotheticBattle::runEventTriggers(std::vector<EventTrigger> & pending, const BattleEventPayload & payload)
+{
+	std::ranges::stable_sort(pending, {}, &EventTrigger::priority);
+
+	for(const auto & trigger : pending)
+	{
+		// an earlier reaction may have removed either unit, so both are looked up again
+		const battle::Unit * self = battleGetUnitByID(trigger.self);
+		if(!self)
+			continue;
+		const battle::Unit * other = trigger.other ? battleGetUnitByID(*trigger.other) : nullptr;
+
+		if(!trigger.script)
+		{
+			// BattleActionProcessor::runPredefinedReaction
+			const auto parameters = trigger.bonus->parameters->toCustom<BonusParametersOnCombatEvent>();
+			for(const auto & effect : parameters.effects)
+			{
+				if(const auto * bonusEffect = std::get_if<BonusParametersOnCombatEvent::CombatEffectBonus>(&effect))
+				{
+					std::vector<Bonus> bonuses{*bonusEffect->bonus};
+					if(bonusEffect->targetEnemy && other)
+						addUnitBonus(other->unitId(), bonuses);
+					if(!bonusEffect->targetEnemy)
+						addUnitBonus(self->unitId(), bonuses);
+				}
+				if(const auto * spellEffect = std::get_if<BonusParametersOnCombatEvent::CombatEffectSpell>(&effect))
+				{
+					const CSpell * spell = spellEffect->spell.toSpell();
+					spells::AbilityCaster caster(self, spellEffect->masteryLevel);
+					spells::Target target;
+					if(spellEffect->targetEnemy && other)
+						target.emplace_back(other);
+					if(!spellEffect->targetEnemy)
+						target.emplace_back(self);
+					spells::BattleCast cast(this, &caster, spells::Mode::PASSIVE, spell);
+					auto mechanics = spell->battleMechanics(&cast);
+					if(mechanics->canBeCastAt(target))
+						cast.cast(getServerCallback(), target);
+				}
+			}
+			continue;
+		}
+
+		JsonNode parameters;
+		if(trigger.bonus->parameters)
+			parameters = trigger.bonus->parameters->toCustom<JsonNode>();
+		parameters["val"].Integer() = trigger.bonus->val;
+
+		trigger.script->run(getServerCallback(), *this, trigger.event, self, other, parameters, payload);
+	}
+}
+
+void HypotheticBattle::noteDeath(const battle::Unit * unit, const battle::Unit * killer, int64_t damage, int32_t killed)
+{
+	if(killed == 0)
+		return;
+	PendingDeath death{unit->unitId(), damage, killed, {}};
+	collectEventTriggers(death.triggers, BattleEventType::UNIT_DEATH, unit, killer);
+	pendingDeaths.push_back(std::move(death));
+}
+
+void HypotheticBattle::flushPendingDeaths()
+{
+	// a death reaction may kill more units, whose reactions run in the next batch
+	for(int guard = 0; guard < 16 && !pendingDeaths.empty(); ++guard)
+	{
+		auto batch = std::exchange(pendingDeaths, {});
+		BattleEventPayload payload;
+		std::vector<EventTrigger> pending;
+		for(const auto & death : batch)
+		{
+			const battle::Unit * unit = battleGetUnitByID(death.unit);
+			if(!unit)
+				continue;
+			AttackedTarget target;
+			target.unit = unit;
+			target.damage = death.damage;
+			target.killed = death.killed;
+			payload.targets.push_back(target);
+			pending.insert(pending.end(), death.triggers.begin(), death.triggers.end());
+		}
+		runEventTriggers(pending, payload);
+	}
+	pendingDeaths.clear();
+}
+
 void HypotheticBattle::nextRound()
 {
 	// as BattleInfo::nextRound: each side may cast again in the new round
@@ -551,16 +732,15 @@ void HypotheticBattle::nextRound()
 
 	std::vector<uint32_t> ids;
 	for(auto unit : getUnitsIf([](const battle::Unit *) { return true; }))
-		if(unit->alive() || (!isFirstRound && !unit->getBonuses(Bonus::NTurns)->empty()))
-			ids.push_back(unit->unitId());
+		ids.push_back(unit->unitId());
 
 	for(auto id : ids)
 	{
 		auto forUpdate = getForUpdate(id);
 		if(!isFirstRound)
 			forUpdate->reduceDurations();
-		if(forUpdate->alive())
-			forUpdate->afterNewRound();
+		// BattleInfo::nextRound starts the new round for every unit, a dead one too
+		forUpdate->afterNewRound();
 	}
 
 	// as BattleInfo::nextRound and BattleFlowProcessor::startNextRound: spell obstacles count down,
@@ -612,6 +792,8 @@ void HypotheticBattle::addUnit(uint32_t id, const JsonNode & data)
 	info.load(id, data);
 	auto newUnit = std::make_shared<StackWithBonuses>(this, info);
 	stackStates[newUnit->unitId()] = newUnit;
+	if(newUnit->hasBonusOfType(BonusType::SPELL_RESISTANCE_AURA))
+		keepAllUnitsForResistanceAura();
 }
 
 void HypotheticBattle::moveUnit(uint32_t id, const BattleHex & destination)
@@ -625,6 +807,7 @@ void HypotheticBattle::moveUnit(uint32_t id, const BattleHex & destination)
 void HypotheticBattle::updateUnit(uint32_t id, const JsonNode & data, int64_t healthDelta)
 {
 	std::shared_ptr<StackWithBonuses> changed = getForUpdate(id);
+	const bool wasAlive = changed->alive();
 
 	changed->load(data);
 
@@ -632,6 +815,51 @@ void HypotheticBattle::updateUnit(uint32_t id, const JsonNode & data, int64_t he
 	{
 		changed->removeUnitBonus(Bonus::UntilBeingAttacked);
 	}
+
+	unitStateChanged(id, wasAlive);
+}
+
+void HypotheticBattle::unitStateChanged(uint32_t id, bool wasAlive)
+{
+	std::shared_ptr<StackWithBonuses> changed = getForUpdate(id);
+	const bool killed = wasAlive && !changed->alive();
+	const bool resurrected = !wasAlive && changed->alive();
+
+	if(killed && changed->cloneID >= 0)
+	{
+		//remove clone as well
+		getForUpdate(changed->cloneID)->makeGhost();
+		changed->cloneID = -1;
+	}
+
+	if(resurrected || killed)
+	{
+		//removing all spells effects; persistent effects, such as DISRUPTING_RAY, survive death
+		changed->removeUnitBonus([](const Bonus * b)
+		{
+			return b->source == BonusSource::SPELL_EFFECT && !b->sid.as<SpellWithMasteryID>().getSpellID().toSpell()->isPersistent();
+		});
+		bonusTreeVersion++;
+	}
+
+	if(!changed->alive() && changed->isClone())
+	{
+		for(auto unit : getUnitsIf([id](const battle::Unit * u) { return u->acquireState()->cloneID == static_cast<int32_t>(id); }))
+			getForUpdate(unit->unitId())->cloneID = -1;
+	}
+}
+
+void HypotheticBattle::removeGhosts()
+{
+	std::vector<uint32_t> pending;
+	for(const auto * unit : getUnitsIf([](const battle::Unit *) { return true; }))
+	{
+		auto state = getForUpdate(unit->unitId());
+		if(state->ghostPending && !state->ghost)
+			pending.push_back(unit->unitId());
+	}
+	for(auto id : pending)
+		removeUnit(id);
 }
 
 void HypotheticBattle::removeUnit(uint32_t id)
@@ -973,6 +1201,225 @@ bool HypotheticBattle::moveUnitAlongPath(uint32_t id, const BattleHex & destinat
 	return movementSuccess && unit->alive();
 }
 
+void HypotheticBattle::regenerateUnit(uint32_t id)
+{
+	auto unit = getForUpdate(id);
+	if(!unit->alive() || unit->waited() || !unit->hasBonusOfType(BonusType::HP_REGENERATION))
+		return;
+
+	// the health bonus may have dropped below the health the unit has: then nothing is restored
+	const int32_t lostHealth = static_cast<int32_t>(unit->getMaxHealth()) - unit->getFirstHPleft();
+	if(lostHealth <= 0)
+		return;
+
+	int64_t toHeal = std::min(lostHealth, unit->valOfBonuses(BonusType::HP_REGENERATION));
+	if(toHeal > 0)
+		unit->heal(toHeal, EHealLevel::HEAL, EHealPower::PERMANENT);
+}
+
+namespace
+{
+bool bindingBroken(const HypotheticBattle & battle, const battle::Unit & unit)
+{
+	// as BattleFlowProcessor::tryUnbindStack: each binder must be alive and adjacent
+	const auto adjacent = battle.battleAdjacentUnits(&unit);
+	for(const auto & b : *unit.getBonusesOfType(BonusType::BIND_EFFECT))
+	{
+		if(!b->parameters)
+			return false;
+		const auto * binder = battle.battleGetUnitByID(b->parameters->toNumber());
+		if(binder && vstd::contains(adjacent, binder))
+			return false;
+	}
+	return true;
+}
+}
+
+void HypotheticBattle::removeBrokenBindings()
+{
+	std::vector<uint32_t> freed;
+	for(const auto * unit : getUnitsIf([](const battle::Unit * u) { return u->alive() && u->hasBonusOfType(BonusType::BIND_EFFECT); }))
+		if(bindingBroken(*this, *unit))
+			freed.push_back(unit->unitId());
+
+	for(auto id : freed)
+	{
+		getForUpdate(id)->removeUnitBonus(Selector::type()(BonusType::BIND_EFFECT));
+		bonusTreeVersion++;
+	}
+}
+
+void HypotheticBattle::startUnitTurn(uint32_t id)
+{
+	auto unit = getForUpdate(id);
+	if(!unit->alive())
+		return;
+
+	if(unit->hasBonusOfType(BonusType::BIND_EFFECT) && bindingBroken(*this, *unit))
+	{
+		unit->removeUnitBonus(Selector::type()(BonusType::BIND_EFFECT));
+		bonusTreeVersion++;
+	}
+
+	// poison: the health bonus of the spell drops by 10 more each turn, down to the limit of the POISON ability
+	if(unit->hasBonusOfType(BonusType::POISON) && !unit->waited())
+	{
+		const auto poisonHealth = Selector::source(BonusSource::SPELL_EFFECT, BonusSourceID(SpellID(SpellID::POISON)))
+			.And(Selector::type()(BonusType::STACK_HEALTH));
+		if(auto b = unit->getBonus(poisonHealth))
+		{
+			const int32_t val = std::max(b->val - 10, -unit->valOfBonuses(BonusType::POISON));
+			if(val < b->val)
+			{
+				Bonus changed(*b);
+				changed.val = val;
+				unit->removeUnitBonus(poisonHealth);
+				unit->addUnitBonus({changed});
+				bonusTreeVersion++;
+			}
+		}
+	}
+
+	// mana drain: once a round from the hero opposing the player that controls the unit (a hypnotized unit drains
+	// its own hero's side)
+	if(unit->hasBonusOfType(BonusType::MANA_DRAIN) && !unit->drainedMana)
+	{
+		const BattleSide opponent = otherSide(unit->controllingSide());
+		// battleHasHero, not getSideHero: the enemy hero object is hidden from the player, its mana is not
+		if(battleHasHero(opponent))
+		{
+			const int32_t drained = std::min(unit->valOfBonuses(BonusType::MANA_DRAIN), getHeroMana(opponent));
+			if(drained > 0)
+			{
+				unit->drainedMana = true;
+				heroManaSpent[opponent] += drained;
+			}
+		}
+	}
+}
+
+void HypotheticBattle::castAfterAttack(uint32_t attackerId, uint32_t defenderId, bool ranged)
+{
+	const battle::Unit * attacker = battleGetUnitByID(attackerId);
+	const battle::Unit * defender = battleGetUnitByID(defenderId);
+	if(!attacker || !defender || !attacker->alive() || !defender->alive())
+		return;
+
+	constexpr BonusType attackMode = BonusType::SPELL_AFTER_ATTACK;
+	TConstBonusListPtr spells = attacker->getBonuses(Selector::type()(attackMode));
+	if(spells->empty())
+		return;
+
+	// BattleActionProcessor::getSpellsForAttackCasting: spells without a layer always, then the first layer whose
+	// spells are not all on the defender yet, or the last layer
+	std::set<SpellID> spellsToCast;
+	std::map<int, std::vector<std::shared_ptr<Bonus>>> layers;
+	for(const auto & bonus : *spells)
+	{
+		int layer = bonus->parameters ? bonus->parameters->toVector()[2] : -1;
+		vstd::amax(layer, -1);
+		layers[layer].push_back(bonus);
+	}
+	auto addLayer = [&](int layer)
+	{
+		for(const auto & bonus : layers[layer])
+			if(bonus->subtype.as<SpellID>() != SpellID())
+				spellsToCast.insert(bonus->subtype.as<SpellID>());
+	};
+	if(layers.count(-1))
+	{
+		addLayer(-1);
+		layers.erase(-1);
+	}
+	// CStack::activeSpells, on the defender as it is in this battle
+	std::vector<SpellID> activeSpells;
+	auto spellEffects = defender->getBonuses(Selector::sourceType()(BonusSource::SPELL_EFFECT).And(CSelector([](const Bonus * b)
+	{
+		const auto * spell = b->sid.as<SpellWithMasteryID>().getSpellID().toSpell();
+		return b->type != BonusType::NONE && spell && !spell->isAdventure();
+	})));
+	for(const auto & effect : *spellEffects)
+		activeSpells.push_back(effect->sid.as<SpellWithMasteryID>().getSpellID());
+	for(const auto & [layer, bonuses] : layers)
+	{
+		const bool applied = std::all_of(bonuses.begin(), bonuses.end(), [&](const std::shared_ptr<Bonus> & bonus)
+		{
+			return vstd::contains(activeSpells, bonus->subtype.as<SpellID>());
+		});
+		if(!applied || layer == layers.rbegin()->first)
+		{
+			addLayer(layer);
+			break;
+		}
+	}
+
+	// BattleActionProcessor::attackCasting
+	for(const SpellID & spellID : spellsToCast)
+	{
+		if(!defender->alive())
+			return;
+		bool castMe = false;
+		int32_t spellLevel = 0;
+		for(const auto & bonus : *attacker->getBonuses(Selector::typeSubtype(attackMode, BonusSubtypeID(spellID))))
+		{
+			int meleeRanged = -1;
+			if(bonus->parameters)
+			{
+				vstd::amax(spellLevel, bonus->parameters->toVector()[0]);
+				meleeRanged = bonus->parameters->toVector()[1];
+			}
+			if(meleeRanged == -1 || meleeRanged == 0 || (meleeRanged == 1 && ranged) || (meleeRanged == 2 && !ranged))
+				castMe = true;
+		}
+		int chance = attacker->valOfBonuses(Selector::typeSubtype(attackMode, BonusSubtypeID(spellID)));
+		vstd::amin(chance, 100);
+
+		const CSpell * spell = spellID.toSpell();
+		spells::AbilityCaster caster(attacker, spellLevel);
+		spells::Target target;
+		target.emplace_back(defender);
+		spells::BattleCast parameters(this, &caster, spells::Mode::PASSIVE, spell);
+		if(!spell->battleMechanics(&parameters)->canBeCastAt(target))
+			continue;
+		// the server rolls the chance even when the spell is not for this kind of attack
+		if(!getServerCallback()->rollCombatAbility(*this, *attacker, chance))
+			continue;
+		if(castMe)
+			parameters.cast(getServerCallback(), target);
+	}
+}
+
+void HypotheticBattle::defendUnit(uint32_t id)
+{
+	auto unit = getForUpdate(id);
+	auto defenceBonus = [](BonusValueType valueType, int value)
+	{
+		Bonus b(BonusDuration::STACK_GETS_TURN, BonusType::PRIMARY_SKILL, BonusSource::OTHER, value, BonusSourceID(), BonusSubtypeID(PrimarySkill::DEFENSE));
+		b.valType = valueType;
+		return b;
+	};
+	const Bonus stance = defenceBonus(BonusValueType::ADDITIVE_VALUE, unit->valOfBonuses(BonusType::DEFENSIVE_STANCE));
+	const Bonus percentage = defenceBonus(BonusValueType::PERCENT_TO_ALL, 20);
+
+	auto defence = unit->getBonuses(Selector::typeSubtype(BonusType::PRIMARY_SKILL, BonusSubtypeID(PrimarySkill::DEFENSE)));
+	BonusList withDefend = *defence;
+	withDefend.push_back(std::make_shared<Bonus>(percentage));
+	withDefend.push_back(std::make_shared<Bonus>(stance));
+
+	std::vector<Bonus> bonuses;
+	// 20% of a defence below 5 rounds down to nothing, so such a unit gets one point instead
+	if(withDefend.totalValue() == defence->totalValue())
+		bonuses = {defenceBonus(BonusValueType::ADDITIVE_VALUE, 1), stance};
+	else
+		bonuses = {percentage, stance};
+	Bonus defending(BonusDuration::STACK_GETS_TURN, BonusType::UNIT_DEFENDING, BonusSource::OTHER, 0, BonusSourceID());
+	bonuses.push_back(defending);
+
+	unit->addUnitBonus(bonuses);
+	unit->setTurnStatus(battle::UnitTurnStatus::DEFENDED);
+	triggerObstaclesUnder(id);
+}
+
 void HypotheticBattle::triggerObstaclesUnder(uint32_t id)
 {
 	auto unit = getForUpdate(id);
@@ -1150,6 +1597,16 @@ void HypotheticBattle::HypotheticServerCallback::apply(SetStackEffect & pack)
 
 void HypotheticBattle::HypotheticServerCallback::apply(StacksInjured & pack)
 {
+	// GameStatePackVisitor::visitStacksInjured: damage by a spell, an obstacle or a script is indirect damage
+	for(const auto & attackInfo : pack.stacks)
+		owner->getForUpdate(attackInfo.stackAttacked)->removeUnitBonus(Bonus::UntilTakingIndirectDamage);
+	owner->bonusTreeVersion++;
+
+	// ServerSpellCastEnvironment::apply: a unit killed by a spell or a script gets its death reactions
+	for(const auto & casualty : pack.stacks)
+		if(casualty.killed() && casualty.killedAmount > 0)
+			if(const auto * unit = owner->battleGetUnitByID(casualty.stackAttacked))
+				owner->noteDeath(unit, owner->battleGetUnitByID(casualty.attackerID), casualty.damageAmount, casualty.killedAmount);
 	BattleStatePackVisitor visitor(*owner);
 	pack.visit(visitor);
 }
