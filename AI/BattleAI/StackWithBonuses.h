@@ -224,6 +224,11 @@ public:
 	bool moveUnitAlongPath(uint32_t id, const BattleHex & destination);
 	/// The obstacles under a unit trigger, as the server does at the end of a defend, wait, shot or attack without moving
 	void triggerObstaclesUnder(uint32_t id);
+	/// The spells of the attacker's SPELL_AFTER_ATTACK abilities, as BattleActionProcessor::handleAfterAttackCasting
+	/// casts them after every attack, a retaliation included, while both units are alive. Rolls each chance with the
+	/// generator of setRandomGenerator
+	void castAfterAttack(uint32_t attackerId, uint32_t defenderId, bool ranged);
+
 	/// A defend as defend.lua applies it: +20% defence (or +1 when that rounds down to nothing) and the DEFENSIVE_STANCE
 	/// bonus until the unit's next turn, the unit marked as defending, then the obstacles under it trigger
 	void defendUnit(uint32_t id);
