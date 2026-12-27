@@ -67,6 +67,9 @@ public:
 		settings.maxMs = 60000;
 		settings.rolloutRounds = 1;
 		settings.reuseTree = reuse;
+		// the old reduced set keeps the tree narrow enough that 3000 iterations reach the enemy's replies; with every
+		// action (VCMI_MCTS_ACTIONS all) the griffins alone have dozens of moves and the replies are rarely expanded
+		settings.actionSet = CMCTSBattleAI::Settings::ActionSet::REDUCED;
 		callback = std::make_shared<CBattleCallback>(battle()->sideToPlayer(BattleSide::ATTACKER), &client);
 		callback->onBattleStarted(battle());
 		ai = std::make_shared<CMCTSBattleAI>(settings);
@@ -125,7 +128,8 @@ TEST_F(MCTSTreeReuseTest, ActionOutsideTheTreeStartsAnEmptyTree)
 {
 	setUpBattle(true);
 	decide();
-	// a step away from the griffins is none of the moves the search tries (one move towards each enemy out of reach)
+	// a step away from the griffins is none of the moves the search tries with the reduced set (one move towards each
+	// enemy out of reach)
 	const CStack * pikemen = battle()->battleGetStackByID(battle()->battleActiveUnit()->unitId());
 	ASSERT_EQ(pikemen->unitSide(), BattleSide::DEFENDER);
 	const BattleHex away(15, pikemen == pikemenNorth ? 1 : 10);
