@@ -66,7 +66,6 @@ public:
 		settings.iterations = 3000;
 		settings.maxMs = 60000;
 		settings.rolloutRounds = 1;
-		settings.luckMorale = false;
 		settings.reuseTree = reuse;
 		callback = std::make_shared<CBattleCallback>(battle()->sideToPlayer(BattleSide::ATTACKER), &client);
 		callback->onBattleStarted(battle());
