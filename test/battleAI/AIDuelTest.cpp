@@ -9,6 +9,8 @@
  *   VCMI_DUEL_LEFT / VCMI_DUEL_RIGHT  - "BattleAI" (default left), "StupidAI" (default right) or "MCTSBattleAI"
  *   VCMI_DUEL_SEED                    - battle RNG seed (default 1337)
  *   VCMI_DUEL_LOG                     - file to write the log to (default: stdout)
+ *   VCMI_DUEL_ARMY_LEFT / _RIGHT      - armies as "core:archer*20,core:griffin*8" (up to 7 stacks); right defaults
+ *                                       to left; default: mirrored Castle armies
  *   VCMI_DUEL_PREDICT_LOG             - file to append MCTS model-vs-server comparisons to (default: none)
  *   VCMI_DUEL_SPELLS                  - spells both heroes know, comma separated (e.g. "core:slow,core:lightningBolt");
  *                                       default none: no spellbook, no hero spells
@@ -141,6 +143,27 @@ public:
 
 	void armies()
 	{
+		// VCMI_DUEL_ARMY_LEFT / VCMI_DUEL_ARMY_RIGHT: "creature*count,..." (up to 7 stacks, spread over the column);
+		// the right army defaults to the left one; without either, mirrored Castle armies
+		const std::string left = envOr("VCMI_DUEL_ARMY_LEFT", "");
+		if(!left.empty())
+		{
+			const std::string right = envOr("VCMI_DUEL_ARMY_RIGHT", left);
+			for(const auto & [side, spec, x] : {std::tuple{BattleSide::ATTACKER, left, 1}, std::tuple{BattleSide::DEFENDER, right, 15}})
+			{
+				std::vector<std::string> stacks;
+				boost::split(stacks, spec, boost::is_any_of(","));
+				static const std::vector<std::vector<int>> rows = {{5}, {2, 8}, {1, 5, 9}, {1, 4, 6, 9}, {0, 2, 5, 8, 10}, {0, 2, 4, 6, 8, 10}, {0, 2, 3, 5, 7, 8, 10}};
+				const auto & ys = rows.at(std::min<size_t>(stacks.size(), 7) - 1);
+				for(size_t i = 0; i < ys.size(); ++i)
+				{
+					const auto star = stacks[i].find('*');
+					addStack(side, creatureByName(stacks[i].substr(0, star)), BattleHex(x, ys[i]), std::stoi(stacks[i].substr(star + 1)));
+				}
+			}
+			return;
+		}
+
 		// mirrored Castle armies, BattleHex(x, y) on the 17x11 field
 		struct Slot { const char * creature; int y; int count; };
 		const std::vector<Slot> army = {
