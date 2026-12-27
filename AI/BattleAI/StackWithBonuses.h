@@ -18,8 +18,10 @@
 #include "../../lib/battle/BattleProxy.h"
 #include "../../lib/battle/CUnitState.h"
 #include "../../lib/battle/BattleAction.h"
+#include "../../lib/battleScripts/BattleEventPayload.h"
 
 class HypotheticBattle;
+class IBattleEventScript;
 class CStack;
 struct SpellCreatedObstacle;
 
@@ -164,6 +166,12 @@ public:
 	void moveUnit(uint32_t id, const BattleHex & destination) override;
 	void removeUnit(uint32_t id) override;
 
+	/// BattleInfo::updateUnit: a unit that died or came back loses its spell effects, and a killed original takes its
+	/// clone along. Call after a unit's health changed outside updateUnit (a hit in the model)
+	void unitStateChanged(uint32_t id, bool wasAlive);
+	/// BattleFlowProcessor::removeGhosts: summoned, cloned and disintegrated units that died leave the battle
+	void removeGhosts();
+
 	void addUnitBonus(uint32_t id, const std::vector<Bonus> & bonus) override;
 	void updateUnitBonus(uint32_t id, const std::vector<Bonus> & bonus) override;
 	void removeUnitBonus(uint32_t id, const std::vector<Bonus> & bonus) override;
@@ -217,6 +225,38 @@ public:
 	/// by the spell, with the extra shots of CATAPULT_EXTRA_SHOTS. Returns false if there is no wall to shoot
 	bool applyCatapultShot(uint32_t catapultId);
 
+	/// A reaction of a unit to a battle event, as BattleActionProcessor collects it: a predefined reaction of an
+	/// ON_COMBAT_EVENT bonus (no script) or the battle event script of a BATTLE_EVENT_TRIGGER bonus
+	struct EventTrigger
+	{
+		BattleEventType event;
+		uint32_t self;
+		std::optional<uint32_t> other;
+		int priority;
+		std::shared_ptr<const Bonus> bonus;
+		const IBattleEventScript * script;
+	};
+	/// deaths during the current action whose reactions have not run yet
+	struct PendingDeath
+	{
+		uint32_t unit;
+		int64_t damage;
+		int32_t killed;
+		std::vector<EventTrigger> triggers;
+	};
+	std::vector<PendingDeath> pendingDeaths;
+	/// BattleActionProcessor::collectEventTriggers: the reactions of `self` to the event
+	void collectEventTriggers(std::vector<EventTrigger> & pending, BattleEventType event, const battle::Unit * self, const battle::Unit * other) const;
+	/// BattleActionProcessor::runEventTriggers: runs the reactions in the order of their priority, with the same
+	/// scripts as the server and the generator of setRandomGenerator for their rolls
+	void runEventTriggers(std::vector<EventTrigger> & pending, const BattleEventPayload & payload);
+	/// BattleActionProcessor::noteDeaths: the death reactions of a unit that dies to the given damage, run when the
+	/// action ends (flushPendingDeaths)
+	void noteDeath(const battle::Unit * unit, const battle::Unit * killer, int64_t damage, int32_t killed);
+	/// BattleActionProcessor::flushPendingEvents at the end of an action: the death reactions noted during it,
+	/// such as a phoenix's rebirth
+	void flushPendingDeaths();
+
 	/// Walks the unit to the destination as BattleActionProcessor::moveStack does: tile by tile, stopping at
 	/// obstacles, which trigger (mines, fire wall) and may end the move (quicksand). A defender opens the gate
 	/// when it steps into it, and the gate may close behind it on the way.
@@ -224,6 +264,25 @@ public:
 	bool moveUnitAlongPath(uint32_t id, const BattleHex & destination);
 	/// The obstacles under a unit trigger, as the server does at the end of a defend, wait, shot or attack without moving
 	void triggerObstaclesUnder(uint32_t id);
+	/// Regeneration as BattleFlowProcessor::getNextStack gives it to the unit next in the turn order: the health
+	/// that HP_REGENERATION restores, if the unit has not waited in this round
+	void regenerateUnit(uint32_t id);
+	/// The effects of BattleFlowProcessor::stackTurnTrigger when the unit gets a turn that the server does not
+	/// play by itself: the unit is freed when its binder is gone, poison takes more health (not after a wait),
+	/// a mana-draining unit drains the opposing hero once a round. Fear is rolled by the caller
+	void startUnitTurn(uint32_t id);
+	/// BattleFlowProcessor::removeBrokenBindings after every action: a unit whose binder died or is no longer
+	/// adjacent is freed
+	void removeBrokenBindings();
+
+	/// The spells of the attacker's SPELL_AFTER_ATTACK abilities, as BattleActionProcessor::handleAfterAttackCasting
+	/// casts them after every attack, a retaliation included, while both units are alive. Rolls each chance with the
+	/// generator of setRandomGenerator
+	void castAfterAttack(uint32_t attackerId, uint32_t defenderId, bool ranged);
+
+	/// A defend as defend.lua applies it: +20% defence (or +1 when that rounds down to nothing) and the DEFENSIVE_STANCE
+	/// bonus until the unit's next turn, the unit marked as defending, then the obstacles under it trigger
+	void defendUnit(uint32_t id);
 
 	void resetActiveUnit()
 	{
