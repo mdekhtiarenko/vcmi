@@ -94,7 +94,7 @@ public:
 	std::shared_ptr<CBattleGameInterface> makeAI(const std::string & name)
 	{
 		// AIFactory falls back to EmptyAI for unknown names; a duel needs a real AI
-		static const std::set<std::string> known = {"BattleAI", "StupidAI", "MMAI", "MCTSBattleAI"};
+		static const std::set<std::string> known = {"BattleAI", "StupidAI", "MMAI", "MCTSBattleAI", "BattleAIImprovedModel"};
 		if(!known.count(name))
 			throw std::runtime_error("Unknown battle AI: " + name);
 		return AIFactory::createBattleAI(name);
