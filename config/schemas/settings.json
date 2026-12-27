@@ -629,17 +629,17 @@
 				},
 				"combatEnemyAI" : {
 					"type" : "string",
-					"enum" : [ "EmptyAI", "StupidAI", "BattleAI", "MMAI", "MCTSBattleAI" ],
+					"enum" : [ "EmptyAI", "StupidAI", "BattleAI", "MMAI", "MCTSBattleAI", "BattleAIImprovedModel" ],
 					"default" : "BattleAI"
 				},
 				"combatAlliedAI" : {
 					"type" : "string",
-					"enum" : [ "EmptyAI", "StupidAI", "BattleAI", "MMAI", "MCTSBattleAI" ],
+					"enum" : [ "EmptyAI", "StupidAI", "BattleAI", "MMAI", "MCTSBattleAI", "BattleAIImprovedModel" ],
 					"default" : "BattleAI"
 				},
 				"combatNeutralAI" : {
 					"type" : "string",
-					"enum" : [ "EmptyAI", "StupidAI", "BattleAI", "MMAI", "MCTSBattleAI" ],
+					"enum" : [ "EmptyAI", "StupidAI", "BattleAI", "MMAI", "MCTSBattleAI", "BattleAIImprovedModel" ],
 					"default" : "BattleAI"
 				}
 			}

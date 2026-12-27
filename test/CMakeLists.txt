@@ -248,6 +248,12 @@ if(ENABLE_BATTLE_AI)
 		battleAI/BattleEvaluatorTest.cpp
 		battleAI/SpellTargetsEvaluatorTest.cpp
 		battleAI/AIDuelTest.cpp
+	)
+endif()
+
+# tests of the MCTS search and of its battle model (AI/MCTSBattleAI/model), which has our fixes of HypotheticBattle
+if(ENABLE_MCTS_AI)
+	list(APPEND test_SRCS
 		battleAI/MagicModelTest.cpp
 		battleAI/EnemyHeroVisibilityTest.cpp
 		battleAI/MCTSStateValueTest.cpp
