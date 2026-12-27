@@ -19,8 +19,12 @@
 #include "../../lib/battleScripts/IBattleEventScript.h"
 #include "../../lib/scripting/ScriptService.h"
 #include "../../lib/spells/AbilityCaster.h"
+
+#include "../../lib/bonuses/BonusParameters.h"
 #include "../../lib/spells/CSpellHandler.h"
 #include "../../lib/spells/ISpellMechanics.h"
+#include "../../lib/spells/AbilityCaster.h"
+#include "../../lib/bonuses/BonusParameters.h"
 #include "../../lib/battle/CObstacleInstance.h"
 #include "../../lib/entities/building/TownFortifications.h"
 #include "../../lib/GameLibrary.h"
@@ -99,7 +103,7 @@ StackWithBonuses::StackWithBonuses(const HypotheticBattle * Owner, const battle:
 
 	// as CStack::localInit for a stack without a garrison base: bonuses of the side's army (and, through it,
 	// of the hero and the battle) and of the creature type
-	if(const CArmedInstance * army = Owner->getSideArmy(side))
+	if(const CArmedInstance * army = Owner->armyForAddedUnit(side))
 	{
 		CStackBasicDescriptor base(info.type, info.count);
 		addedUnitBearer = std::make_shared<CStack>(&base, player, id, side, *army, Owner->battleTerrainType());
@@ -411,6 +415,18 @@ const CSpell * abilitySpell(const battle::Unit & unit, BonusType ability)
 }
 }
 
+bool HypotheticBattle::canFirstAid(const battle::Unit & healer, const battle::Unit & healed) const
+{
+	// heal.lua canHeal: a unit of the healer's side that the spell would affect, never an immune one
+	const CSpell * spell = abilitySpell(healer, BonusType::HEALER);
+	if(!spell || !healed.alive() || healed.unitSide() != healer.unitSide())
+		return false;
+	const spells::BattleCast check(this, &healer, spells::Mode::SPELL_LIKE_ATTACK, spell);
+	const auto mechanics = spell->battleMechanics(&check);
+	const spells::Target target = {battle::Destination(&healed, healed.getPosition())};
+	return mechanics->canBeCastAt(target) && mechanics->isReceptive(&healed);
+}
+
 bool HypotheticBattle::applyFirstAid(uint32_t healerId, std::optional<uint32_t> healedId)
 {
 	const auto * healer = battleGetUnitByID(healerId);
@@ -420,16 +436,7 @@ bool HypotheticBattle::applyFirstAid(uint32_t healerId, std::optional<uint32_t> 
 	if(!spell)
 		return false;
 
-	// heal.lua canHeal: a unit of the healer's side that the spell would affect, never an immune one
-	auto canHeal = [&](const battle::Unit * healed)
-	{
-		if(healed->unitSide() != healer->unitSide())
-			return false;
-		const spells::BattleCast check(this, healer, spells::Mode::SPELL_LIKE_ATTACK, spell);
-		const auto mechanics = spell->battleMechanics(&check);
-		const spells::Target target = {battle::Destination(healed, healed->getPosition())};
-		return mechanics->canBeCastAt(target) && mechanics->isReceptive(healed);
-	};
+	auto canHeal = [&](const battle::Unit * healed) { return canFirstAid(*healer, *healed); };
 
 	const battle::Unit * healed = nullptr;
 	if(healedId)
@@ -670,16 +677,15 @@ void HypotheticBattle::nextRound()
 
 	std::vector<uint32_t> ids;
 	for(auto unit : getUnitsIf([](const battle::Unit *) { return true; }))
-		if(unit->alive() || (!isFirstRound && !unit->getBonuses(Bonus::NTurns)->empty()))
-			ids.push_back(unit->unitId());
+		ids.push_back(unit->unitId());
 
 	for(auto id : ids)
 	{
 		auto forUpdate = getForUpdate(id);
 		if(!isFirstRound)
 			forUpdate->reduceDurations();
-		if(forUpdate->alive())
-			forUpdate->afterNewRound();
+		// BattleInfo::nextRound starts the new round for every unit, a dead one too
+		forUpdate->afterNewRound();
 	}
 
 	// as BattleInfo::nextRound and BattleFlowProcessor::startNextRound: spell obstacles count down,
@@ -1090,6 +1096,225 @@ bool HypotheticBattle::moveUnitAlongPath(uint32_t id, const BattleHex & destinat
 	// the obstacle on the final position affects flying and walking units alike
 	movementSuccess &= handleObstacleTriggersForUnit(*getServerCallback(), *unit, passed);
 	return movementSuccess && unit->alive();
+}
+
+void HypotheticBattle::regenerateUnit(uint32_t id)
+{
+	auto unit = getForUpdate(id);
+	if(!unit->alive() || unit->waited() || !unit->hasBonusOfType(BonusType::HP_REGENERATION))
+		return;
+
+	// the health bonus may have dropped below the health the unit has: then nothing is restored
+	const int32_t lostHealth = static_cast<int32_t>(unit->getMaxHealth()) - unit->getFirstHPleft();
+	if(lostHealth <= 0)
+		return;
+
+	int64_t toHeal = std::min(lostHealth, unit->valOfBonuses(BonusType::HP_REGENERATION));
+	if(toHeal > 0)
+		unit->heal(toHeal, EHealLevel::HEAL, EHealPower::PERMANENT);
+}
+
+namespace
+{
+bool bindingBroken(const HypotheticBattle & battle, const battle::Unit & unit)
+{
+	// as BattleFlowProcessor::tryUnbindStack: each binder must be alive and adjacent
+	const auto adjacent = battle.battleAdjacentUnits(&unit);
+	for(const auto & b : *unit.getBonusesOfType(BonusType::BIND_EFFECT))
+	{
+		if(!b->parameters)
+			return false;
+		const auto * binder = battle.battleGetUnitByID(b->parameters->toNumber());
+		if(binder && vstd::contains(adjacent, binder))
+			return false;
+	}
+	return true;
+}
+}
+
+void HypotheticBattle::removeBrokenBindings()
+{
+	std::vector<uint32_t> freed;
+	for(const auto * unit : getUnitsIf([](const battle::Unit * u) { return u->alive() && u->hasBonusOfType(BonusType::BIND_EFFECT); }))
+		if(bindingBroken(*this, *unit))
+			freed.push_back(unit->unitId());
+
+	for(auto id : freed)
+	{
+		getForUpdate(id)->removeUnitBonus(Selector::type()(BonusType::BIND_EFFECT));
+		bonusTreeVersion++;
+	}
+}
+
+void HypotheticBattle::startUnitTurn(uint32_t id)
+{
+	auto unit = getForUpdate(id);
+	if(!unit->alive())
+		return;
+
+	if(unit->hasBonusOfType(BonusType::BIND_EFFECT) && bindingBroken(*this, *unit))
+	{
+		unit->removeUnitBonus(Selector::type()(BonusType::BIND_EFFECT));
+		bonusTreeVersion++;
+	}
+
+	// poison: the health bonus of the spell drops by 10 more each turn, down to the limit of the POISON ability
+	if(unit->hasBonusOfType(BonusType::POISON) && !unit->waited())
+	{
+		const auto poisonHealth = Selector::source(BonusSource::SPELL_EFFECT, BonusSourceID(SpellID(SpellID::POISON)))
+			.And(Selector::type()(BonusType::STACK_HEALTH));
+		if(auto b = unit->getBonus(poisonHealth))
+		{
+			const int32_t val = std::max(b->val - 10, -unit->valOfBonuses(BonusType::POISON));
+			if(val < b->val)
+			{
+				Bonus changed(*b);
+				changed.val = val;
+				unit->removeUnitBonus(poisonHealth);
+				unit->addUnitBonus({changed});
+				bonusTreeVersion++;
+			}
+		}
+	}
+
+	// mana drain: once a round from the hero opposing the player that controls the unit (a hypnotized unit drains
+	// its own hero's side)
+	if(unit->hasBonusOfType(BonusType::MANA_DRAIN) && !unit->drainedMana)
+	{
+		const BattleSide opponent = otherSide(unit->controllingSide());
+		// battleHasHero, not getSideHero: the enemy hero object is hidden from the player, its mana is not
+		if(battleHasHero(opponent))
+		{
+			const int32_t drained = std::min(unit->valOfBonuses(BonusType::MANA_DRAIN), getHeroMana(opponent));
+			if(drained > 0)
+			{
+				unit->drainedMana = true;
+				heroManaSpent[opponent] += drained;
+			}
+		}
+	}
+}
+
+void HypotheticBattle::castAfterAttack(uint32_t attackerId, uint32_t defenderId, bool ranged)
+{
+	const battle::Unit * attacker = battleGetUnitByID(attackerId);
+	const battle::Unit * defender = battleGetUnitByID(defenderId);
+	if(!attacker || !defender || !attacker->alive() || !defender->alive())
+		return;
+
+	constexpr BonusType attackMode = BonusType::SPELL_AFTER_ATTACK;
+	TConstBonusListPtr spells = attacker->getBonuses(Selector::type()(attackMode));
+	if(spells->empty())
+		return;
+
+	// BattleActionProcessor::getSpellsForAttackCasting: spells without a layer always, then the first layer whose
+	// spells are not all on the defender yet, or the last layer
+	std::set<SpellID> spellsToCast;
+	std::map<int, std::vector<std::shared_ptr<Bonus>>> layers;
+	for(const auto & bonus : *spells)
+	{
+		int layer = bonus->parameters ? bonus->parameters->toVector()[2] : -1;
+		vstd::amax(layer, -1);
+		layers[layer].push_back(bonus);
+	}
+	auto addLayer = [&](int layer)
+	{
+		for(const auto & bonus : layers[layer])
+			if(bonus->subtype.as<SpellID>() != SpellID())
+				spellsToCast.insert(bonus->subtype.as<SpellID>());
+	};
+	if(layers.count(-1))
+	{
+		addLayer(-1);
+		layers.erase(-1);
+	}
+	// CStack::activeSpells, on the defender as it is in this battle
+	std::vector<SpellID> activeSpells;
+	auto spellEffects = defender->getBonuses(Selector::sourceType()(BonusSource::SPELL_EFFECT).And(CSelector([](const Bonus * b)
+	{
+		const auto * spell = b->sid.as<SpellWithMasteryID>().getSpellID().toSpell();
+		return b->type != BonusType::NONE && spell && !spell->isAdventure();
+	})));
+	for(const auto & effect : *spellEffects)
+		activeSpells.push_back(effect->sid.as<SpellWithMasteryID>().getSpellID());
+	for(const auto & [layer, bonuses] : layers)
+	{
+		const bool applied = std::all_of(bonuses.begin(), bonuses.end(), [&](const std::shared_ptr<Bonus> & bonus)
+		{
+			return vstd::contains(activeSpells, bonus->subtype.as<SpellID>());
+		});
+		if(!applied || layer == layers.rbegin()->first)
+		{
+			addLayer(layer);
+			break;
+		}
+	}
+
+	// BattleActionProcessor::attackCasting
+	for(const SpellID & spellID : spellsToCast)
+	{
+		if(!defender->alive())
+			return;
+		bool castMe = false;
+		int32_t spellLevel = 0;
+		for(const auto & bonus : *attacker->getBonuses(Selector::typeSubtype(attackMode, BonusSubtypeID(spellID))))
+		{
+			int meleeRanged = -1;
+			if(bonus->parameters)
+			{
+				vstd::amax(spellLevel, bonus->parameters->toVector()[0]);
+				meleeRanged = bonus->parameters->toVector()[1];
+			}
+			if(meleeRanged == -1 || meleeRanged == 0 || (meleeRanged == 1 && ranged) || (meleeRanged == 2 && !ranged))
+				castMe = true;
+		}
+		int chance = attacker->valOfBonuses(Selector::typeSubtype(attackMode, BonusSubtypeID(spellID)));
+		vstd::amin(chance, 100);
+
+		const CSpell * spell = spellID.toSpell();
+		spells::AbilityCaster caster(attacker, spellLevel);
+		spells::Target target;
+		target.emplace_back(defender);
+		spells::BattleCast parameters(this, &caster, spells::Mode::PASSIVE, spell);
+		if(!spell->battleMechanics(&parameters)->canBeCastAt(target))
+			continue;
+		// the server rolls the chance even when the spell is not for this kind of attack
+		if(!getServerCallback()->rollCombatAbility(*this, *attacker, chance))
+			continue;
+		if(castMe)
+			parameters.cast(getServerCallback(), target);
+	}
+}
+
+void HypotheticBattle::defendUnit(uint32_t id)
+{
+	auto unit = getForUpdate(id);
+	auto defenceBonus = [](BonusValueType valueType, int value)
+	{
+		Bonus b(BonusDuration::STACK_GETS_TURN, BonusType::PRIMARY_SKILL, BonusSource::OTHER, value, BonusSourceID(), BonusSubtypeID(PrimarySkill::DEFENSE));
+		b.valType = valueType;
+		return b;
+	};
+	const Bonus stance = defenceBonus(BonusValueType::ADDITIVE_VALUE, unit->valOfBonuses(BonusType::DEFENSIVE_STANCE));
+	const Bonus percentage = defenceBonus(BonusValueType::PERCENT_TO_ALL, 20);
+
+	auto defence = unit->getBonuses(Selector::typeSubtype(BonusType::PRIMARY_SKILL, BonusSubtypeID(PrimarySkill::DEFENSE)));
+	BonusList withDefend = *defence;
+	withDefend.push_back(std::make_shared<Bonus>(percentage));
+	withDefend.push_back(std::make_shared<Bonus>(stance));
+
+	std::vector<Bonus> bonuses;
+	// 20% of a defence below 5 rounds down to nothing, so such a unit gets one point instead
+	if(withDefend.totalValue() == defence->totalValue())
+		bonuses = {defenceBonus(BonusValueType::ADDITIVE_VALUE, 1), stance};
+	else
+		bonuses = {percentage, stance};
+	Bonus defending(BonusDuration::STACK_GETS_TURN, BonusType::UNIT_DEFENDING, BonusSource::OTHER, 0, BonusSourceID());
+	bonuses.push_back(defending);
+
+	unit->addUnitBonus(bonuses);
+	unit->setTurnStatus(battle::UnitTurnStatus::DEFENDED);
+	triggerObstaclesUnder(id);
 }
 
 void HypotheticBattle::triggerObstaclesUnder(uint32_t id)
