@@ -87,8 +87,12 @@ int64_t SpellProxy::adjustDamage(const Spell & spell, const IBattleInfoCallback 
 	if(!cb)
 		throw std::runtime_error("Attempt to adjust spell damage outside of a battle!");
 
-	// a unit fighting under a hero benefits from that hero's magic, as in a normal cast
-	const spells::Caster * caster = cb->battleGetFightingHero(actor.unitSide());
+	// a unit fighting under a hero benefits from that hero's magic, as in a normal cast. A battle seen by one side
+	// (the AI's model of the battle) does not know the other side's hero, so its unit counts as the caster there;
+	// the server knows both heroes, for it nothing changes
+	const BattleSide viewSide = cb->battleGetMySide();
+	const bool knowsHero = viewSide == BattleSide::ALL_KNOWING || viewSide == actor.unitSide();
+	const spells::Caster * caster = knowsHero ? cb->battleGetFightingHero(actor.unitSide()) : nullptr;
 
 	if(!caster)
 		caster = &actor;
