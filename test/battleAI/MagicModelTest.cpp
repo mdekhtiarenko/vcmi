@@ -835,6 +835,61 @@ TEST_F(MagicModelTest, FearSkipsTurn)
 }
 
 
+/// A berserk unit attacks by itself (BattleProcessor::makeAutomaticBattleAction). The server does not run onActionMade
+/// for such an action, so good morale never gives the unit a second turn after it. The model rolled morale after it
+TEST_F(MagicModelTest, NoMoraleAfterAutomaticAction)
+{
+	startGame();
+	gameHandler->randomizer->setSeed(1);
+	startBattle();
+	battle()->stacks.clear();
+	const auto * ours = addStack(BattleSide::ATTACKER, creatureByName("core:pikeman"), BattleHex(2, 3), 25);
+	// the berserk unit gets the turn after ours (the turn order is 0 2 1) and attacks the unit next to it
+	const auto * neighbour = addStack(BattleSide::DEFENDER, creatureByName("core:pikeman"), BattleHex(14, 8), 25);
+	const auto * berserk = addStack(BattleSide::DEFENDER, creatureByName("core:pikeman"), BattleHex(14, 9), 25);
+	const_cast<CStack *>(berserk)->addNewBonus(std::make_shared<Bonus>(BonusDuration::PERMANENT, BonusType::ATTACKS_NEAREST_CREATURE, BonusSource::OTHER, 0, BonusSourceID()));
+	const_cast<CStack *>(berserk)->addNewBonus(std::make_shared<Bonus>(BonusDuration::PERMANENT, BonusType::MORALE, BonusSource::OTHER, 3, BonusSourceID()));
+	ASSERT_GT(berserk->moraleVal(), 0);
+
+	callback = std::make_shared<CBattleCallback>(battle()->sideToPlayer(BattleSide::ATTACKER), &client);
+	callback->onBattleStarted(battle());
+	ai = AIFactory::createBattleAI("MCTSBattleAI");
+	ai->initBattleInterface(gameHandler, callback);
+	ai->battleStart(BattleID(0), attackerSideHero, defenderSideHero, int3(4, 4, 0), attackerSideHero, defenderSideHero, BattleSide::ATTACKER, false);
+	mcts = dynamic_cast<CMCTSBattleAI *>(ai.get());
+	ASSERT_NE(mcts, nullptr);
+	gameHandler->activities->addActivity(std::make_shared<BattleActivity>(gameHandler.get(), battle()));
+	beginCombat();
+
+	ASSERT_EQ(battle()->battleActiveUnit()->unitId(), ours->unitId());
+	MCTSAction defend;
+	defend.kind = MCTSAction::Kind::DEFEND;
+	defend.unitId = ours->unitId();
+	// with morale +3 a roll after the attack would give a second turn in about one sample of eight. The model plays
+	// that turn at once, a second berserk attack, so it shows as more damage than one strike can do
+	const int64_t singleStrikeMax = mcts->modelDamageRange(BattleID(0), berserk->unitId(), neighbour->unitId(), false).damage.max;
+	const int64_t neighbourHealth = neighbour->getAvailableHealth();
+	const auto predictions = mcts->sampleOutcomes(BattleID(0), defend, 64, 1);
+
+	EXPECT_TRUE(act(BattleAction::makeDefend(ours)));
+	const auto * serverNext = battle()->battleActiveUnit();
+	ASSERT_NE(serverNext, nullptr);
+	out << "AUTOMATIC server next=" << serverNext->unitId() << " neighbour hp=" << neighbour->getAvailableHealth() << std::endl;
+	EXPECT_NE(serverNext->unitId(), berserk->unitId());
+	EXPECT_LT(neighbour->getAvailableHealth(), 25 * neighbour->getMaxHealth());
+	EXPECT_LE(neighbourHealth - neighbour->getAvailableHealth(), singleStrikeMax);
+	int secondTurns = 0;
+	for(const auto & p : predictions)
+	{
+		ASSERT_TRUE(p.valid);
+		const int64_t lost = neighbourHealth - p.units.at(neighbour->unitId()).second;
+		if(p.nextActiveUnit == static_cast<int32_t>(berserk->unitId()) || lost > singleStrikeMax)
+			++secondTurns;
+	}
+	out << "AUTOMATIC one strike at most " << singleStrikeMax << ", model samples where the berserk unit acts again: " << secondTurns << " of " << predictions.size() << std::endl;
+	EXPECT_EQ(secondTurns, 0);
+}
+
 /// The opponent's familiars channel part of a hero spell's cost to the opponent hero. The model is our side's view:
 /// it does not see the enemy hero's spellbook or skills, but it sees the familiars and the enemy hero's mana,
 /// so it must give the enemy the same mana as the server, with the spell played in full and in the cheaper evaluation
