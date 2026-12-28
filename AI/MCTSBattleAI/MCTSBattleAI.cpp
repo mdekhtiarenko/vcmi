@@ -919,6 +919,7 @@ CMCTSBattleAI::Settings CMCTSBattleAI::Settings::fromEnvironment()
 	s.greedyRollouts = envOr("VCMI_MCTS_ROLLOUT", "greedy") != "random";
 	s.rolloutEpsilon = std::stod(envOr("VCMI_MCTS_ROLLOUT_EPS", "0.1"));
 	s.reuseTree = envOr("VCMI_MCTS_REUSE", "1") != "0";
+	s.exploration = std::stod(envOr("VCMI_MCTS_C", "1.4"));
 	const std::string rolloutSpells = envOr("VCMI_MCTS_ROLLOUT_SPELLS", "plan");
 	s.rolloutSpells = rolloutSpells == "0" ? Settings::RolloutSpells::OFF : rolloutSpells == "eval" ? Settings::RolloutSpells::EVAL : Settings::RolloutSpells::PLAN;
 	const std::string actionSet = envOr("VCMI_MCTS_ACTIONS", "all");
@@ -2445,7 +2446,7 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 		return stateValue(hb.battleIsFinished(), side, own, enemy);
 	};
 
-	const double C = 1.4;
+	const double C = settings.exploration;
 	std::mt19937_64 chanceRng;
 	MCTSChance chance;
 	// the model rolls damage, luck, death blow and morale as the server does
