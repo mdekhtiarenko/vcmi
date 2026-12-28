@@ -386,7 +386,9 @@ std::string StackWithBonuses::getDescription() const
 
 void StackWithBonuses::spendMana(ServerCallback * server, const int spellCost) const
 {
-	//TODO: evaluate cast use
+	// as CStack::spendMana, which sends BattleSetStackProperty CASTS: the unit's spell casts left go down by the cost.
+	// The model's cast changes this copy only, as CUnitStateDetached::spendMana does
+	const_cast<StackWithBonuses *>(this)->casts.use(spellCost);
 }
 
 HypotheticBattle::HypotheticBattle(const Environment * ENV, Subject realBattle)

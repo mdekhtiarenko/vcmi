@@ -331,6 +331,8 @@ TEST_P(MCTSCreatureSpellTest, CastInModelAndOnServer)
 	CMCTSBattleAI::applyAction(hb, casts.front(), cache, MCTSChance());
 	const auto model = outcomes(*hb);
 	const bool modelCasterMovesAgain = hb->battleGetUnitByID(caster->unitId())->willMove();
+	// the cast is paid from the unit's casts for the battle (CStack::spendMana), in the model as on the server
+	const int32_t modelCastsLeft = hb->getForUpdate(caster->unitId())->casts.available();
 	// the model's caster one round later: the server's caster has used its cast for the battle (archangel, pit lord)
 	hb->getForUpdate(caster->unitId())->afterNewRound();
 	const bool modelCanCastNextRound = hb->battleGetUnitByID(caster->unitId())->canCast();
@@ -344,6 +346,7 @@ TEST_P(MCTSCreatureSpellTest, CastInModelAndOnServer)
 	}();
 	ASSERT_TRUE(act(mcts->toBattleAction(BattleID(0), caster, casts.front()))) << c.name;
 	const auto server = outcomes(*battle());
+	EXPECT_EQ(modelCastsLeft, caster->casts.available()) << c.name << ": casts left after the cast";
 
 	int modelNew = 0;
 	int serverNew = 0;
