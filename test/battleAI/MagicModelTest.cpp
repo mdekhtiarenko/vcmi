@@ -884,6 +884,80 @@ TEST_F(MagicModelTest, ManaChannelledToEnemy)
 	EXPECT_EQ(modelGain["castEval"], serverGain);
 }
 
+/// One spell cast at two masteries on the same unit: on the server only the effects of the higher mastery count
+/// (CBonusSystemNode::limitBonuses), the weaker one stays on the unit and counts again once the stronger one is gone.
+/// In a battle a dragon fly's Weakness (-3) and then a hero's advanced Weakness (-6) left the unit -9 in the model
+TEST_F(MagicModelTest, SameSpellAtTwoMasteries)
+{
+	startGame();
+	gameHandler->randomizer->setSeed(1);
+	startBattle();
+	battle()->stacks.clear();
+	const auto * target = addStack(BattleSide::DEFENDER, creatureByName("core:archangel"), BattleHex(14, 3), 5);
+	addStack(BattleSide::ATTACKER, creatureByName("core:pikeman"), BattleHex(2, 3), 25);
+
+	callback = std::make_shared<CBattleCallback>(battle()->sideToPlayer(BattleSide::ATTACKER), &client);
+	callback->onBattleStarted(battle());
+	ai = AIFactory::createBattleAI("MCTSBattleAI");
+	ai->initBattleInterface(gameHandler, callback);
+	ai->battleStart(BattleID(0), attackerSideHero, defenderSideHero, int3(4, 4, 0), attackerSideHero, defenderSideHero, BattleSide::ATTACKER, false);
+	mcts = dynamic_cast<CMCTSBattleAI *>(ai.get());
+	ASSERT_NE(mcts, nullptr);
+	gameHandler->activities->addActivity(std::make_shared<BattleActivity>(gameHandler.get(), battle()));
+	beginCombat();
+
+	const auto * spell = SpellID(SpellID::WEAKNESS).toSpell();
+	teachSpell(attackerSideHero, spell->getId());
+	const battle::Target aim{battle::Destination(target)};
+	const int baseAttack = target->getAttack(false);
+
+	// the weaker effect first, as the dragon fly's
+	setMagicMastery(attackerSideHero, MasteryLevel::NONE);
+	ASSERT_TRUE(castAsHero(attackerSideHero, spell->getId(), aim));
+	const int weakAttack = target->getAttack(false);
+	battle()->getSide(BattleSide::ATTACKER).castSpellsCount = 0;
+	battle()->getSide(BattleSide::ATTACKER).usedSpellsHistory.clear();
+	setMagicMastery(attackerSideHero, MasteryLevel::ADVANCED);
+
+	std::map<std::string, int> modelAttack;
+	for(const bool fullCast : {true, false})
+	{
+		auto hb = mcts->modelBattle(BattleID(0));
+		spells::BattleCast cast(hb.get(), attackerSideHero, spells::Mode::HERO, spell);
+		if(fullCast)
+			cast.cast(hb->getServerCallback(), aim);
+		else
+			cast.castEval(hb->getServerCallback(), aim);
+		modelAttack[fullCast ? "cast" : "castEval"] = hb->battleGetUnitByID(target->unitId())->getAttack(false);
+	}
+
+	ASSERT_TRUE(castAsHero(attackerSideHero, spell->getId(), aim));
+	const int serverAttack = target->getAttack(false);
+	out << "SAME_SPELL base=" << baseAttack << " weak=" << weakAttack << " server=" << serverAttack << " cast=" << modelAttack["cast"] << " castEval=" << modelAttack["castEval"] << std::endl;
+	EXPECT_LT(weakAttack, baseAttack);
+	EXPECT_LT(serverAttack, weakAttack);
+	EXPECT_EQ(modelAttack["cast"], serverAttack);
+	EXPECT_EQ(modelAttack["castEval"], serverAttack);
+
+	// the stronger effect ends first: the weaker one counts again, on the server and in a model made after both casts
+	std::vector<Bonus> stronger;
+	for(const auto & b : target->getExportedBonusList())
+	{
+		if(b->source == BonusSource::SPELL_EFFECT && b->sid.as<SpellWithMasteryID>().getMastery() == MasteryLevel::ADVANCED)
+			stronger.push_back(*b);
+	}
+	ASSERT_FALSE(stronger.empty());
+	auto hb = mcts->modelBattle(BattleID(0));
+	EXPECT_EQ(hb->battleGetUnitByID(target->unitId())->getAttack(false), serverAttack);
+	// the model reads the live unit, so it is asked before the server changes that unit
+	hb->removeUnitBonus(target->unitId(), stronger);
+	const int modelAfter = hb->battleGetUnitByID(target->unitId())->getAttack(false);
+	battle()->removeUnitBonus(target->unitId(), stronger);
+	out << "SAME_SPELL after the stronger one ends: server=" << target->getAttack(false) << " model=" << modelAfter << std::endl;
+	EXPECT_EQ(target->getAttack(false), weakAttack);
+	EXPECT_EQ(modelAfter, weakAttack);
+}
+
 /// The enemy hero's spells as our AI sees them. The AI does not see the enemy's spellbook, secondary skills or
 /// artifacts; it sees the hero's window, the spells cast, the units each cast touched, the effects' rounds and the
 /// damage. After the enemy hero casts a spell once, the model must cast that spell again as the server does:

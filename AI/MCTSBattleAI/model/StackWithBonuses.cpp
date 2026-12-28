@@ -221,8 +221,82 @@ TConstBonusListPtr StackWithBonuses::getAllBonuses(const CSelector & selector, c
 		if(selector(b.get()))
 			ret->push_back(b);
 	}
+	keepHighestMastery(*ret, selector);
 	//TODO limiters?
 	return ret;
+}
+
+void StackWithBonuses::keepHighestMastery(BonusList & ret, const CSelector & selector) const
+{
+	// CBonusSystemNode::limitBonuses: when the unit has effects of one spell cast at several masteries, only the
+	// effects of the highest mastery count (a hero's advanced Weakness, -6, over a dragon fly's basic one, -3, which
+	// the unit keeps until it runs out). The live unit's list is already limited so, but the model adds and removes
+	// effects of its own
+	const auto isSpellEffect = [](const Bonus & b)
+	{
+		return b.source == BonusSource::SPELL_EFFECT && b.type != BonusType::SPELL_CAST_COUNTER;
+	};
+	const auto spellOf = [](const Bonus & b) { return b.sid.as<SpellWithMasteryID>().getSpellID(); };
+	const auto masteryOf = [](const Bonus & b) { return b.sid.as<SpellWithMasteryID>().getMastery(); };
+
+	std::map<SpellID, int> highest;
+	const auto note = [&](const Bonus & b)
+	{
+		if(isSpellEffect(b))
+			highest.try_emplace(spellOf(b), -1);
+	};
+	for(const auto & b : bonusesToAdd)
+		note(b);
+	for(const auto & b : bonusesToUpdate)
+		note(b);
+	for(const auto & b : bonusesToRemove)
+		note(*b);
+	if(highest.empty())
+		return;
+
+	// the unit's own effects of these spells, also those of a lower mastery that the live unit's list leaves out
+	std::vector<std::shared_ptr<Bonus>> own;
+	if(const auto * node = dynamic_cast<const CBonusSystemNode *>(origBearer))
+	{
+		for(const auto & b : node->getExportedBonusList())
+		{
+			if(isSpellEffect(*b) && highest.count(spellOf(*b)) && !vstd::contains(bonusesToRemove, b))
+				own.push_back(b);
+		}
+	}
+
+	const auto raise = [&](const Bonus & b)
+	{
+		if(isSpellEffect(b) && highest.count(spellOf(b)))
+			vstd::amax(highest[spellOf(b)], masteryOf(b));
+	};
+	for(const auto & b : own)
+		raise(*b);
+	for(const auto & b : bonusesToAdd)
+		raise(b);
+	for(const auto & b : bonusesToUpdate)
+		raise(b);
+	for(const auto & b : ret)
+		raise(*b);
+
+	ret.remove_if([&](const Bonus * b)
+	{
+		return isSpellEffect(*b) && highest.count(spellOf(*b)) && masteryOf(*b) < highest.at(spellOf(*b));
+	});
+
+	// an effect that the live unit's list left out under a stronger one comes back once the model removes that one
+	for(const auto & b : own)
+	{
+		if(masteryOf(*b) != highest.at(spellOf(*b)) || !selector(b.get()))
+			continue;
+		// the list may already hold it, or a copy with a longer duration (actualizeEffect)
+		const bool listed = std::any_of(ret.begin(), ret.end(), [&b](const std::shared_ptr<Bonus> & r)
+		{
+			return r->source == b->source && r->sid == b->sid && r->type == b->type && r->subtype == b->subtype && r->valType == b->valType;
+		});
+		if(!listed)
+			ret.push_back(b);
+	}
 }
 
 int32_t StackWithBonuses::getTreeVersion() const
