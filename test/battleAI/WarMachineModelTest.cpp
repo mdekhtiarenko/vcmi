@@ -262,30 +262,84 @@ TEST_F(WarMachineModelTest, EnemyTentHealsTheMostWounded)
 	compareNextTurns(machine(CreatureID::FIRST_AID_TENT, BattleSide::DEFENDER), "ENEMY_TENT");
 }
 
-/// A ballista under Artillery: its turn goes to the AI, and the search shoots with it rather than defend
-TEST_F(WarMachineModelTest, ControlledBallistaShoots)
+/// A ballista under Artillery: its turn goes to the player, who shoots. The same shot on the server and in the model
+/// has to leave every unit with the same count and health and give the turn to the same unit. The ballista's damage
+/// range is narrowed to one value, so that the damage roll can't differ; at expert Artillery the extra damage always
+/// comes (chance 100%) and the ballista shoots twice, so the shot is the same every time. At basic and advanced the
+/// extra damage is a roll (50% and 75%) for each shot: the server's outcome has to be one of the model's, and the
+/// model has no other outcomes than those rolls give.
+class ControlledBallistaTest : public WarMachineModelTest, public ::testing::WithParamInterface<int>
 {
+};
+
+TEST_P(ControlledBallistaTest, ShotAsOnServer)
+{
+	const int artillery = GetParam();
 	setUp([&]
 	{
 		giveArtifact(attackerSideHero, ArtifactID(ArtifactID::BALLISTA), ArtifactPosition::MACH1);
-		attackerSideHero->setSecSkillLevel(SecondarySkill(SecondarySkill::ARTILLERY), 1, ChangeValueMode::ABSOLUTE);
+		attackerSideHero->setSecSkillLevel(SecondarySkill(SecondarySkill::ARTILLERY), artillery, ChangeValueMode::ABSOLUTE);
 	}, [&]
 	{
 		addStack(BattleSide::ATTACKER, creatureByName("core:pikeman"), BattleHex(2, 3), 25);
 		addStack(BattleSide::DEFENDER, creatureByName("core:pikeman"), BattleHex(14, 3), 25);
+		addStack(BattleSide::DEFENDER, creatureByName("core:archer"), BattleHex(14, 8), 20);
 	});
 	const auto * ballista = machine(CreatureID::BALLISTA, BattleSide::ATTACKER);
+	ASSERT_NE(ballista, nullptr);
+	const CStack * target = nullptr;
+	for(const auto & st : battle()->stacks)
+		if(st->creatureId() == creatureByName("core:pikeman") && st->unitSide() == BattleSide::DEFENDER)
+			target = st.get();
+	ASSERT_NE(target, nullptr);
+
+	const int spread = ballista->getMaxDamage(true) - ballista->getMinDamage(true);
+	if(spread > 0)
+		const_cast<CStack *>(ballista)->addNewBonus(std::make_shared<Bonus>(BonusDuration::PERMANENT, BonusType::CREATURE_DAMAGE, BonusSource::OTHER, spread, BonusSourceID(), BonusSubtypeID(BonusCustomSubtype::creatureDamageMin)));
+	ASSERT_EQ(ballista->getMinDamage(true), ballista->getMaxDamage(true));
+
 	ASSERT_TRUE(reachTurnBefore(ballista));
 	ASSERT_TRUE(act(BattleAction::makeDefend(battle()->battleActiveUnit())));
 	ASSERT_EQ(battle()->battleActiveUnit()->unitId(), ballista->unitId());
 
-	const auto actions = mcts->currentActions(BattleID(0), ballista);
-	EXPECT_TRUE(std::ranges::any_of(actions, [](const MCTSAction & a) { return a.kind == MCTSAction::Kind::ATTACK && a.shooting; }));
-	ai->activeStack(BattleID(0), ballista);
-	ASSERT_FALSE(mcts->decisions.empty());
-	out << "CONTROLLED_BALLISTA chose " << mcts->decisions.back().chosen << std::endl;
-	EXPECT_EQ(mcts->decisions.back().chosen.rfind("shoot ", 0), 0u);
+	MCTSAction shot;
+	shot.kind = MCTSAction::Kind::ATTACK;
+	shot.unitId = ballista->unitId();
+	shot.targetId = target->unitId();
+	shot.shooting = true;
+	shot.defenderPos = target->getPosition();
+
+	using Outcome = std::pair<std::map<uint32_t, std::pair<int, int64_t>>, int32_t>;
+	auto show = [](const Outcome & o)
+	{
+		std::string result;
+		for(const auto & [id, unit] : o.first)
+			result += " " + std::to_string(id) + ":" + std::to_string(unit.first) + "/" + std::to_string(unit.second);
+		return result + " next=" + std::to_string(o.second);
+	};
+	std::set<Outcome> modelOutcomes;
+	for(const auto & p : mcts->sampleOutcomes(BattleID(0), shot, 64, 1))
+	{
+		ASSERT_TRUE(p.valid);
+		modelOutcomes.insert({p.units, p.nextActiveUnit});
+	}
+
+	ASSERT_TRUE(act(mcts->toBattleAction(BattleID(0), ballista, shot)));
+	Outcome server;
+	for(const auto & st : battle()->stacks)
+		server.first[st->unitId()] = {st->alive() ? st->getCount() : 0, st->alive() ? st->getAvailableHealth() : 0};
+	server.second = battle()->battleActiveUnit() ? static_cast<int32_t>(battle()->battleActiveUnit()->unitId()) : -1;
+
+	const std::string label = "CONTROLLED_BALLISTA artillery=" + std::to_string(artillery);
+	out << label << " server" << show(server) << std::endl;
+	for(const auto & o : modelOutcomes)
+		out << label << " model" << show(o) << std::endl;
+	EXPECT_TRUE(modelOutcomes.count(server)) << label << ": the server's outcome is not among the model's";
+	// one roll per shot: basic shoots once (2 outcomes), advanced twice (3), expert never rolls
+	EXPECT_LE(modelOutcomes.size(), artillery == 1 ? 2u : artillery == 2 ? 3u : 1u) << label;
 }
+
+INSTANTIATE_TEST_SUITE_P(ArtilleryLevels, ControlledBallistaTest, ::testing::Values(1, 2, 3));
 
 /// A tent under First Aid: the AI picks the unit to heal. The model heals the chosen unit as the server does, and
 /// the search heals rather than defend
