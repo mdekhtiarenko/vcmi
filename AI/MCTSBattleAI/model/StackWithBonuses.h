@@ -99,6 +99,8 @@ public:
 
 	///IBonusBearer
 	TConstBonusListPtr getAllBonuses(const CSelector & selector, const std::string & cachingStr = "") const override;
+	/// CBonusSystemNode::limitBonuses: of one spell's effects only those of the highest mastery count
+	void keepHighestMastery(BonusList & ret, const CSelector & selector) const;
 
 	int32_t getTreeVersion() const override;
 
