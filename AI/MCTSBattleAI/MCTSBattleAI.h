@@ -210,8 +210,6 @@ public:
 		double ms = 0;
 		int nodes = 0;
 		int maxDepth = 0;
-		int descentSteps = 0; // nodes the descents passed through
-		int skippedSteps = 0; // of them, nodes where a stored action could not be made in the replayed state
 		bool timedOut = false;
 		std::string chosen;
 		int chosenVisits = 0;
