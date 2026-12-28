@@ -365,7 +365,9 @@ bool rollBadMorale(const StackWithBonuses & unit, const MCTSChance & chance)
 }
 
 void finishTurn(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved, DamageCache & cache, const MCTSChance & chance);
-bool performAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & action, DamageCache & cache, const MCTSChance & chance);
+/// automatic: an action the server makes by itself (a berserk unit's attack, a war machine its hero does not control).
+/// BattleProcessor::makeAutomaticBattleAction skips BattleFlowProcessor::onActionMade, so no good morale follows it
+bool performAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & action, DamageCache & cache, const MCTSChance & chance, bool automatic = false);
 
 /// An action the server makes for the unit by itself (AutomaticActions), as an action of the model.
 /// Empty when the unit skips its turn.
@@ -490,9 +492,9 @@ void finishTurn(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved, 
 		if(state->hasBonusOfType(BonusType::ATTACKS_NEAREST_CREATURE))
 		{
 			const auto forced = berserkAction(*hb, *state);
-			if(forced && performAction(hb, *forced, cache, chance))
-				continue; // good morale: the same unit acts again
-			if(!forced)
+			if(forced)
+				performAction(hb, *forced, cache, chance, true);
+			else
 				state->setTurnStatus(battle::UnitTurnStatus::ACTED);
 			finishTurnOnce(hb, unitSide);
 			continue;
@@ -506,9 +508,9 @@ void finishTurn(std::shared_ptr<HypotheticBattle> hb, BattleSide sideThatMoved, 
 		if(const auto automatic = hb->automaticWarMachineAction(*state, generator ? &*generator : nullptr))
 		{
 			const auto forced = modelAction(*hb, *state, *automatic);
-			if(forced && performAction(hb, *forced, cache, chance))
-				continue; // good morale: the same unit acts again
-			if(!forced)
+			if(forced)
+				performAction(hb, *forced, cache, chance, true);
+			else
 				state->setTurnStatus(battle::UnitTurnStatus::ACTED);
 			finishTurnOnce(hb, unitSide);
 			continue;
@@ -1940,7 +1942,7 @@ void flushPendingDeaths(HypotheticBattle & hb, const MCTSChance & chance)
 	hb.setRandomGenerator(nullptr);
 }
 
-bool performAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & action, DamageCache & cache, const MCTSChance & chance)
+bool performAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & action, DamageCache & cache, const MCTSChance & chance, bool automatic)
 {
 	const auto * unit = hb->battleGetUnitByID(action.unitId);
 
@@ -2017,7 +2019,7 @@ bool performAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & acti
 	hb->removeGhosts();
 
 	// BattleFlowProcessor::onActionMade: after a unit action, good morale gives the same unit another turn
-	if(chance.luckMorale && chance.rng && action.kind != MCTSAction::Kind::DEFEND && !hb->battleIsFinished())
+	if(!automatic && chance.luckMorale && chance.rng && action.kind != MCTSAction::Kind::DEFEND && !hb->battleIsFinished())
 	{
 		auto state = hb->getForUpdate(action.unitId);
 		const int morale = state->moraleVal();
@@ -2052,7 +2054,7 @@ void CMCTSBattleAI::applyAction(std::shared_ptr<HypotheticBattle> hb, const MCTS
 		{
 			const auto forced = berserkAction(*hb, *active);
 			if(forced)
-				performAction(hb, *forced, cache, chance);
+				performAction(hb, *forced, cache, chance, true);
 			else
 				hb->getForUpdate(active->unitId())->setTurnStatus(battle::UnitTurnStatus::ACTED);
 		}
