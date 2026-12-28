@@ -104,6 +104,9 @@ StackWithBonuses::StackWithBonuses(const HypotheticBattle * Owner, const battle:
 {
 	type = info.type.toCreature();
 	origBearer = type;
+	// before the bearer below, which takes it as its owner: limiters such as OppositeSideLimiter (a Ghost Dragon's
+	// -1 morale to the enemy) go by the owner
+	player = Owner->getSidePlayer(side);
 
 	// as CStack::localInit for a stack without a garrison base: bonuses of the side's army (and, through it,
 	// of the hero and the battle) and of the creature type
@@ -114,8 +117,6 @@ StackWithBonuses::StackWithBonuses(const HypotheticBattle * Owner, const battle:
 		addedUnitBearer->position = info.position;
 		origBearer = static_cast<const CBonusSystemNode *>(addedUnitBearer.get());
 	}
-
-	player = Owner->getSidePlayer(side);
 
 	localInit(Owner);
 

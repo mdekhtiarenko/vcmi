@@ -1008,5 +1008,74 @@ INSTANTIATE_TEST_SUITE_P(MagicModelTest, EnemyHeroSpellTest, ::testing::Values(
 	EnemySpellCase{"core:slow", 1, 4},
 	EnemySpellCase{"core:bless", 0, 6},
 	EnemySpellCase{"core:curse", 3, 2}));
+
+/// A clone is a new unit of the side's army: on the server (BattleInfo::addUnit, CStack::localInit) it gets the bonuses
+/// of the army, the hero and the creature, not those of the unit it copies. A morale bonus of the copied unit alone
+/// does not go to the clone, an enemy Ghost Dragon's -1 does. In a battle the model's clone missed that -1: the model
+/// made the clone's bonus node before it knew the clone's owner
+class CloneMoraleTest : public MagicModelTest, public ::testing::WithParamInterface<BattleSide>
+{
+};
+
+TEST_P(CloneMoraleTest, AsOnServer)
+{
+	startGame();
+	gameHandler->randomizer->setSeed(1);
+	startBattle();
+	battle()->stacks.clear();
+	const BattleSide side = GetParam();
+	const BattleSide enemy = side == BattleSide::ATTACKER ? BattleSide::DEFENDER : BattleSide::ATTACKER;
+	auto * hero = side == BattleSide::ATTACKER ? attackerSideHero : defenderSideHero;
+	const auto * original = addStack(side, creatureByName("core:lizardWarrior"), BattleHex(side == BattleSide::ATTACKER ? 2 : 14, 3), 12);
+	addStack(enemy, creatureByName("core:pikeman"), BattleHex(side == BattleSide::ATTACKER ? 14 : 2, 3), 25);
+	// its -1 morale to the enemy goes by the owner of the unit (OppositeSideLimiter), the clone's too
+	addStack(enemy, creatureByName("core:ghostDragon"), BattleHex(side == BattleSide::ATTACKER ? 14 : 2, 7), 1);
+	const_cast<CStack *>(original)->addNewBonus(std::make_shared<Bonus>(BonusDuration::PERMANENT, BonusType::MORALE, BonusSource::OTHER, 2, BonusSourceID()));
+
+	callback = std::make_shared<CBattleCallback>(battle()->sideToPlayer(BattleSide::ATTACKER), &client);
+	callback->onBattleStarted(battle());
+	ai = AIFactory::createBattleAI("MCTSBattleAI");
+	ai->initBattleInterface(gameHandler, callback);
+	ai->battleStart(BattleID(0), attackerSideHero, defenderSideHero, int3(4, 4, 0), attackerSideHero, defenderSideHero, BattleSide::ATTACKER, false);
+	mcts = dynamic_cast<CMCTSBattleAI *>(ai.get());
+	ASSERT_NE(mcts, nullptr);
+	gameHandler->activities->addActivity(std::make_shared<BattleActivity>(gameHandler.get(), battle()));
+	beginCombat();
+
+	const auto * spell = SpellID(SpellID::CLONE).toSpell();
+	setMagicMastery(hero, MasteryLevel::EXPERT);
+	teachSpell(hero, spell->getId());
+	const battle::Target aim{battle::Destination(original)};
+	const auto describe = [](const battle::Unit * u)
+	{
+		std::string text = "morale=" + std::to_string(u->moraleVal()) + " luck=" + std::to_string(u->luckVal()) + " bonuses:";
+		for(const auto & b : *u->getBonusesOfType(BonusType::MORALE))
+			text += " " + std::to_string(b->val) + "/" + std::to_string(vstd::to_underlying(b->source));
+		return text;
+	};
+	const auto cloneOf = [&original](const CBattleInfoCallback & view) -> const battle::Unit *
+	{
+		const auto units = view.battleGetUnitsIf([&original](const battle::Unit * u) { return u->unitId() != original->unitId() && u->unitSide() == original->unitSide() && u->alive(); });
+		return units.empty() ? nullptr : units.front();
+	};
+
+	auto hb = mcts->modelBattle(BattleID(0));
+	spells::BattleCast cast(hb.get(), hero, spells::Mode::HERO, spell);
+	cast.cast(hb->getServerCallback(), aim);
+	const auto * modelClone = cloneOf(*hb);
+
+	ASSERT_TRUE(castAsHero(hero, spell->getId(), aim));
+	const auto * serverClone = cloneOf(*serverView());
+	ASSERT_NE(serverClone, nullptr);
+	ASSERT_NE(modelClone, nullptr);
+	out << "CLONE original " << describe(original) << std::endl;
+	out << "CLONE server " << describe(serverClone) << std::endl;
+	out << "CLONE model " << describe(modelClone) << std::endl;
+	EXPECT_NE(original->moraleVal(), serverClone->moraleVal());
+	EXPECT_EQ(modelClone->moraleVal(), serverClone->moraleVal());
+	EXPECT_EQ(modelClone->luckVal(), serverClone->luckVal());
+}
+
+INSTANTIATE_TEST_SUITE_P(BothSides, CloneMoraleTest, ::testing::Values(BattleSide::ATTACKER, BattleSide::DEFENDER));
 }
 #endif
