@@ -251,15 +251,16 @@ if(ENABLE_BATTLE_AI)
 	)
 endif()
 
-# tests of the MCTS search and of its battle model (AI/MCTSBattleAI/model), which has our fixes of HypotheticBattle
+# tests of the MCTS search (mctsBattleAI) and of its own battle model (mctsBattleAI/model, as AI/MCTSBattleAI/model),
+# which has our fixes of HypotheticBattle
 if(ENABLE_MCTS_AI)
 	list(APPEND test_SRCS
-		battleAI/MagicModelTest.cpp
-		battleAI/EnemyHeroVisibilityTest.cpp
-		battleAI/MCTSStateValueTest.cpp
-		battleAI/WarMachineModelTest.cpp
-		battleAI/MCTSTreeReuseTest.cpp
-		battleAI/MCTSActionsTest.cpp
+		mctsBattleAI/model/MagicModelTest.cpp
+		mctsBattleAI/model/EnemyHeroVisibilityTest.cpp
+		mctsBattleAI/MCTSStateValueTest.cpp
+		mctsBattleAI/model/WarMachineModelTest.cpp
+		mctsBattleAI/MCTSTreeReuseTest.cpp
+		mctsBattleAI/MCTSActionsTest.cpp
 	)
 endif()
 

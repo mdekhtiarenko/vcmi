@@ -17,7 +17,7 @@
  */
 #include "StdInc.h"
 
-#include "../server/battles/BattleTestFixture.h"
+#include "../../server/battles/BattleTestFixture.h"
 
 #ifdef ENABLE_MCTS_AI
 #include "AI/MCTSBattleAI/MCTSBattleAI.h"
