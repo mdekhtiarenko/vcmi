@@ -6,7 +6,8 @@
  * does for the combatEnemyAI / combatAlliedAI / combatNeutralAI settings. Prints a turn-by-turn log.
  *
  * Env vars:
- *   VCMI_DUEL_LEFT / VCMI_DUEL_RIGHT  - "BattleAI" (default left), "StupidAI" (default right) or "MCTSBattleAI"
+ *   VCMI_DUEL_LEFT / VCMI_DUEL_RIGHT  - "BattleAI" (default left; the model of clean VCMI), "StupidAI" (default right),
+ *                                       "MCTSBattleAI" or "BattleAIImprovedModel" (BattleAI on MCTSBattleAI's model)
  *   VCMI_DUEL_SEED                    - battle RNG seed (default 1337)
  *   VCMI_DUEL_LOG                     - file to write the log to (default: stdout)
  *   VCMI_DUEL_PREDICT_LOG             - file to append MCTS model-vs-server comparisons to (default: none)
@@ -93,7 +94,7 @@ public:
 	std::shared_ptr<CBattleGameInterface> makeAI(const std::string & name)
 	{
 		// AIFactory falls back to EmptyAI for unknown names; a duel needs a real AI
-		static const std::set<std::string> known = {"BattleAI", "StupidAI", "MMAI", "MCTSBattleAI"};
+		static const std::set<std::string> known = {"BattleAI", "StupidAI", "MMAI", "MCTSBattleAI", "BattleAIImprovedModel"};
 		if(!known.count(name))
 			throw std::runtime_error("Unknown battle AI: " + name);
 		return AIFactory::createBattleAI(name);

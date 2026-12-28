@@ -16,7 +16,7 @@
 
 #ifdef ENABLE_MCTS_AI
 #include "AI/MCTSBattleAI/MCTSBattleAI.h"
-#include "AI/BattleAI/StackWithBonuses.h"
+#include "AI/MCTSBattleAI/model/StackWithBonuses.h"
 #include "lib/callback/AIFactory.h"
 #include "lib/callback/CBattleGameInterface.h"
 #include "lib/callback/CBattleCallback.h"
@@ -32,6 +32,10 @@
 
 namespace test
 {
+
+// the model under test is the search's own copy (AI/MCTSBattleAI/model); BattleAI keeps the model of clean VCMI
+using MCTSModel::HypotheticBattle;
+using MCTSModel::StackWithBonuses;
 
 namespace
 {

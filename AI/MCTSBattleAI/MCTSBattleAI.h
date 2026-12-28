@@ -58,9 +58,7 @@
 #include <optional>
 #include <random>
 
-class HypotheticBattle;
 class IGameSettings;
-class DamageCache;
 class BattleAction;
 class CBattleInfoCallback;
 class CSpell;
@@ -68,6 +66,14 @@ class CSpell;
 namespace battle
 {
 class Unit;
+}
+
+/// The search's own model of the battle: a copy of BattleAI with our fixes of HypotheticBattle (AI/MCTSBattleAI/model).
+/// BattleAI keeps the model of clean VCMI, so that it stays a fixed opponent while this model changes
+namespace MCTSModel
+{
+class HypotheticBattle;
+class DamageCache;
 }
 
 /// One action of a unit or its hero, stored as a description so that it can be replayed on a fresh state
@@ -171,6 +177,9 @@ struct MCTSPrediction
 class CMCTSBattleAI : public CBattleGameInterface
 {
 public:
+	using HypotheticBattle = MCTSModel::HypotheticBattle;
+	using DamageCache = MCTSModel::DamageCache;
+
 	struct Settings
 	{
 		int iterations = 100;
