@@ -1,0 +1,7 @@
+{
+	"description": "Early game: levels 1-4, one week of growth, base (not upgraded) creatures",
+	"levels": 4,
+	"weeks": 1,
+	"upgraded": false,
+	"unequalBonusPercent": 25
+}

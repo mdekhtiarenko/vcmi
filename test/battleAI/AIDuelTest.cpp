@@ -17,6 +17,14 @@
  *                                       and level of all four magic schools, 0-3 (default 1) of both heroes
  *   (MCTSBattleAI also reads VCMI_MCTS_* variables, see AI/MCTSBattleAI/MCTSBattleAI.h)
  *
+ * Stage armies (see test/battleAI/duel/README.md; the runner test/battleAI/duel/run.sh sets these):
+ *   VCMI_DUEL_STAGE                   - label of the stage; switches the armies from the fixed Castle ones to town growth
+ *   VCMI_DUEL_FACTION_L / _R          - faction of each side, e.g. "core:castle"
+ *   VCMI_DUEL_LEVELS / _WEEKS         - creature levels taken (1..7) and weeks of growth of a town with Castle and hordes
+ *   VCMI_DUEL_UPGRADED                - 1: upgraded creatures, 0: base ones
+ *   VCMI_DUEL_BONUS_L / _R            - percent added to every stack of that side (default 0)
+ *   VCMI_DUEL_HERO                    - hero whose starting skills both sides get, e.g. "core:lordHaart"
+ *
  * License: GNU General Public License v2.0 or later
  */
 #include "StdInc.h"
@@ -31,6 +39,14 @@
 #include "lib/battle/BattleAction.h"
 #include "lib/GameLibrary.h"
 #include "lib/mapObjects/CGHeroInstance.h"
+#include "lib/entities/faction/CFaction.h"
+#include "lib/entities/faction/CTown.h"
+#include "lib/entities/hero/CHero.h"
+#include "lib/entities/hero/CHeroClass.h"
+#include "lib/CCreatureHandler.h"
+#include "lib/modding/IdentifierStorage.h"
+#include "lib/modding/ModScope.h"
+#include "lib/entities/hero/CHeroHandler.h"
 #include "lib/spells/CSpellHandler.h"
 #include "lib/bonuses/Bonus.h"
 #include "lib/battle/CPlayerBattleCallback.h"
@@ -140,8 +156,83 @@ public:
 		return counts;
 	}
 
+	struct StageStack { CreatureID creature; int count; int aiValue; };
+	BattleSideArray<std::vector<StageStack>> stageStacks;
+
+	static CreatureID requireId(const std::string & category, const std::string & name)
+	{
+		const auto id = LIBRARY->identifiers()->getIdentifier(ModScope::scopeGame(), category, name);
+		if(!id)
+			throw std::runtime_error("unknown " + category + " " + name);
+		return CreatureID(*id);
+	}
+
+	/// Both heroes get the starting skills of one hero type from the game config
+	void applyStageHero(const std::string & name)
+	{
+		const auto * type = dynamic_cast<const CHero *>(LIBRARY->heroTypes()->getById(HeroTypeID(requireId("hero", name).getNum())));
+		if(!type)
+			throw std::runtime_error("hero " + name + " is not a plain hero type");
+		for(auto * hero : {attackerSideHero, defenderSideHero})
+		{
+			const auto & primary = type->getHeroClass()->primarySkillInitial;
+			for(size_t i = 0; i < primary.size(); ++i)
+				hero->setPrimarySkill(PrimarySkill(i), primary[i], ChangeValueMode::ABSOLUTE);
+			for(const auto & [skill, level] : type->secSkillsInit)
+				hero->setSecSkillLevel(skill, level, ChangeValueMode::ABSOLUTE);
+		}
+	}
+
+	/// Weekly growth of a fully built town (Castle doubles it, hordes add theirs, no Grail), one stack per creature level
+	void stageArmies(const std::string & stage)
+	{
+		const int levels = std::stoi(envOr("VCMI_DUEL_LEVELS", "7"));
+		const int weeks = std::stoi(envOr("VCMI_DUEL_WEEKS", "1"));
+		const bool upgraded = envOr("VCMI_DUEL_UPGRADED", "0") == "1";
+		for(auto side : {BattleSide::ATTACKER, BattleSide::DEFENDER})
+		{
+			const bool left = side == BattleSide::ATTACKER;
+			const std::string factionName = envOr(left ? "VCMI_DUEL_FACTION_L" : "VCMI_DUEL_FACTION_R", "core:castle");
+			const int bonusPercent = std::stoi(envOr(left ? "VCMI_DUEL_BONUS_L" : "VCMI_DUEL_BONUS_R", "0"));
+			const auto factionId = LIBRARY->identifiers()->getIdentifier(ModScope::scopeGame(), "faction", factionName);
+			if(!factionId)
+				throw std::runtime_error("unknown faction " + factionName);
+			const CTown * town = dynamic_cast<const CFaction &>(*FactionID(*factionId).toEntity(LIBRARY)).getTown();
+			if(!town || levels < 1 || levels > static_cast<int>(town->creatures.size()))
+				throw std::runtime_error("faction " + factionName + " has no town or too few levels");
+
+			std::string text;
+			int64_t total = 0;
+			for(int level = 0; level < levels; ++level)
+			{
+				const auto & tier = town->creatures.at(level);
+				if(upgraded && tier.size() < 2)
+					throw std::runtime_error("no upgraded creature on level " + std::to_string(level + 1));
+				const CreatureID id = upgraded ? tier.back() : tier.front();
+				const CCreature * creature = id.toCreature();
+				int weekly = creature->getGrowth() * 2;
+				for(const auto & [index, hordeLevel] : town->hordeLvl)
+					if(hordeLevel == level)
+						weekly += creature->getHorde();
+				const int count = static_cast<int>(std::lround(weekly * weeks * (100 + bonusPercent) / 100.0));
+				const int row = levels == 1 ? 5 : static_cast<int>(std::lround(level * 10.0 / (levels - 1)));
+				addStack(side, id, BattleHex(left ? 2 : 14, row), count);
+				stageStacks[side].push_back({id, count, creature->getAIValue()});
+				total += static_cast<int64_t>(count) * creature->getAIValue();
+				text += (text.empty() ? "" : ";") + creature->getJsonKey() + ":" + std::to_string(count) + ":" + std::to_string(creature->getAIValue());
+			}
+			std::cout << "DUEL_ARMY stage=" << stage << " side=" << (left ? "L" : "R") << " faction=" << factionName
+				<< " bonus=" << bonusPercent << " ai_total=" << total << " stacks=" << text << std::endl;
+		}
+	}
+
 	void armies()
 	{
+		if(const std::string stage = envOr("VCMI_DUEL_STAGE", ""); !stage.empty())
+		{
+			stageArmies(stage);
+			return;
+		}
 		// mirrored Castle armies, BattleHex(x, y) on the 17x11 field
 		struct Slot { const char * creature; int y; int count; };
 		const std::vector<Slot> army = {
@@ -173,6 +264,8 @@ TEST_F(AIDuelTest, WholeBattleBetweenTwoAIs)
 
 	startGame();
 	gameHandler->randomizer->setSeed(seed);
+	if(const std::string hero = envOr("VCMI_DUEL_HERO", ""); !hero.empty())
+		applyStageHero(hero);
 	startBattle();
 	battle()->stacks.clear(); // drop the fixture's token armies
 	armies();
@@ -402,6 +495,25 @@ TEST_F(AIDuelTest, WholeBattleBetweenTwoAIs)
 		const auto & sd = sides[side];
 		const char * tag = side == BattleSide::ATTACKER ? "L" : "R";
 		std::cout << " " << tag << "_avg_ms=" << (sd.decisions ? sd.totalMs / sd.decisions : 0) << " " << tag << "_max_ms=" << sd.maxMs;
+	}
+	// stage armies: aiValue of each army at the start and what is left of it (units not counted as casualties)
+	for(auto side : {BattleSide::ATTACKER, BattleSide::DEFENDER})
+	{
+		if(stageStacks[side].empty())
+			continue;
+		int64_t start = 0;
+		int64_t kept = 0;
+		for(const auto & stack : stageStacks[side])
+		{
+			int casualties = 0;
+			for(const auto & [id, dead] : result.casualties[side])
+				if(id == stack.creature)
+					casualties += dead;
+			start += static_cast<int64_t>(stack.count) * stack.aiValue;
+			kept += static_cast<int64_t>(std::max(0, stack.count - casualties)) * stack.aiValue;
+		}
+		const char * tag = side == BattleSide::ATTACKER ? "L" : "R";
+		std::cout << " " << tag << "_ai_start=" << start << " " << tag << "_ai_kept=" << kept;
 	}
 	std::cout << std::endl;
 	*out << "=== result: winner " << (result.winner == BattleSide::ATTACKER ? "L " + sides[BattleSide::ATTACKER].aiName : "R " + sides[BattleSide::DEFENDER].aiName)
