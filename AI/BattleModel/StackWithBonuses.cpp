@@ -12,33 +12,33 @@
 
 #include <vcmi/events/EventBus.h>
 
-#include "../../../lib/battle/BattleLayout.h"
-#include "../../../lib/battle/actions/AutomaticActions.h"
-#include "../../../lib/bonuses/BonusSelector.h"
-#include "../../../lib/bonuses/BonusParameters.h"
+#include "../../lib/battle/BattleLayout.h"
+#include "../../lib/battle/actions/AutomaticActions.h"
+#include "../../lib/bonuses/BonusSelector.h"
+#include "../../lib/bonuses/BonusParameters.h"
 
-#include "../../../lib/bonuses/BonusParameters.h"
-#include "../../../lib/battleScripts/IBattleEventScript.h"
-#include "../../../lib/scripting/ScriptService.h"
-#include "../../../lib/spells/AbilityCaster.h"
-#include "../../../lib/spells/CSpellHandler.h"
-#include "../../../lib/spells/ISpellMechanics.h"
-#include "../../../lib/spells/AbilityCaster.h"
-#include "../../../lib/bonuses/BonusParameters.h"
-#include "../../../lib/battle/CObstacleInstance.h"
-#include "../../../lib/entities/building/TownFortifications.h"
-#include "../../../lib/GameLibrary.h"
-#include "../../../lib/IGameSettings.h"
-#include "../../../lib/CStack.h"
-#include "../../../lib/gameState/InfoAboutArmy.h"
-#include "../../../lib/bonuses/Limiters.h"
-#include "../../../lib/mapObjects/CGHeroInstance.h"
-#include "../../../lib/gameState/GameStatePackVisitor.h"
-#include "../../../lib/networkPacks/PacksForClient.h"
-#include "../../../lib/networkPacks/PacksForClientBattle.h"
-#include "../../../lib/networkPacks/SetStackEffect.h"
+#include "../../lib/bonuses/BonusParameters.h"
+#include "../../lib/battleScripts/IBattleEventScript.h"
+#include "../../lib/scripting/ScriptService.h"
+#include "../../lib/spells/AbilityCaster.h"
+#include "../../lib/spells/CSpellHandler.h"
+#include "../../lib/spells/ISpellMechanics.h"
+#include "../../lib/spells/AbilityCaster.h"
+#include "../../lib/bonuses/BonusParameters.h"
+#include "../../lib/battle/CObstacleInstance.h"
+#include "../../lib/entities/building/TownFortifications.h"
+#include "../../lib/GameLibrary.h"
+#include "../../lib/IGameSettings.h"
+#include "../../lib/CStack.h"
+#include "../../lib/gameState/InfoAboutArmy.h"
+#include "../../lib/bonuses/Limiters.h"
+#include "../../lib/mapObjects/CGHeroInstance.h"
+#include "../../lib/gameState/GameStatePackVisitor.h"
+#include "../../lib/networkPacks/PacksForClient.h"
+#include "../../lib/networkPacks/PacksForClientBattle.h"
+#include "../../lib/networkPacks/SetStackEffect.h"
 
-namespace MCTSModel
+namespace BattleModel
 {
 
 void actualizeEffect(TBonusListPtr target, const Bonus & ef)
@@ -1819,4 +1819,4 @@ const Environment::GameCb * HypotheticBattle::HypotheticEnvironment::game() cons
 	return env->game();
 }
 
-} // namespace MCTSModel
+} // namespace BattleModel

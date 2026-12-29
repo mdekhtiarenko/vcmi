@@ -12,7 +12,7 @@
 #include "battle/CPlayerBattleCallback.h"
 #include "callback/CBattleCallback.h"
 
-namespace MCTSModel
+namespace BattleModel
 {
 
 class TacticsHandler {
@@ -77,4 +77,4 @@ private:
 	SpecialHexes getSpecialHexes() const;
 };
 
-} // namespace MCTSModel
+} // namespace BattleModel

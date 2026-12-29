@@ -64,7 +64,12 @@ option(ENABLE_NULLKILLER2_AI "Enable compilation of Nullkiller2AI library" ON)
 option(ENABLE_STUPID_AI "Enable compilation of StupidAI library" ON)
 option(ENABLE_BATTLE_AI "Enable compilation of BattleAI library" ON)
 option(ENABLE_MMAI "Enable compilation of MMAI AI library" ON)
+option(ENABLE_BATTLE_MODEL "Enable compilation of our own battle model (AI/BattleModel) and of BattleAIImprovedModel, which uses it" ON)
 option(ENABLE_MCTS_AI "Enable compilation of MCTSBattleAI library" ON)
+
+if(ENABLE_MCTS_AI AND NOT ENABLE_BATTLE_MODEL)
+	message(FATAL_ERROR "ENABLE_MCTS_AI requires ENABLE_BATTLE_MODEL: MCTSBattleAI plans on our own battle model")
+endif()
 
 # Compilation options
 
@@ -441,6 +446,9 @@ if(ENABLE_BATTLE_AI)
 endif()
 if(ENABLE_MMAI)
 	add_definitions(-DENABLE_MMAI)
+endif()
+if(ENABLE_BATTLE_MODEL)
+	add_definitions(-DENABLE_BATTLE_MODEL)
 endif()
 if(ENABLE_MCTS_AI)
 	add_definitions(-DENABLE_MCTS_AI)

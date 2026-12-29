@@ -9,11 +9,11 @@
  */
 #include "StdInc.h"
 #include "PotentialTargets.h"
-#include "../../../lib/CStack.h"//todo: remove
-#include "../../../lib/battle/actions/AutomaticActions.h"
-#include "../../../lib/mapObjects/CGTownInstance.h"
+#include "../../lib/CStack.h"//todo: remove
+#include "../../lib/battle/actions/AutomaticActions.h"
+#include "../../lib/mapObjects/CGTownInstance.h"
 
-namespace MCTSModel
+namespace BattleModel
 {
 
 PotentialTargets::PotentialTargets(
@@ -123,4 +123,4 @@ const AttackPossibility & PotentialTargets::bestAction() const
 	return possibleAttacks.front();
 }
 
-} // namespace MCTSModel
+} // namespace BattleModel

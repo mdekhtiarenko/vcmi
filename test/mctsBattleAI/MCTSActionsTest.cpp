@@ -14,8 +14,8 @@
 
 #ifdef ENABLE_MCTS_AI
 #include "AI/MCTSBattleAI/MCTSBattleAI.h"
-#include "AI/MCTSBattleAI/model/StackWithBonuses.h"
-#include "AI/MCTSBattleAI/model/AttackPossibility.h"
+#include "AI/BattleModel/StackWithBonuses.h"
+#include "AI/BattleModel/AttackPossibility.h"
 #include "lib/callback/AIFactory.h"
 #include "lib/callback/CBattleGameInterface.h"
 #include "lib/callback/CBattleCallback.h"
@@ -38,8 +38,8 @@
 namespace test
 {
 
-// the search runs on its own copy of the battle model (AI/MCTSBattleAI/model)
-using MCTSModel::DamageCache;
+// the search runs on our own battle model (AI/BattleModel)
+using BattleModel::DamageCache;
 
 namespace
 {
