@@ -82,7 +82,7 @@ public:
 	PlayerColor sideToPlayer(BattleSide side) const;
 	bool playerHasAccessToHeroInfo(const PlayerColor & player, const CGHeroInstance * h) const;
 	TownFortifications battleGetFortifications() const;
-	/// virtual for BattleProxy, which hides the hero object of a side its subject does not know, but not the hero itself
+	/// virtual for a battle view that hides the hero object of a side it does not know, but not the hero itself
 	virtual bool battleHasHero(BattleSide side) const;
 	int32_t battleCastSpells(BattleSide side) const; //how many spells has given side cast
 	/// Mana the hero has in this battle (a hypothetical battle may have spent some); for a hero not in the battle, its own mana
@@ -109,7 +109,7 @@ public:
 	///returns player that controls given stack; mind control included
 	PlayerColor battleGetOwner(const battle::Unit * unit) const;
 
-	///returns hero that controls given stack; nullptr if none or if this view does not know that side; mind control included
+	///returns hero that controls given stack; nullptr if none; mind control included
 	const CGHeroInstance * battleGetOwnerHero(const battle::Unit * unit) const;
 
 	///check that stacks are controlled by the same (sameOwner) or opposing (!sameOwner) player(s)
