@@ -628,31 +628,8 @@ const battle::Unit * BattleSpellMechanics::getRandomUnit(vstd::RNG & rng, const 
 void BattleSpellMechanics::castEval(ServerCallback * server, const Target & target)
 {
 	affectedUnits.clear();
+	//TODO: evaluate caster updates (mana usage etc.)
 	//TODO: evaluate random values
-
-	// the caster's side of a hero cast, as cast() does it: the hero pays the mana and the cast is counted
-	// for the round, so an evaluation that goes on after it does not let the hero cast again for free
-	// (the opponent's mana channelling goes in the BattleSpellCast, as cast() reports it to a view without that hero)
-	if(mode == Mode::HERO)
-	{
-		const auto * casterHero = dynamic_cast<const CGHeroInstance *>(caster);
-		// a hero, or a guess of a hero this view does not see (it pays like one)
-		const bool paysMana = casterHero || isGuessedHero(caster);
-		const int spellCost = paysMana ? heroSpellCost(battle(), owner, caster) : 0;
-		if(paysMana)
-			caster->spendMana(server, spellCost);
-
-		BattleSpellCast sc;
-		sc.battleID = battle()->getBattle()->getBattleID();
-		sc.side = casterSide;
-		sc.spellID = getSpellId();
-		sc.castByHero = true;
-		sc.activeCast = true;
-		sc.manaGained = manaChannelled(spellCost);
-		server->apply(sc);
-		if(const auto * receiver = sc.manaGained > 0 ? manaChannelReceiver() : nullptr)
-			receiver->spendMana(server, -sc.manaGained);
-	}
 
 	Target spellTarget = transformSpellTarget(target);
 

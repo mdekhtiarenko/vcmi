@@ -1567,6 +1567,80 @@ void HypotheticBattle::recordPack(CPackForClient & pack)
 	}
 }
 
+namespace
+{
+/// A caster in hero mode with no hero and no unit behind it: the model's guess of a hero it does not see
+bool isGuessedHero(const spells::Caster * caster)
+{
+	return !caster->getHeroCaster() && caster->getCasterUnitId() < 0;
+}
+}
+
+void HypotheticBattle::evaluateCast(spells::BattleCast & cast, const battle::Target & target)
+{
+	if(cast.getMode() == spells::Mode::HERO)
+	{
+		const auto * caster = cast.getCaster();
+		const auto * spell = cast.getSpell();
+		const BattleSide side = playerToSide(caster->getCasterOwner());
+		const auto * hero = dynamic_cast<const CGHeroInstance *>(caster);
+
+		// the mana the cast costs: a hero's as the engine counts it; a guess of a hidden hero pays the same sum
+		// at the school level it casts with
+		int32_t spellCost = 0;
+		if(hero)
+			spellCost = battleGetSpellCost(spell, hero);
+		else if(isGuessedHero(caster))
+		{
+			int32_t manaReduction = 0;
+			int32_t manaIncrease = 0;
+			for(const auto * unit : battleGetAllUnits())
+			{
+				if(unit->unitOwner() == caster->getCasterOwner())
+					vstd::amax(manaReduction, unit->valOfBonuses(BonusType::CHANGES_SPELL_COST_FOR_ALLY));
+				else
+					vstd::amax(manaIncrease, unit->valOfBonuses(BonusType::CHANGES_SPELL_COST_FOR_ENEMY));
+			}
+			spellCost = std::max(0, spell->getCost(caster->getSpellSchoolLevel(spell)) - manaReduction + manaIncrease);
+		}
+		if(hero || isGuessedHero(caster))
+			caster->spendMana(getServerCallback(), spellCost);
+
+		// the mana the opponent's familiars channel to their hero
+		const BattleSide opponent = otherSide(side);
+		int32_t manaGained = 0;
+		if(battleHasHero(opponent))
+		{
+			const PlayerColor opponentPlayer = sideToPlayer(opponent);
+			int32_t manaChannel = 0;
+			for(const auto * stack : battleGetAllStacks(true))
+			{
+				// a hypnotized familiar channels mana to the player controlling it
+				if(battleGetOwner(stack) == opponentPlayer && stack->alive())
+					vstd::amax(manaChannel, stack->valOfBonuses(BonusType::MANA_CHANNELING));
+			}
+			manaGained = (manaChannel * spellCost) / 100;
+		}
+
+		// the cast counts for the round; recordPack gives the channelled mana to an opponent hero this view does not see
+		BattleSpellCast sc;
+		sc.battleID = getBattle()->getBattleID();
+		sc.side = side;
+		sc.spellID = spell->getId();
+		sc.castByHero = true;
+		sc.activeCast = true;
+		sc.manaGained = manaGained;
+		getServerCallback()->apply(sc);
+
+		// and to an opponent hero it sees, as the engine does with SetMana
+		if(manaGained > 0 && battleDoWeKnowAbout(opponent))
+			if(const auto * receiver = battleGetFightingHero(opponent))
+				receiver->spendMana(getServerCallback(), -manaGained);
+	}
+
+	cast.castEval(getServerCallback(), target);
+}
+
 int3 HypotheticBattle::getLocation() const
 {
 	// TODO

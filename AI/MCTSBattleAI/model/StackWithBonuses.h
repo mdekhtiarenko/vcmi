@@ -24,6 +24,13 @@ class IBattleEventScript;
 class CStack;
 struct SpellCreatedObstacle;
 
+namespace spells
+{
+class BattleCast;
+class Caster;
+class Spell;
+}
+
 namespace MCTSModel
 {
 class HypotheticBattle;
@@ -150,6 +157,12 @@ public:
 	void recordPack(CPackForClient & pack);
 	/// mana a hero this view does not see pays for a cast in the model (a hero it sees pays with SetMana)
 	void spendHiddenHeroMana(BattleSide side, int32_t amount) { heroManaSpent[side] += amount; }
+
+	/// Evaluates a cast in the model. The engine's castEval plays only the spell's effects; for a hero's spell the
+	/// model also pays the mana, counts the cast for the round and gives the opponent the mana its familiars
+	/// channel, as a real cast does, so that an evaluation that goes on after it does not let the hero cast again
+	/// for free. Units' and obstacles' spells are evaluated as the engine does it.
+	void evaluateCast(spells::BattleCast & cast, const battle::Target & target);
 
 	const Environment * env;
 

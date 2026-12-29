@@ -1545,7 +1545,7 @@ std::vector<MCTSAction> CMCTSBattleAI::generateSpellActions(std::shared_ptr<Hypo
 			{
 				const auto innerCaster = sideCaster(*inner, casterSide, guess);
 				spells::BattleCast cast(inner.get(), innerCaster.get(), spells::Mode::HERO, s);
-				cast.castEval(inner->getServerCallback(), *target);
+				inner->evaluateCast(cast, *target);
 			}
 			catch(const std::exception &)
 			{
