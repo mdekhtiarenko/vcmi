@@ -85,10 +85,24 @@ public:
 	std::shared_ptr<CBattleGameInterface> ai;
 	CMCTSBattleAI * mcts = nullptr;
 
+	/// VCMI_MCTS_ACTIONS as it was before the test, put back afterwards so that later tests in the same run see it
+	std::optional<std::string> savedActions;
+
 	void SetUp() override
 	{
 		BattleTestFixture::SetUp();
+		if(const char * value = std::getenv("VCMI_MCTS_ACTIONS"))
+			savedActions = value;
 		setenv("VCMI_MCTS_ACTIONS", "all", 1);
+	}
+
+	void TearDown() override
+	{
+		if(savedActions)
+			setenv("VCMI_MCTS_ACTIONS", savedActions->c_str(), 1);
+		else
+			unsetenv("VCMI_MCTS_ACTIONS");
+		BattleTestFixture::TearDown();
 	}
 
 	/// The AI of the attacker, started on the battle as the game starts it, and the first round begun
