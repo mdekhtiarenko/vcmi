@@ -926,7 +926,7 @@ CMCTSBattleAI::Settings CMCTSBattleAI::Settings::fromEnvironment()
 	s.greedyRollouts = envOr("VCMI_MCTS_ROLLOUT", "greedy") != "random";
 	s.rolloutEpsilon = std::stod(envOr("VCMI_MCTS_ROLLOUT_EPS", "0.1"));
 	s.reuseTree = envOr("VCMI_MCTS_REUSE", "1") != "0";
-	s.exploration = std::stod(envOr("VCMI_MCTS_C", "1.4"));
+	s.exploration = std::stod(envOr("VCMI_MCTS_C", "0.1"));
 	const std::string rolloutSpells = envOr("VCMI_MCTS_ROLLOUT_SPELLS", "plan");
 	s.rolloutSpells = rolloutSpells == "0" ? Settings::RolloutSpells::OFF : rolloutSpells == "eval" ? Settings::RolloutSpells::EVAL : Settings::RolloutSpells::PLAN;
 	const std::string actionSet = envOr("VCMI_MCTS_ACTIONS", "all");
