@@ -25,7 +25,7 @@
  *   VCMI_MCTS_ROLLOUT  "greedy" (default): in a rollout every unit takes its most valuable attack, or moves towards
  *                     the nearest enemy it can't attack, or defends; "random": a random action of the reduced set
  *   VCMI_MCTS_ROLLOUT_EPS  with greedy rollouts, the share of unit turns that take a random action instead (default 0.1)
- *   VCMI_MCTS_C  the UCB1 exploration constant: how much a rarely tried action gains over a well tried one (default 1.4)
+ *   VCMI_MCTS_C  the UCB1 exploration constant: how much a rarely tried action gains over a well tried one (default 0.1)
  *   VCMI_MCTS_ROLLOUT_SPELLS  in a rollout, a hero that may cast in its unit's turn casts a spell first: "plan"
  *                     (default): the first spell that can be cast of its side's ranking by the quick estimate, made once
  *                     per decision (ours from its book, the enemy's from what it has cast), on the same target or, when
@@ -195,7 +195,7 @@ public:
 		int spellCandidates = 4;
 		bool greedyRollouts = true;
 		double rolloutEpsilon = 0.1;
-		double exploration = 1.4; // UCB1 constant C; rewards are 0..1
+		double exploration = 0.1; // UCB1 constant C; rewards are 0..1; 0.1 won most duels vs BattleAI
 		enum class RolloutSpells : uint8_t { OFF, PLAN, EVAL } rolloutSpells = RolloutSpells::PLAN;
 		bool reuseTree = true;
 		enum class ActionSet : uint8_t { REDUCED, UNITS, ALL } actionSet = ActionSet::ALL;
