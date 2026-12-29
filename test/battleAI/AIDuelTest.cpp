@@ -7,7 +7,7 @@
  *
  * Env vars:
  *   VCMI_DUEL_LEFT / VCMI_DUEL_RIGHT  - "BattleAI" (default left; the model of clean VCMI), "StupidAI" (default right),
- *                                       "MCTSBattleAI" or "BattleAIImprovedModel" (BattleAI on MCTSBattleAI's model)
+ *                                       "MCTSBattleAI" or "BattleAIImprovedModel" (BattleAI on our own battle model, AI/BattleModel)
  *   VCMI_DUEL_SEED                    - battle RNG seed (default 1337)
  *   VCMI_DUEL_LOG                     - file to write the log to (default: stdout)
  *   VCMI_DUEL_PREDICT_LOG             - file to append MCTS model-vs-server comparisons to (default: none)

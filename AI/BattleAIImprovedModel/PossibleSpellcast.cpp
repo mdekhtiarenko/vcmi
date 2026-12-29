@@ -11,7 +11,7 @@
 
 #include "PossibleSpellcast.h"
 
-namespace MCTSModel
+namespace BattleModel
 {
 
 PossibleSpellcast::PossibleSpellcast()
@@ -23,4 +23,4 @@ PossibleSpellcast::PossibleSpellcast()
 
 PossibleSpellcast::~PossibleSpellcast() = default;
 
-} // namespace MCTSModel
+} // namespace BattleModel

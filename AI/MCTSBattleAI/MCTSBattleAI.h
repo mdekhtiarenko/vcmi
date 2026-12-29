@@ -69,9 +69,9 @@ namespace battle
 class Unit;
 }
 
-/// The search's own model of the battle: a copy of BattleAI with our fixes of HypotheticBattle (AI/MCTSBattleAI/model).
+/// The search's model of the battle: our own battle model with our fixes of HypotheticBattle (AI/BattleModel).
 /// BattleAI keeps the model of clean VCMI, so that it stays a fixed opponent while this model changes
-namespace MCTSModel
+namespace BattleModel
 {
 class HypotheticBattle;
 class DamageCache;
@@ -178,8 +178,8 @@ struct MCTSPrediction
 class CMCTSBattleAI : public CBattleGameInterface
 {
 public:
-	using HypotheticBattle = MCTSModel::HypotheticBattle;
-	using DamageCache = MCTSModel::DamageCache;
+	using HypotheticBattle = BattleModel::HypotheticBattle;
+	using DamageCache = BattleModel::DamageCache;
 
 	struct Settings
 	{

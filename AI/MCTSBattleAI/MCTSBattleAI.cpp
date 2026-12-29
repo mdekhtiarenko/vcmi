@@ -8,9 +8,9 @@
 #include "StdInc.h"
 #include "MCTSBattleAI.h"
 
-#include "model/AttackPossibility.h"
-#include "model/PotentialTargets.h"
-#include "model/StackWithBonuses.h"
+#include "../BattleModel/AttackPossibility.h"
+#include "../BattleModel/PotentialTargets.h"
+#include "../BattleModel/StackWithBonuses.h"
 
 #include "../../lib/CStack.h"
 #include "../../lib/IGameSettings.h"
@@ -36,8 +36,8 @@
 #include <chrono>
 #include <fstream>
 
-// the search runs on its own copy of the battle model, see AI/MCTSBattleAI/model
-using namespace MCTSModel;
+// the search runs on our own battle model, see AI/BattleModel
+using namespace BattleModel;
 
 namespace
 {

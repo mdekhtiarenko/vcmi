@@ -8,16 +8,16 @@
  *
  */
 #pragma once
-#include "../../../lib/battle/ReachabilityInfo.h"
+#include "../../lib/battle/ReachabilityInfo.h"
 #include "PossibleSpellcast.h"
-#include "PotentialTargets.h"
+#include "../BattleModel/PotentialTargets.h"
 #include "BattleExchangeVariant.h"
 
 class CSpell;
 class CBattleCallback;
 class BattleAction;
 
-namespace MCTSModel
+namespace BattleModel
 {
 
 struct CachedAttack
@@ -97,4 +97,4 @@ public:
 		int simulationTurnsCount);
 };
 
-} // namespace MCTSModel
+} // namespace BattleModel

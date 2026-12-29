@@ -8,16 +8,16 @@
  *
  */
 #include "StdInc.h"
-#include "../../../lib/CStack.h"
-#include "../../../lib/battle/CBattleInfoCallback.h"
-#include "../../../lib/spells/Problem.h"
-#include "../../../lib/CRandomGenerator.h"
+#include "../../lib/CStack.h"
+#include "../../lib/battle/CBattleInfoCallback.h"
+#include "../../lib/spells/Problem.h"
+#include "../../lib/CRandomGenerator.h"
 #include "SpellTargetsEvaluator.h"
 #include <vcmi/spells/Spell.h>
 
 using namespace spells;
 
-namespace MCTSModel
+namespace BattleModel
 {
 
 std::vector<Target> SpellTargetEvaluator::getViableTargets(const Mechanics * spellMechanics)
@@ -248,4 +248,4 @@ void SpellTargetEvaluator::addIfCanBeCast(const spells::Mechanics * spellMechani
 		targets.push_back({des});
 }
 
-} // namespace MCTSModel
+} // namespace BattleModel

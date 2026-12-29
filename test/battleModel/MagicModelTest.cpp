@@ -1,7 +1,7 @@
 /*
  * MagicModelTest.cpp, part of VCMI engine (local experiment, not for upstream)
  *
- * Checks how the search model of the battle (MCTSBattleAI's own HypotheticBattle, AI/MCTSBattleAI/model)
+ * Checks how the search model of the battle (our own HypotheticBattle, AI/BattleModel)
  * handles hero spells, against the real server. Each case starts from the same position, the hero
  * casts one spell at one mastery, then every unit defends for a few rounds. The model plays the
  * same sequence first (HypotheticBattle reads through to the live battle, so the model has to run
@@ -27,7 +27,7 @@
 
 #ifdef ENABLE_MCTS_AI
 #include "AI/MCTSBattleAI/MCTSBattleAI.h"
-#include "AI/MCTSBattleAI/model/StackWithBonuses.h"
+#include "AI/BattleModel/StackWithBonuses.h"
 #include "lib/callback/AIFactory.h"
 #include "lib/callback/CBattleGameInterface.h"
 #include "lib/callback/CBattleCallback.h"
@@ -55,9 +55,9 @@
 namespace test
 {
 
-// the model under test is the search's own copy (AI/MCTSBattleAI/model); BattleAI keeps the model of clean VCMI
-using MCTSModel::HypotheticBattle;
-using MCTSModel::StackWithBonuses;
+// the model under test is our own battle model (AI/BattleModel); BattleAI keeps the model of clean VCMI
+using BattleModel::HypotheticBattle;
+using BattleModel::StackWithBonuses;
 
 namespace
 {

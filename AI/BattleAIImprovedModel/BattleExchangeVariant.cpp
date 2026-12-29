@@ -10,12 +10,12 @@
 #include "StdInc.h"
 #include "BattleExchangeVariant.h"
 #include "BattleEvaluator.h"
-#include "../../../lib/CStack.h"
-#include "../../../lib/GameLibrary.h"
+#include "../../lib/CStack.h"
+#include "../../lib/GameLibrary.h"
 
 #include <tbb/parallel_for.h>
 
-namespace MCTSModel
+namespace BattleModel
 {
 
 AttackerValue::AttackerValue()
@@ -1099,4 +1099,4 @@ bool BattleExchangeEvaluator::checkPositionBlocksOurStacks(const HypotheticBattl
 	return blockingScore > BLOCKING_THRESHOLD;
 }
 
-} // namespace MCTSModel
+} // namespace BattleModel

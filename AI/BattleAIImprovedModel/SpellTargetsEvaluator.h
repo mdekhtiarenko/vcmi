@@ -9,10 +9,10 @@
  */
 #pragma once
 
-#include "../../../lib/spells/BattleSpellMechanics.h"
+#include "../../lib/spells/BattleSpellMechanics.h"
 #include <vcmi/spells/Magic.h>
 
-namespace MCTSModel
+namespace BattleModel
 {
 
 class SpellTargetEvaluator
@@ -42,4 +42,4 @@ private:
 	static void addIfCanBeCast(const spells::Mechanics * spellMechanics, BattleHex hex, std::vector<spells::Target> & targets);
 };
 
-} // namespace MCTSModel
+} // namespace BattleModel

@@ -14,11 +14,11 @@
 #include <vcmi/Environment.h>
 #include <vcmi/ServerCallback.h>
 
-#include "../../../lib/bonuses/Bonus.h"
-#include "../../../lib/battle/BattleProxy.h"
-#include "../../../lib/battle/CUnitState.h"
-#include "../../../lib/battle/BattleAction.h"
-#include "../../../lib/battleScripts/BattleEventPayload.h"
+#include "../../lib/bonuses/Bonus.h"
+#include "../../lib/battle/BattleProxy.h"
+#include "../../lib/battle/CUnitState.h"
+#include "../../lib/battle/BattleAction.h"
+#include "../../lib/battleScripts/BattleEventPayload.h"
 
 class IBattleEventScript;
 class CStack;
@@ -31,7 +31,7 @@ class Caster;
 class Spell;
 }
 
-namespace MCTSModel
+namespace BattleModel
 {
 class HypotheticBattle;
 
@@ -394,4 +394,4 @@ private:
 	std::unique_ptr<HypotheticEnvironment> localEnvironment;
 };
 
-} // namespace MCTSModel
+} // namespace BattleModel
