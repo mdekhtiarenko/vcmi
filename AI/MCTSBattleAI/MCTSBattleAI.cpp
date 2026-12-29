@@ -154,6 +154,11 @@ public:
 	}
 	int32_t manaLimit() const override { return std::numeric_limits<int32_t>::max(); }
 	const CGHeroInstance * getHeroCaster() const override { return nullptr; }
+	/// the guess prices its spells itself: lib's battleGetSpellCost needs a hero object, which a player does not see
+	std::optional<int32_t> getOwnSpellCost(const spells::Spell * spell) const override
+	{
+		return battle ? battle->hiddenHeroSpellCost(spell, this) : 0;
+	}
 
 private:
 	PlayerColor owner;
