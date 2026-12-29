@@ -1567,13 +1567,18 @@ void HypotheticBattle::recordPack(CPackForClient & pack)
 	}
 }
 
-namespace
+int32_t HypotheticBattle::hiddenHeroSpellCost(const spells::Spell * spell, const spells::Caster * caster) const
 {
-/// A caster in hero mode with no hero and no unit behind it: the model's guess of a hero it does not see
-bool isGuessedHero(const spells::Caster * caster)
-{
-	return !caster->getHeroCaster() && caster->getCasterUnitId() < 0;
-}
+	int32_t manaReduction = 0;
+	int32_t manaIncrease = 0;
+	for(const auto * unit : battleGetAllUnits())
+	{
+		if(unit->unitOwner() == caster->getCasterOwner())
+			vstd::amax(manaReduction, unit->valOfBonuses(BonusType::CHANGES_SPELL_COST_FOR_ALLY));
+		else
+			vstd::amax(manaIncrease, unit->valOfBonuses(BonusType::CHANGES_SPELL_COST_FOR_ENEMY));
+	}
+	return std::max(0, spell->getCost(caster->getSpellSchoolLevel(spell)) - manaReduction + manaIncrease);
 }
 
 void HypotheticBattle::evaluateCast(spells::BattleCast & cast, const battle::Target & target)
@@ -1585,25 +1590,13 @@ void HypotheticBattle::evaluateCast(spells::BattleCast & cast, const battle::Tar
 		const BattleSide side = playerToSide(caster->getCasterOwner());
 		const auto * hero = dynamic_cast<const CGHeroInstance *>(caster);
 
-		// the mana the cast costs: a hero's as the engine counts it; a guess of a hidden hero pays the same sum
-		// at the school level it casts with
-		int32_t spellCost = 0;
-		if(hero)
-			spellCost = battleGetSpellCost(spell, hero);
-		else if(isGuessedHero(caster))
-		{
-			int32_t manaReduction = 0;
-			int32_t manaIncrease = 0;
-			for(const auto * unit : battleGetAllUnits())
-			{
-				if(unit->unitOwner() == caster->getCasterOwner())
-					vstd::amax(manaReduction, unit->valOfBonuses(BonusType::CHANGES_SPELL_COST_FOR_ALLY));
-				else
-					vstd::amax(manaIncrease, unit->valOfBonuses(BonusType::CHANGES_SPELL_COST_FOR_ENEMY));
-			}
-			spellCost = std::max(0, spell->getCost(caster->getSpellSchoolLevel(spell)) - manaReduction + manaIncrease);
-		}
-		if(hero || isGuessedHero(caster))
+		// the mana the cast costs: a hero's as the engine counts it; a guess of a hidden hero sets its own price
+		// (hiddenHeroSpellCost)
+		std::optional<int32_t> ownCost;
+		if(!hero)
+			ownCost = caster->getOwnSpellCost(spell);
+		const int32_t spellCost = hero ? battleGetSpellCost(spell, hero) : ownCost.value_or(0);
+		if(hero || ownCost)
 			caster->spendMana(getServerCallback(), spellCost);
 
 		// the mana the opponent's familiars channel to their hero

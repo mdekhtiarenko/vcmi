@@ -163,6 +163,9 @@ public:
 	/// channel, as a real cast does, so that an evaluation that goes on after it does not let the hero cast again
 	/// for free. Units' and obstacles' spells are evaluated as the engine does it.
 	void evaluateCast(spells::BattleCast & cast, const battle::Target & target);
+	/// Mana a hero spell costs a guess of a hero this view does not see: the spell's cost at the school level the
+	/// guess casts with, changed by the units that make spells cheaper for their side or dearer for the enemy
+	int32_t hiddenHeroSpellCost(const spells::Spell * spell, const spells::Caster * caster) const;
 
 	const Environment * env;
 

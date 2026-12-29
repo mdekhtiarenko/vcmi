@@ -176,35 +176,6 @@ void BattleSpellMechanics::applyEffects(ServerCallback * server, const Target & 
 	effects->forEachEffect(getEffectLevel(), callback);
 }
 
-namespace
-{
-/// A caster in hero mode with no hero and no unit behind it: an AI's guess of a hero its view of the battle does not
-/// see (CBattleInfoCallback::battleCanCastSpell lets such a caster cast only for that hidden side)
-bool isGuessedHero(const Caster * caster)
-{
-	return !caster->getHeroCaster() && caster->getCasterUnitId() < 0;
-}
-
-/// Mana a hero spell costs its caster: CBattleInfoCallback::battleGetSpellCost for a hero; for a guess of a hero the
-/// battle view does not see (an AI's model), the same sum with the school level the guess casts at
-int32_t heroSpellCost(const CBattleInfoCallback * battle, const Spell * spell, const Caster * caster)
-{
-	if(const auto * hero = dynamic_cast<const CGHeroInstance *>(caster))
-		return battle->battleGetSpellCost(spell, hero);
-
-	int32_t manaReduction = 0;
-	int32_t manaIncrease = 0;
-	for(const auto * unit : battle->battleGetAllUnits())
-	{
-		if(unit->unitOwner() == caster->getCasterOwner())
-			vstd::amax(manaReduction, unit->valOfBonuses(BonusType::CHANGES_SPELL_COST_FOR_ALLY));
-		else
-			vstd::amax(manaIncrease, unit->valOfBonuses(BonusType::CHANGES_SPELL_COST_FOR_ENEMY));
-	}
-	return std::max(0, spell->getCost(caster->getSpellSchoolLevel(spell)) - manaReduction + manaIncrease);
-}
-}
-
 bool BattleSpellMechanics::canBeCast(Problem & problem) const
 {
 	auto genProblem = battle()->battleCanCastSpell(caster, mode);
@@ -219,10 +190,13 @@ bool BattleSpellMechanics::canBeCast(Problem & problem) const
 	case Mode::HERO:
 		{
 			const auto * castingHero = dynamic_cast<const CGHeroInstance *>(caster); //todo: unify hero|creature spell cost
-			if(!castingHero && isGuessedHero(caster))
+			std::optional<int32_t> ownCost;
+			if(!castingHero)
+				ownCost = caster->getOwnSpellCost(owner);
+			if(ownCost)
 			{
-				// a guess of a hero this view does not see: its spellbook is hidden, its mana is not
-				if(battle()->getBattle()->getHeroMana(casterSide) < heroSpellCost(battle(), owner, caster))
+				// a caster that sets its own price (an AI's guess of a hidden hero) pays from its side's mana in this battle
+				if(battle()->getBattle()->getHeroMana(casterSide) < *ownCost)
 					genProblem = ESpellCastProblem::NOT_ENOUGH_MANA;
 			}
 			else if(!castingHero)
@@ -434,7 +408,11 @@ void BattleSpellMechanics::cast(ServerCallback * server, const Target & target)
 	//calculate spell cost
 	if(mode == Mode::HERO)
 	{
-		spellCost = heroSpellCost(battle(), owner, caster);
+		const auto * casterHero = dynamic_cast<const CGHeroInstance *>(caster);
+		std::optional<int32_t> ownCost;
+		if(!casterHero)
+			ownCost = caster->getOwnSpellCost(owner);
+		spellCost = ownCost ? *ownCost : battle()->battleGetSpellCost(owner, casterHero);
 		sc.manaGained = manaChannelled(spellCost);
 
 		if(sc.manaGained > 0)
