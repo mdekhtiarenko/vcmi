@@ -16,7 +16,7 @@
  *   VCMI_MAGIC_SPELLS   - comma separated spell identifiers to test (default: every hero combat spell)
  *   VCMI_MAGIC_ROUNDS   - rounds to play after the cast (default 3)
  *   VCMI_MAGIC_LEVELS   - masteries to test, e.g. "0,3" (default "0,1,2,3")
- *   VCMI_MAGIC_MODE     - "eval" (castEval, what BattleAI uses, default) or "cast" (full cast on the model)
+ *   VCMI_MAGIC_MODE     - "eval" (the model's evaluateCast, what BattleAI uses on it, default) or "cast" (full cast on the model)
  *   VCMI_DUEL_SEED      - battle RNG seed (default 1)
  *
  * License: GNU General Public License v2.0 or later
@@ -510,7 +510,7 @@ public:
 			if(fullCast)
 				cast.cast(hb->getServerCallback(), buildTarget(*hb, *targetSteps));
 			else
-				cast.castEval(hb->getServerCallback(), buildTarget(*hb, *targetSteps));
+				hb->evaluateCast(cast, buildTarget(*hb, *targetSteps));
 			modelSnaps.push_back(snapshot(*hb, knownIds));
 			// rounds are counted here from the turn queue, the same way on the model and on the server
 			int roundsPassed = 0;
@@ -927,7 +927,7 @@ TEST_F(MagicModelTest, ManaChannelledToEnemy)
 		if(fullCast)
 			cast.cast(hb->getServerCallback(), aim);
 		else
-			cast.castEval(hb->getServerCallback(), aim);
+			hb->evaluateCast(cast, aim);
 		modelGain[fullCast ? "cast" : "castEval"] = hb->getHeroMana(BattleSide::DEFENDER) - before;
 	}
 
@@ -982,7 +982,7 @@ TEST_F(MagicModelTest, SameSpellAtTwoMasteries)
 		if(fullCast)
 			cast.cast(hb->getServerCallback(), aim);
 		else
-			cast.castEval(hb->getServerCallback(), aim);
+			hb->evaluateCast(cast, aim);
 		modelAttack[fullCast ? "cast" : "castEval"] = hb->battleGetUnitByID(target->unitId())->getAttack(false);
 	}
 

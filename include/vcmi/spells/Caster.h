@@ -76,6 +76,10 @@ public:
 	
 	///used to identify actual hero caster
 	virtual const CGHeroInstance * getHeroCaster() const = 0;
+
+	/// Mana a hero spell costs when the caster sets the price itself, as an AI's guess of a hero its view of the
+	/// battle does not see. std::nullopt: the battle prices the spell for the caster's hero (battleGetSpellCost)
+	virtual std::optional<int32_t> getOwnSpellCost(const Spell * spell) const { return std::nullopt; }
 };
 
 }

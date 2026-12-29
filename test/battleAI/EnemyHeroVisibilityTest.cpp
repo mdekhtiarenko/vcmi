@@ -4,9 +4,9 @@
  * The battle AI may know about the enemy hero only what a player sees in the battle window: that there is a
  * hero, its primary skills, mana, morale and luck (InfoAboutHero at the INBATTLE level), and the units on the
  * field with their bonuses. The enemy hero's spellbook, artifacts and secondary skills are hidden there.
- * MCTSBattleAI plans on a HypotheticBattle built over its player battle callback; this test checks that neither
- * gives out the enemy hero object, or the army object of the enemy side (the same hero), from which the hidden
- * data could be read.
+ * MCTSBattleAI plans on a HypotheticBattle built over its player battle callback; this test checks that the model
+ * does not give out the enemy hero object, or the army object of the enemy side (the same hero), from which the
+ * hidden data could be read. The player battle callback itself stays as in clean VCMI, which other AIs rely on.
  *
  * License: GNU General Public License v2.0 or later
  */
@@ -101,7 +101,6 @@ TEST_F(EnemyHeroVisibilityTest, ModelHidesEnemyHero)
 {
 	ASSERT_NO_FATAL_FAILURE(setUpBattle());
 	const auto hb = mcts->modelBattle(BattleID(0));
-	const auto view = callback->getBattle(BattleID(0));
 	const battle::Unit * enemyInModel = hb->battleGetUnitByID(enemyUnit->unitId());
 	ASSERT_NE(enemyInModel, nullptr);
 
@@ -110,7 +109,6 @@ TEST_F(EnemyHeroVisibilityTest, ModelHidesEnemyHero)
 	EXPECT_EQ(hb->getSideArmy(BattleSide::DEFENDER), nullptr) << visibilityRule << "Leak: HypotheticBattle::getSideArmy.";
 	EXPECT_EQ(hb->getBattle()->getSideArmy(BattleSide::DEFENDER), nullptr) << visibilityRule << "Leak: HypotheticBattle::getBattle()->getSideArmy.";
 	EXPECT_EQ(hb->battleGetOwnerHero(enemyInModel), nullptr) << visibilityRule << "Leak: HypotheticBattle::battleGetOwnerHero for an enemy unit.";
-	EXPECT_EQ(view->battleGetOwnerHero(enemyUnit), nullptr) << visibilityRule << "Leak: CPlayerBattleCallback::battleGetOwnerHero for an enemy unit.";
 	EXPECT_ANY_THROW(hb->battleGetFightingHero(BattleSide::DEFENDER)) << visibilityRule << "Leak: HypotheticBattle::battleGetFightingHero.";
 	EXPECT_ANY_THROW(hb->battleGetArmyObject(BattleSide::DEFENDER)) << visibilityRule << "Leak: HypotheticBattle::battleGetArmyObject.";
 }
