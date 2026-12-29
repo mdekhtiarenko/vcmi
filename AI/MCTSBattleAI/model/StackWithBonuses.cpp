@@ -30,6 +30,7 @@
 #include "../../../lib/GameLibrary.h"
 #include "../../../lib/IGameSettings.h"
 #include "../../../lib/CStack.h"
+#include "../../../lib/gameState/InfoAboutArmy.h"
 #include "../../../lib/bonuses/Limiters.h"
 #include "../../../lib/mapObjects/CGHeroInstance.h"
 #include "../../../lib/gameState/GameStatePackVisitor.h"
@@ -1534,6 +1535,30 @@ int32_t HypotheticBattle::getCastSpells(BattleSide side) const
 int32_t HypotheticBattle::getHeroMana(BattleSide side) const
 {
 	return std::max(0, BattleProxy::getHeroMana(side) - vstd::find_or(heroManaSpent, side, 0));
+}
+
+const CArmedInstance * HypotheticBattle::getSideArmy(BattleSide side) const
+{
+	if(!battleDoWeKnowAbout(side))
+		return nullptr;
+	return BattleProxy::getSideArmy(side);
+}
+
+const CGHeroInstance * HypotheticBattle::getSideHero(BattleSide side) const
+{
+	if(!battleDoWeKnowAbout(side))
+		return nullptr;
+	return BattleProxy::getSideHero(side);
+}
+
+bool HypotheticBattle::battleHasHero(BattleSide side) const
+{
+	return subject->battleHasHero(side);
+}
+
+InfoAboutHero HypotheticBattle::battleGetHeroInfo(BattleSide side) const
+{
+	return subject->battleGetHeroInfo(side);
 }
 
 void HypotheticBattle::recordPack(CPackForClient & pack)

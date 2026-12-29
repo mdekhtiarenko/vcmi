@@ -217,7 +217,7 @@ std::optional<BattleAction> CBattleAI::considerFleeingOrSurrendering(const Battl
 	bs.canSurrender = cb->getBattle(battleID)->battleCanSurrender(playerID);
 	bs.ourSide = cb->getBattle(battleID)->battleGetMySide();
 	bs.ourHero = cb->getBattle(battleID)->battleGetMyHero();
-	bs.enemyHero = nullptr;
+	bs.enemyHero = nullptr; // a player does not see the enemy hero object, so the improved model does not take it either
 	int enemyCreatureCount = 0;
 
 	for(auto stack : cb->getBattle(battleID)->battleGetAllStacks(false))
@@ -230,7 +230,6 @@ std::optional<BattleAction> CBattleAI::considerFleeingOrSurrendering(const Battl
 			{
 				bs.enemyStacks.push_back(stack);
 				enemyCreatureCount += stack->getCount();
-				bs.enemyHero = cb->getBattle(battleID)->battleGetOwnerHero(stack);
 			}
 		}
 	}

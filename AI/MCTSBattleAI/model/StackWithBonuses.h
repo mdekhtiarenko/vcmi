@@ -223,6 +223,14 @@ public:
 	std::vector<SpellID> getUsedSpells(BattleSide side) const override;
 	int32_t getCastSpells(BattleSide side) const override;
 	int32_t getHeroMana(BattleSide side) const override;
+	/// nullptr for a side this view does not know: the army object of a hero's side is the hero, whose
+	/// spellbook, artifacts and secondary skills a player does not see
+	const CArmedInstance * getSideArmy(BattleSide side) const override;
+	/// nullptr for a side this view does not know
+	const CGHeroInstance * getSideHero(BattleSide side) const override;
+	/// what a player sees of a hero, read from the real battle, also for a side whose hero object is hidden
+	bool battleHasHero(BattleSide side) const override;
+	InfoAboutHero battleGetHeroInfo(BattleSide side) const override;
 	int32_t getRound() const override;
 	int32_t getEnchanterCounter(BattleSide side) const override;
 	int3 getLocation() const override;
