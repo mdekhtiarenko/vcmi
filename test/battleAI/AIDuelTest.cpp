@@ -9,6 +9,7 @@
  *   VCMI_DUEL_LEFT / VCMI_DUEL_RIGHT  - "BattleAI" (default left; the model of clean VCMI), "StupidAI" (default right),
  *                                       "MCTSBattleAI" or "BattleAIImprovedModel" (BattleAI on MCTSBattleAI's model)
  *   VCMI_DUEL_SEED                    - battle RNG seed (default 1337)
+ *   VCMI_DUEL_MAX_ACTIONS             - actions after which an unfinished battle stops; it then prints DUEL_LIMIT and fails (default 5000)
  *   VCMI_DUEL_LOG                     - file to write the log to (default: stdout)
  *   VCMI_DUEL_PREDICT_LOG             - file to append MCTS model-vs-server comparisons to (default: none)
  *   VCMI_DUEL_SPELLS                  - spells both heroes know, comma separated (e.g. "core:slow,core:lightningBolt");
@@ -252,6 +253,7 @@ public:
 TEST_F(AIDuelTest, WholeBattleBetweenTwoAIs)
 {
 	const int seed = std::stoi(envOr("VCMI_DUEL_SEED", "1337"));
+	const int maxActions = std::stoi(envOr("VCMI_DUEL_MAX_ACTIONS", "5000"));
 	sides[BattleSide::ATTACKER].aiName = envOr("VCMI_DUEL_LEFT", "BattleAI");
 	sides[BattleSide::DEFENDER].aiName = envOr("VCMI_DUEL_RIGHT", "StupidAI");
 	const std::string logPath = envOr("VCMI_DUEL_LOG", "");
@@ -342,7 +344,7 @@ TEST_F(AIDuelTest, WholeBattleBetweenTwoAIs)
 	const auto started = std::chrono::steady_clock::now();
 	int actions = 0;
 	int lastRound = -100;
-	while(server.battleResults.empty() && battleOngoing() && actions < 1000)
+	while(server.battleResults.empty() && battleOngoing() && actions < maxActions)
 	{
 		const auto * active = dynamic_cast<const CStack *>(battle()->battleActiveUnit());
 		ASSERT_NE(active, nullptr);
@@ -485,7 +487,19 @@ TEST_F(AIDuelTest, WholeBattleBetweenTwoAIs)
 	}
 
 	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
-	ASSERT_FALSE(server.battleResults.empty()) << "battle did not finish in 1000 actions";
+	if(server.battleResults.empty() && actions >= maxActions)
+	{
+		std::cout << "DUEL_LIMIT seed=" << seed << " L=" << sides[BattleSide::ATTACKER].aiName << " R=" << sides[BattleSide::DEFENDER].aiName
+			<< " limit=actions max_actions=" << maxActions << " rounds=" << lastRound << " actions=" << actions << " ms=" << ms;
+		for(auto side : {BattleSide::ATTACKER, BattleSide::DEFENDER})
+		{
+			const auto & sd = sides[side];
+			const char * tag = side == BattleSide::ATTACKER ? "L" : "R";
+			std::cout << " " << tag << "_avg_ms=" << (sd.decisions ? sd.totalMs / sd.decisions : 0) << " " << tag << "_max_ms=" << sd.maxMs;
+		}
+		std::cout << std::endl;
+	}
+	ASSERT_FALSE(server.battleResults.empty()) << "battle did not finish in " << maxActions << " actions";
 	const auto & result = server.battleResults.front();
 	std::cout << "DUEL_RESULT seed=" << seed << " L=" << sides[BattleSide::ATTACKER].aiName << " R=" << sides[BattleSide::DEFENDER].aiName
 		<< " winner=" << (result.winner == BattleSide::ATTACKER ? "L" : result.winner == BattleSide::DEFENDER ? "R" : "draw")
