@@ -10,7 +10,6 @@ test/battleAI/duel/run.sh --dry-run            # only count the battles
 test/battleAI/duel/run.sh --report-only        # rebuild report.md from saved results
 test/battleAI/duel/run.sh --retry-failed       # run again the battles that failed (timeout, rejected, crash)
 test/battleAI/duel/run.sh --unequal            # also the fights with +25% on one side (off for now)
-python3 -I test/battleAI/duel/test_run_stages.py  # checks of the runner with a fake vcmitest, no battles
 ```
 
 It needs Python 3.9 or newer, `vcmitest` (`cmake -DENABLE_TEST=ON`, `ninja vcmitest`) and the original game data installed for VCMI.
