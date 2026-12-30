@@ -44,11 +44,17 @@ RUNNER_ENV = {"VCMI_DUEL_STAGE", "VCMI_DUEL_LEVELS", "VCMI_DUEL_WEEKS", "VCMI_DU
 MCTS_MAX_MS_DEFAULT = "60000"
 
 
+def has_config(conf):
+    conf = Path(conf)
+    return (conf / "duel.json").is_file() and (conf / "stages").is_dir()
+
+
 def load_config(conf=HERE):
     """Reads duel.json and stages/<name>/stage.json from conf (by default next to this script)."""
     conf = Path(conf)
-    if not (conf / "duel.json").is_file() or not (conf / "stages").is_dir():
-        sys.exit(f"no duel configs in {conf}: it needs duel.json and stages/<name>/stage.json (pass --config DIR)")
+    if not has_config(conf):
+        sys.exit(f"no duel configs in {conf}: it needs duel.json and stages/<name>/stage.json; pass --config DIR "
+                 f"(the army setups of the coursework come in their own PR)")
     cfg = json.loads((conf / "duel.json").read_text())
     stages = {}
     for d in sorted((conf / "stages").iterdir()):
@@ -534,6 +540,13 @@ def short(f):
     return f.split(":")[-1]
 
 
+def timeouts_text(passport):
+    """--timeout of every run of the folder: it may differ between runs (a retry may wait longer)"""
+    ts = [passport["timeout"]] + [r["timeout"] for r in passport.get("runs", []) if "timeout" in r]
+    uniq = list(dict.fromkeys(ts))
+    return f"{uniq[0]} s" if len(uniq) == 1 else "per run " + ", ".join(f"{t} s" for t in uniq)
+
+
 def report(out_dir, cfg, stages, args):
     rows = read_rows(out_dir / "results.tsv")
     passport = read_passport(out_dir)
@@ -544,7 +557,7 @@ def report(out_dir, cfg, stages, args):
         g, b = passport["git"], passport["binary"]
         env = ", ".join(f"{k}={v}" for k, v in passport["env"].items()) or "none (defaults in the code)"
         L.append(f"Passport: commit {g['commit']}{' (dirty)' if g['dirty'] else ''}; vcmitest sha256 {b['sha256'][:12]}, "
-                 f"libraries {b['libs_sha256'][:12]} ({b['libs']}); --par {passport['par']}, --timeout {passport['timeout']} s, "
+                 f"libraries {b['libs_sha256'][:12]} ({b['libs']}); --par {passport['par']}, --timeout {timeouts_text(passport)}, "
                  f"--max-actions {passport.get('max_actions', '-')}; MCTS C {passport.get('mcts_c', '-')}, time cap {passport.get('mcts_max_ms', '-')} ms, "
                  f"seed: {passport.get('mcts_seed', '-')}; unequal fights {'on' if passport.get('unequal') else 'off'}; "
                  f"game config sha256 {((passport.get('game_config') or {}).get('sha256') or '-')[:12]}; VCMI variables: {env}.\n")
@@ -696,7 +709,13 @@ def main():
         sys.exit("run_stages.py needs Python 3.9 or newer")
     pre = argparse.ArgumentParser(add_help=False)
     pre.add_argument("--config", default=str(HERE))
-    cfg, stages = load_config(pre.parse_known_args()[0].config)
+    pre.add_argument("-h", "--help", action="store_true")
+    known = pre.parse_known_args()[0]
+    if known.help and not has_config(known.config):
+        # --help works without configs: the defaults that come from duel.json are shown as missing
+        cfg, stages = {"seeds": None, "ais": {"left": None, "right": None}}, {}
+    else:
+        cfg, stages = load_config(known.config)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", default=str(HERE), help="folder with duel.json and stages/<name>/stage.json (default %(default)s)")
     ap.add_argument("--stage", action="append", choices=list(stages), help="stage to run (repeatable, default all)")
@@ -758,7 +777,7 @@ def main():
     write_passport(out_dir, old_passport or passport, old_passport,
                    {"started": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "stages": list(chosen),
                     "seeds": args.seeds, "battles": len(jobs), "retry_failed": args.retry_failed, "git": passport["git"],
-                    "par": args.par, "mem_limit": args.mem_limit})
+                    "par": args.par, "mem_limit": args.mem_limit, "timeout": args.timeout})
     if not res_path.exists() or res_path.read_text().split("\n", 1)[0].split("\t") != FIELDS:
         write_rows(res_path, rows)
     known_armies = set()

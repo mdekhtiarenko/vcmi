@@ -291,8 +291,11 @@ class RunnerTest(unittest.TestCase):
         self.assertIn("90 battles to run (90 already in results", p.stdout)
         self.assertEqual(len(self.rows()), EARLY_BATTLES)
         # a longer --timeout only warns: a battle it stops is not a result but run again, so a retry may wait longer
-        p = self.run_stages("--seeds", "2", "--retry-failed", "--timeout", "6", env={"VCMI_MCTS_ITERS": "100"}, unequal=False)
+        p = self.run_stages("--seeds", "3", "--timeout", "6", env={"VCMI_MCTS_ITERS": "100"}, unequal=False)
         self.assertIn("warning: timeout differs from the passport", p.stdout)
+        runs = json.loads((self.out / "manifest.json").read_text())["runs"]
+        self.assertEqual([r["timeout"] for r in runs], [5, 5, 6])
+        self.assertIn("--timeout per run 5 s, 6 s", (self.out / "report.md").read_text())
 
     def test_mcts_seed_is_the_same_on_a_rerun_and_fixed_when_set(self):
         self.run_stages()
@@ -424,6 +427,15 @@ class RunnerTest(unittest.TestCase):
         self.run_stages(env={"VCMI_MCTS_STATS": str(stats)}, unequal=False)
         self.assertEqual({r["mcts_decisions"] for r in self.rows()}, {""})
         self.assertIn("**MCTS's time cap was not counted** in 90 battles", (self.out / "report.md").read_text())
+
+
+    def test_help_works_without_configs_and_a_run_says_what_is_missing(self):
+        p = subprocess.run([sys.executable, "-I", str(RUNNER), "--config", str(self.out / "none"), "--help"], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("--config", p.stdout)
+        p = subprocess.run([sys.executable, "-I", str(RUNNER), "--config", str(self.out / "none"), "--dry-run"], capture_output=True, text=True)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("no duel configs in", p.stderr)
 
 
 class MarginTest(unittest.TestCase):
