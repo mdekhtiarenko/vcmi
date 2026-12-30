@@ -11,6 +11,7 @@ manifest.json is the passport of the run: AIs, VCMI_* variables, git commit, has
 import argparse
 import concurrent.futures
 import datetime
+import fcntl
 import hashlib
 import json
 import math
@@ -25,16 +26,17 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 KEY = ("stage", "variant", "a", "b", "orient", "seed")
-FIELDS = list(KEY) + ["ai_l", "ai_r", "mcts_hash", "outcome", "winner", "winner_faction", "rounds", "actions", "ms",
-                      "l_avg_ms", "r_avg_ms", "l_max_ms", "r_max_ms", "l_start", "l_kept", "r_start", "r_kept", "rejected", "rc", "raw"]
-# outcome of a battle: win (either side), draw, unfinished (1000 actions), timeout (--timeout), rejected (the server
-# refused an action), crash (any other end without DUEL_RESULT)
-FINISHED = ("win", "draw")
-OUTCOMES = FINISHED + ("unfinished", "timeout", "rejected", "crash")
+FIELDS = list(KEY) + ["ai_l", "ai_r", "mcts_hash", "mcts_c", "mcts_seed", "outcome", "limit", "winner", "winner_faction", "rounds", "actions", "ms",
+                      "l_avg_ms", "r_avg_ms", "l_max_ms", "r_max_ms", "l_start", "l_kept", "r_start", "r_kept", "margin", "rejected", "rc", "raw"]
+# outcome of a battle: win (either side), draw, limit_draw (stopped by --max-actions or --timeout, column limit says which;
+# counted as a draw, listed apart and its log kept in limit_draws/ to look into), rejected (the server refused an action),
+# crash (any other end without DUEL_RESULT)
+FINISHED = ("win", "draw", "limit_draw")
+OUTCOMES = FINISHED + ("rejected", "crash")
 # variables the runner sets for every battle; the passport records the other VCMI_* variables
 RUNNER_ENV = {"VCMI_DUEL_STAGE", "VCMI_DUEL_LEVELS", "VCMI_DUEL_WEEKS", "VCMI_DUEL_UPGRADED", "VCMI_DUEL_HERO",
               "VCMI_DUEL_FACTION_L", "VCMI_DUEL_FACTION_R", "VCMI_DUEL_BONUS_L", "VCMI_DUEL_BONUS_R",
-              "VCMI_DUEL_LEFT", "VCMI_DUEL_RIGHT", "VCMI_DUEL_SEED"}
+              "VCMI_DUEL_LEFT", "VCMI_DUEL_RIGHT", "VCMI_DUEL_SEED", "VCMI_DUEL_MAX_ACTIONS"}
 
 
 def load_config():
@@ -105,18 +107,57 @@ def user_env():
     return {k: v for k, v in sorted(os.environ.items()) if k.startswith("VCMI_") and k not in RUNNER_ENV}
 
 
+# UCB1 exploration constant the runner gives MCTS when VCMI_MCTS_C is not set: the default of develop since PR #47; the runner
+# passes it itself, so a vcmitest built from an older branch (default 1.4) plays with it too
+MCTS_C_DEFAULT = "0.1"
+
+
+def mcts_c():
+    return user_env().get("VCMI_MCTS_C", MCTS_C_DEFAULT)
+
+
+def has_mcts(ai_left, ai_right):
+    return "MCTS" in ai_left.upper() or "MCTS" in ai_right.upper()
+
+
+def mcts_seed_mode():
+    """How MCTS gets its random seed: per battle from the battle's key, unless VCMI_MCTS_SEED is set for the whole run"""
+    fixed = user_env().get("VCMI_MCTS_SEED")
+    return f"fixed {fixed} (VCMI_MCTS_SEED)" if fixed else "per battle: sha256 of seed, stage, variant, pair and sides"
+
+
 def mcts_hash(ai_left, ai_right):
-    """Short hash of the VCMI_MCTS_* variables, '-' when neither AI is MCTS (unset variables mean the defaults in the code)"""
-    if "MCTS" not in ai_left.upper() and "MCTS" not in ai_right.upper():
+    """Short hash of the VCMI_MCTS_* variables and the seed mode, '-' when neither AI is MCTS (unset variables mean the
+    defaults in the code)"""
+    if not has_mcts(ai_left, ai_right):
         return "-"
     mcts = {k: v for k, v in user_env().items() if k.startswith("VCMI_MCTS_")}
+    mcts.setdefault("VCMI_MCTS_SEED", "per-battle")
+    mcts.setdefault("VCMI_MCTS_C", MCTS_C_DEFAULT)
     return hashlib.sha256(json.dumps(mcts, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def battle_mcts_seed(j):
+    """MCTS seed of one battle: VCMI_MCTS_SEED when set, else derived from the battle's key, so every battle has its own
+    randomness and replays the same; 1..2^32-1, as MCTS reads it as uint32"""
+    fixed = user_env().get("VCMI_MCTS_SEED")
+    if fixed:
+        return fixed
+    text = "|".join(str(j[k]) for k in ("seed", "stage", "variant", "a", "b", "orient"))
+    return str(int(hashlib.sha256(text.encode()).hexdigest()[:8], 16) or 1)
 
 
 def make_passport(cfg, stages, args):
     return {"ai_left": args.ai_left, "ai_right": args.ai_right, "env": user_env(), "git": git_info(), "binary": binary_info(args.bin),
-            "par": args.par, "timeout": args.timeout, "mem_limit": args.mem_limit, "hero": cfg["hero"], "factions": cfg["factions"],
+            "mcts_seed": mcts_seed_mode() if has_mcts(args.ai_left, args.ai_right) else "-",
+            "mcts_c": mcts_c() if has_mcts(args.ai_left, args.ai_right) else "-",
+            "par": args.par, "timeout": args.timeout, "max_actions": args.max_actions, "mem_limit": args.mem_limit, "hero": cfg["hero"], "factions": cfg["factions"],
             "stages": stages}
+
+
+# passport entries that only warn when they change: the binary and library hashes already catch any change of the battle code,
+# and the memory limit only decides whether a battle is killed (then it is a crash, not a result)
+SOFT = ("git", "mem_limit")
 
 
 def passport_diff(old, new):
@@ -144,13 +185,18 @@ def check_passport(out_dir, passport):
             sys.exit(f"{out_dir} has results but no manifest.json (written by an older runner), so it is unknown what they were run with. "
                      f"Use a new --out.")
         return None
+    def show(k):
+        if k.startswith("binary."):
+            return f"  {k}: {(old.get('binary') or {}).get(k[7:])} -> {passport['binary'][k[7:]]}"
+        return f"  {k}: {json.dumps(old.get(k), sort_keys=True)} -> {json.dumps(passport[k], sort_keys=True)}"
     diff = passport_diff(old, passport)
-    if diff:
-        lines = [f"  {k}: {json.dumps(old.get(k), sort_keys=True)} -> {json.dumps(passport[k], sort_keys=True)}" for k in diff
-                 if not k.startswith("binary.")]
-        lines += [f"  {k}: {(old.get('binary') or {}).get(k[7:])} -> {passport['binary'][k[7:]]}" for k in diff if k.startswith("binary.")]
+    hard = [k for k in diff if k not in SOFT]
+    if hard:
         sys.exit(f"{out_dir}/manifest.json was written for another configuration; not continuing there. Differences:\n"
-                 + "\n".join(lines) + "\nUse a new --out for this configuration.")
+                 + "\n".join(show(k) for k in hard) + "\nUse a new --out for this configuration.")
+    for k in diff:
+        print(f"warning: {k} differs from the passport, continuing (the binary hashes are the same; this run records its own):\n{show(k)}",
+              flush=True)
     return old
 
 
@@ -175,7 +221,12 @@ def run_job(j, cfg, args):
                VCMI_DUEL_UPGRADED="1" if j["st"]["upgraded"] else "0", VCMI_DUEL_HERO=cfg["hero"],
                VCMI_DUEL_FACTION_L=left, VCMI_DUEL_FACTION_R=right,
                VCMI_DUEL_BONUS_L=str(bonus_a if j["orient"] == 0 else 0), VCMI_DUEL_BONUS_R=str(0 if j["orient"] == 0 else bonus_a),
-               VCMI_DUEL_LEFT=args.ai_left, VCMI_DUEL_RIGHT=args.ai_right, VCMI_DUEL_SEED=str(j["seed"]))
+               VCMI_DUEL_LEFT=args.ai_left, VCMI_DUEL_RIGHT=args.ai_right, VCMI_DUEL_SEED=str(j["seed"]),
+               VCMI_DUEL_MAX_ACTIONS=str(args.max_actions))
+    mseed = battle_mcts_seed(j) if has_mcts(args.ai_left, args.ai_right) else "-"
+    mc = mcts_c() if mseed != "-" else "-"
+    if mseed != "-":
+        env.update(VCMI_MCTS_SEED=mseed, VCMI_MCTS_C=mc)
     cmd = [str(args.bin), "--gtest_filter=AIDuelTest.WholeBattleBetweenTwoAIs"]
     if args.mem_limit and shutil.which("systemd-run"):
         cmd = ["systemd-run", "--user", "--scope", "--quiet", "-p", f"MemoryMax={args.mem_limit}", "-p", "MemorySwapMax=0", "env"] + \
@@ -189,11 +240,20 @@ def run_job(j, cfg, args):
         out = "".join(x.decode(errors="replace") if isinstance(x, bytes) else x for x in (e.stdout, e.stderr) if x)
         rc, timed_out = 124, True
     res = None if timed_out else re.search(r"DUEL_RESULT .*", out)
+    limit = None if timed_out or res else re.search(r"DUEL_LIMIT .*", out)
     row = dict(stage=j["stage"], variant=j["variant"], a=j["a"], b=j["b"], orient=j["orient"], seed=j["seed"], rc=rc,
-               ai_l=args.ai_left, ai_r=args.ai_right, mcts_hash=args.mcts_hash,
+               ai_l=args.ai_left, ai_r=args.ai_right, mcts_hash=args.mcts_hash, mcts_c=mc, mcts_seed=mseed,
                rejected=len(re.findall(r"DUEL_REJECTED", out)), winner="", winner_faction="")
     if timed_out:
-        outcome = "timeout"
+        outcome = "limit_draw"
+        row.update(limit="timeout", winner="draw", ms=args.timeout * 1000)
+    elif limit:
+        # the battle reached --max-actions: a draw, marked
+        kv = dict(x.split("=", 1) for x in limit.group(0).split()[1:] if "=" in x)
+        outcome = "limit_draw"
+        row.update(limit="actions", winner="draw", rounds=kv.get("rounds", ""), actions=kv.get("actions", ""), ms=kv.get("ms", ""),
+                   l_avg_ms=kv.get("L_avg_ms", ""), r_avg_ms=kv.get("R_avg_ms", ""), l_max_ms=kv.get("L_max_ms", ""),
+                   r_max_ms=kv.get("R_max_ms", ""), raw=limit.group(0).strip())
     elif res:
         kv = dict(x.split("=", 1) for x in res.group(0).split()[1:] if "=" in x)
         w = kv.get("winner", "")
@@ -203,19 +263,26 @@ def run_job(j, cfg, args):
                    l_max_ms=kv.get("L_max_ms", ""), r_max_ms=kv.get("R_max_ms", ""), l_start=kv.get("L_ai_start", ""),
                    l_kept=kv.get("L_ai_kept", ""), r_start=kv.get("R_ai_start", ""), r_kept=kv.get("R_ai_kept", ""),
                    raw=res.group(0).strip())
-    elif "did not finish in 1000 actions" in out:
-        outcome = "unfinished"
+    elif m := re.search(r"did not finish in (\d+) actions", out):
+        # a vcmitest without DUEL_LIMIT
+        outcome = "limit_draw"
+        row.update(limit="actions", winner="draw", actions=m.group(1))
     elif row["rejected"]:
         outcome = "rejected"
     else:
         outcome = "crash"
     row["outcome"] = outcome
+    row["margin"] = signed_margin(dict.fromkeys(FIELDS, "") | {k: str(v) for k, v in row.items()})
     armies = re.findall(r"DUEL_ARMY .*", out)
-    bad = ""
-    if outcome not in FINISHED or rc != 0:
-        bad = (f"# outcome={outcome} rc={rc} timeout={args.timeout}s\n# "
+    log = ""
+    if outcome != "win" and outcome != "draw" or rc != 0:
+        log = (f"# outcome={outcome} limit={row.get('limit', '')} rc={rc} timeout={args.timeout}s max_actions={args.max_actions}\n# "
                + " ".join(f"{k}={v}" for k, v in env.items() if k.startswith("VCMI_")) + "\n" + out)
-    return row, armies, bad
+    return row, armies, log
+
+
+def log_name(j):
+    return "_".join(map(str, key(j))).replace(":", "-") + ".txt"
 
 
 # ---------- statistics ----------
@@ -243,6 +310,20 @@ def pct(k, n):
     return f"{100 * k / n:.1f}% [{100 * lo:.1f}; {100 * hi:.1f}]" if n else "-"
 
 
+def signed_margin(r):
+    """Signed margin from the left AI's side: a win gives +(left kept / left start), a loss -(right kept / right start),
+    a draw (a limit_draw too) 0; empty when the battle has no result or its army values are missing"""
+    if r["outcome"] in ("draw", "limit_draw"):
+        return "0"
+    if r["outcome"] != "win":
+        return ""
+    side = r["winner"].lower()
+    if side not in ("l", "r") or not r[f"{side}_start"] or not r[f"{side}_kept"] or int(r[f"{side}_start"]) == 0:
+        return ""
+    m = int(r[f"{side}_kept"]) / int(r[f"{side}_start"])
+    return f"{(m if side == 'l' else -m) + 0.0:.4f}"
+
+
 def legacy_outcome(r):
     """Rows written before the outcome column: what can be told from winner and rc"""
     if r["winner"] in ("L", "R"):
@@ -250,7 +331,8 @@ def legacy_outcome(r):
     if r["winner"] == "draw":
         return "draw"
     if r["rc"] == "124":
-        return "timeout"
+        r.update(limit="timeout", winner="draw")
+        return "limit_draw"
     if r["rejected"] not in ("", "0"):
         return "rejected"
     return "crash"
@@ -266,14 +348,30 @@ def read_rows(path):
     header = lines[0].split("\t")
     rows = {}
     for line in lines[1:]:
-        if not line:
-            continue
+        cells = line.split("\t")
+        if len(cells) != len(header):
+            continue  # an empty or cut line, e.g. the last one of a run that was killed: that battle runs again
         r = dict.fromkeys(FIELDS, "")
-        r.update(zip(header, line.split("\t")))
+        r.update(zip(header, cells))
         if not r["outcome"]:
             r["outcome"] = legacy_outcome(r)
+        elif r["outcome"] in ("unfinished", "timeout"):  # names of the first version of this runner
+            r.update(limit="actions" if r["outcome"] == "unfinished" else "timeout", outcome="limit_draw", winner="draw")
+        if not r["margin"]:
+            r["margin"] = signed_margin(r)
         rows[tuple(r[k] for k in KEY)] = r
     return list(rows.values())
+
+
+def append_line(path, line):
+    """Appends one line, starting a new line first if the file ends in a cut one"""
+    with path.open("a+b") as fh:
+        fh.seek(0, os.SEEK_END)
+        if fh.tell():
+            fh.seek(-1, os.SEEK_END)
+            if fh.read(1) != b"\n":
+                fh.write(b"\n")
+        fh.write((line + "\n").encode())
 
 
 def write_rows(path, rows):
@@ -326,6 +424,16 @@ def mean_ci(xs):
     return f"{100 * m:.1f}% ±{100 * h:.1f} (n={len(xs)})"
 
 
+def margin_ci(rows):
+    xs = [float(r["margin"]) for r in rows if r["margin"] != ""]
+    if not xs:
+        return "-"
+    m = sum(xs) / len(xs)
+    sd = math.sqrt(sum((x - m) ** 2 for x in xs) / (len(xs) - 1)) if len(xs) > 1 else 0
+    h = 1.96 * sd / math.sqrt(len(xs))
+    return f"{m:+.3f} [{m - h:+.3f}; {m + h:+.3f}] (n={len(xs)})"
+
+
 def short(f):
     return f.split(":")[-1]
 
@@ -340,10 +448,20 @@ def report(out_dir, cfg, stages, args):
         g, b = passport["git"], passport["binary"]
         env = ", ".join(f"{k}={v}" for k, v in passport["env"].items()) or "none (defaults in the code)"
         L.append(f"Passport: commit {g['commit']}{' (dirty)' if g['dirty'] else ''}; vcmitest sha256 {b['sha256'][:12]}, "
-                 f"libraries {b['libs_sha256'][:12]} ({b['libs']}); --par {passport['par']}, --timeout {passport['timeout']} s; "
-                 f"VCMI variables: {env}.\n")
+                 f"libraries {b['libs_sha256'][:12]} ({b['libs']}); --par {passport['par']}, --timeout {passport['timeout']} s, "
+                 f"--max-actions {passport.get('max_actions', '-')}; MCTS C {passport.get('mcts_c', '-')}, seed: {passport.get('mcts_seed', '-')}; VCMI variables: {env}.\n")
     else:
         L.append("Passport: none (results written by an older runner).\n")
+    lim = [r for r in rows if r["outcome"] == "limit_draw" and r["stage"] in stages]
+    if lim:
+        L.append(f"## Battles stopped by a limit\n\n{len(lim)} battles reached the action cap or the timeout. They count as draws in the "
+                 f"win rates below; their logs are in limit_draws/.\n")
+        L.append("| stage | variant | left | right | seed | AIs | limit | rounds | actions | log |\n|---|---|---|---|---|---|---|---|---|---|")
+        for r in lim:
+            left, right = (r["a"], r["b"]) if r["orient"] == "0" else (r["b"], r["a"])
+            L.append(f"| {r['stage']} | {r['variant']} | {short(left)} | {short(right)} | {r['seed']} | {r['ai_l'] or '?'} vs {r['ai_r'] or '?'} | "
+                     f"{r['limit']} | {r['rounds'] or '-'} | {r['actions'] or '-'} | {log_name(r)} |")
+        L.append("")
     for stage, st in stages.items():
         sr = [r for r in rows if r["stage"] == stage]
         if not sr:
@@ -358,6 +476,8 @@ def report(out_dir, cfg, stages, args):
         rw = sum(1 for r in eq if r["winner"] == "R")
         L.append(f"**Equal armies** ({len(eq)} battles, draws {sum(1 for r in eq if r['winner']=='draw')}): left side wins {pct(lw, lw + rw)}, "
                  f"p={binom_p(lw, lw + rw):.3g} against 50%.\n")
+        L.append(f"**Signed margin** of the left AI (a win +its kept share of aiValue, a loss -the enemy's kept share, a draw 0; "
+                 f"mean with 95% interval): equal armies {margin_ci(eq)}; unequal armies {margin_ci(un)}.\n")
         # per faction, mirrors excluded
         L.append("Win rate per faction, equal armies, mirrors excluded (95% Wilson interval, exact binomial p against 50%, "
                  f"significant after Bonferroni at p < {0.05 / len(cfg['factions']):.4f}):\n")
@@ -380,6 +500,12 @@ def report(out_dir, cfg, stages, args):
                 g = [r for r in eq if {r["a"], r["b"]} == {f, g2} and r["winner"] in ("L", "R")]
                 cells.append(f"{sum(1 for r in g if r['winner_faction'] == f)}/{len(g)}")
             L.append(f"| {short(f)} | " + " | ".join(cells) + " |")
+        L.append("")
+        L.append("Signed margin of the left AI per castle pair, equal armies, both sides of the pair and all seeds (mean, 95% interval):\n")
+        L.append("| pair | signed margin |\n|---|---|")
+        for i, f in enumerate(fs):
+            for g2 in fs[i:]:
+                L.append(f"| {short(f)} - {short(g2)} | {margin_ci([r for r in eq if {r['a'], r['b']} == {f, g2}])} |")
         L.append("")
         # unequal
         bonus_rows = [r for r in un if r["winner"] in ("L", "R")]
@@ -412,7 +538,8 @@ def report(out_dir, cfg, stages, args):
         L.append(f"- equal armies: {mean_ci(won_eq)}")
         L.append(f"- armies with bonus, bonus side won: {mean_ci(kept_share(un_with))}")
         L.append(f"- armies with bonus, the other side won: {mean_ci(kept_share(un_without))}")
-        L.append(f"- battle length, equal: mean {sum(int(r['rounds']) for r in eq) / max(1, len(eq)):.1f} rounds\n")
+        lengths = [int(r["rounds"]) for r in eq if r["outcome"] != "limit_draw" and r["rounds"]]
+        L.append(f"- battle length, equal, without limit draws: mean {sum(lengths) / max(1, len(lengths)):.1f} rounds\n")
     # compositions
     arm = out_dir / "armies.tsv"
     if arm.exists():
@@ -420,6 +547,8 @@ def report(out_dir, cfg, stages, args):
                  "Total aiValue in the last columns; +% variant has every stack multiplied.\n")
         seen = {}
         for line in arm.read_text().splitlines():
+            if len(line.split("\t")) != 5:
+                continue
             stage, faction, bonus, total, stacks = line.split("\t")
             seen.setdefault((stage, faction), {})[bonus] = (total, stacks)
         for stage in stages:
@@ -445,6 +574,8 @@ def report(out_dir, cfg, stages, args):
 
 
 def main():
+    if sys.version_info < (3, 9):
+        sys.exit("run_stages.py needs Python 3.9 or newer")
     cfg, stages = load_config()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--stage", action="append", choices=list(stages), help="stage to run (repeatable, default all)")
@@ -455,11 +586,13 @@ def main():
     ap.add_argument("--ai-right", default=cfg["ais"]["right"])
     ap.add_argument("--out", default=str(HERE / "results"), help="result directory (default %(default)s)")
     ap.add_argument("--mem-limit", default=None, help="MemoryMax for every battle via systemd-run, e.g. 1G")
-    ap.add_argument("--timeout", type=int, default=600, help="seconds per battle")
+    ap.add_argument("--timeout", type=int, default=1800, help="seconds per battle; a battle stopped by it counts as a marked draw")
+    ap.add_argument("--max-actions", type=int, default=5000,
+                    help="actions per battle (VCMI_DUEL_MAX_ACTIONS); a battle that reaches it counts as a marked draw")
     ap.add_argument("--dry-run", action="store_true", help="only count the battles")
     ap.add_argument("--report-only", action="store_true", help="rebuild report.md from the saved results")
     ap.add_argument("--retry-failed", action="store_true",
-                    help="run again the battles that did not finish (unfinished, timeout, rejected, crash); by default they are kept as they are")
+                    help="run again the battles that failed (rejected, crash); by default they are kept as they are")
     args = ap.parse_args()
 
     if args.bin is None:
@@ -476,6 +609,12 @@ def main():
         print(report(out_dir, cfg, chosen, args))
         return
 
+    # one run per folder at a time: two runs would play the same battles and write them twice
+    lock_fh = open(out_dir / ".lock", "w")
+    try:
+        fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit(f"another run is using {out_dir} (it holds {out_dir}/.lock); wait for it or use another --out")
     args.mcts_hash = mcts_hash(args.ai_left, args.ai_right)
     passport = make_passport(cfg, stages, args)
     old_passport = check_passport(out_dir, passport)
@@ -484,51 +623,47 @@ def main():
     wanted = job_list(cfg, chosen, args.seeds)
     wanted_keys = {key(j) for j in wanted}
     failed = [r for r in rows if r["outcome"] not in FINISHED and tuple(r[k] for k in KEY) in wanted_keys]
-    if args.retry_failed:
-        # drop the failed rows of the battles run again, so every battle keeps one row
-        rows = [r for r in rows if r["outcome"] in FINISHED or tuple(r[k] for k in KEY) not in wanted_keys]
-    done = {tuple(r[k] for k in KEY) for r in rows}
+    # with --retry-failed the failed rows stay until their battles are played again: the new row comes later and wins
+    done = {tuple(r[k] for k in KEY) for r in rows if r["outcome"] in FINISHED or not args.retry_failed}
     jobs = [j for j in wanted if key(j) not in done]
     kept_failed = 0 if args.retry_failed else len(failed)
-    print(f"{len(jobs)} battles to run ({len(done & wanted_keys)} already in results, {kept_failed} of them did not finish"
+    print(f"{len(jobs)} battles to run ({len(done & wanted_keys)} already in results, {kept_failed} of them failed"
           f"{' and are kept: --retry-failed runs them again' if kept_failed else ''}), {args.par} in parallel, "
           f"{args.ai_left} vs {args.ai_right}", flush=True)
     if args.dry_run or not jobs:
         return
-    write_passport(out_dir, passport, old_passport,
+    write_passport(out_dir, old_passport or passport, old_passport,
                    {"started": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "stages": list(chosen),
-                    "seeds": args.seeds, "battles": len(jobs), "retry_failed": args.retry_failed})
-    if args.retry_failed or not res_path.exists() or res_path.read_text().split("\n", 1)[0].split("\t") != FIELDS:
+                    "seeds": args.seeds, "battles": len(jobs), "retry_failed": args.retry_failed, "git": passport["git"],
+                    "par": args.par, "mem_limit": args.mem_limit})
+    if not res_path.exists() or res_path.read_text().split("\n", 1)[0].split("\t") != FIELDS:
         write_rows(res_path, rows)
     known_armies = set()
     if (out_dir / "armies.tsv").exists():
         known_armies = set((out_dir / "armies.tsv").read_text().splitlines())
     (out_dir / "failures").mkdir(exist_ok=True)
+    (out_dir / "limit_draws").mkdir(exist_ok=True)
     started = time.time()
     count = 0
 
     def work(j):
-        row, armies, bad = run_job(j, cfg, args)
-        return j, row, armies, bad
+        return (j,) + run_job(j, cfg, args)
 
     pool = concurrent.futures.ThreadPoolExecutor(args.par)
     futures = [pool.submit(work, j) for j in jobs]
     try:
         # results are written as each battle ends, so a slow battle does not hold back the ones after it
         for fut in concurrent.futures.as_completed(futures):
-            j, row, armies, bad = fut.result()
-            with res_path.open("a") as fh:
-                fh.write("\t".join(tsv(row.get(k, "")) for k in FIELDS) + "\n")
-            with (out_dir / "armies.tsv").open("a") as fh:
-                for a in armies:
-                    kv = dict(x.split("=", 1) for x in a.split()[1:])
-                    line = "\t".join([j["stage"], kv["faction"], kv["bonus"], kv["ai_total"], kv["stacks"]])
-                    if line not in known_armies:
-                        known_armies.add(line)
-                        fh.write(line + "\n")
-            if bad:
-                name = "_".join(map(str, key(j))).replace(":", "-")
-                (out_dir / "failures" / f"{name}.txt").write_text(bad)
+            j, row, armies, log = fut.result()
+            append_line(res_path, "\t".join(tsv(row.get(k, "")) for k in FIELDS))
+            for a in armies:
+                kv = dict(x.split("=", 1) for x in a.split()[1:])
+                line = "\t".join([j["stage"], kv["faction"], kv["bonus"], kv["ai_total"], kv["stacks"]])
+                if line not in known_armies:
+                    known_armies.add(line)
+                    append_line(out_dir / "armies.tsv", line)
+            if log:
+                (out_dir / ("limit_draws" if row["outcome"] == "limit_draw" else "failures") / log_name(j)).write_text(log)
             count += 1
             if count % 100 == 0 or count == len(jobs):
                 print(f"  {count}/{len(jobs)} done, {time.time() - started:.0f} s", flush=True)
@@ -536,6 +671,8 @@ def main():
         pool.shutdown(wait=False, cancel_futures=True)
         sys.exit(f"interrupted after {count} battles; run the same command to continue")
     pool.shutdown()
+    # one well-formed row per battle again (a retried battle's old row, a cut line of a killed run)
+    write_rows(res_path, read_rows(res_path))
     print(report(out_dir, cfg, chosen, args))
     print(f"\nresults: {out_dir}/results.tsv, report: {out_dir}/report.md")
 
