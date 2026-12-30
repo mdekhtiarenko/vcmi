@@ -3,5 +3,5 @@
 	"factions": ["core:castle", "core:rampart", "core:tower", "core:inferno", "core:necropolis", "core:dungeon", "core:stronghold", "core:fortress", "core:conflux"],
 	"hero": "core:lordHaart",
 	"ais": { "left": "BattleAI", "right": "BattleAI" },
-	"seeds": 10
+	"seeds": 3
 }
