@@ -4,8 +4,10 @@
     python3 -I test/battleAI/duel/test_run_stages.py
 
 The fake battle's end is chosen by FAKE_DUEL_RULES (JSON: "<left faction> <right faction> <bonus L> <seed>" -> win_l, win_r,
-draw, unfinished (stopped by the action cap), unfinished_old (a vcmitest without DUEL_LIMIT), timeout, rejected, crash, slow);
-everything else is a win of the left side.
+draw, unfinished (stopped by the action cap), unfinished_old (a vcmitest without DUEL_LIMIT stopped at the cap), old_other_cap
+(such a vcmitest with another cap), no_result (ended without a result before the cap), timeout, result_then_hang, rejected, crash,
+slow, capped (MCTS hit its time cap in one decision)); everything else is a win of the left side. With VCMI_MCTS_STATS set it
+writes four MCTS decision lines there, as MCTSBattleAI does.
 """
 import csv
 import importlib.util
@@ -28,6 +30,10 @@ import json, os, sys, time
 e = os.environ
 rule = json.loads(e.get("FAKE_DUEL_RULES", "{}")).get(
     f"{e['VCMI_DUEL_FACTION_L']} {e['VCMI_DUEL_FACTION_R']} {e['VCMI_DUEL_BONUS_L']} {e['VCMI_DUEL_SEED']}", "win_l")
+if e.get("VCMI_MCTS_STATS"):
+    with open(e["VCMI_MCTS_STATS"], "a") as fh:
+        for k in range(4):
+            fh.write(f"duelseed={e['VCMI_DUEL_SEED']} round=1 unit={k} iters=100 timeout={1 if rule == 'capped' and k == 0 else 0}\n")
 for side in ("L", "R"):
     f = e["VCMI_DUEL_FACTION_" + side]
     print(f"DUEL_ARMY stage={e['VCMI_DUEL_STAGE']} side={side} faction={f} bonus={e['VCMI_DUEL_BONUS_' + side]} ai_total=1000 "
@@ -46,7 +52,14 @@ if rule == "unfinished":
     print(f"AIDuelTest.cpp:486: Failure\nbattle did not finish in {m} actions")
     sys.exit(1)
 if rule == "unfinished_old":
+    print(f"AIDuelTest.cpp:486: Failure\nbattle did not finish in {e['VCMI_DUEL_MAX_ACTIONS']} actions")
+    sys.exit(1)
+if rule == "old_other_cap":
     print("AIDuelTest.cpp:486: Failure\nbattle did not finish in 1000 actions")
+    sys.exit(1)
+if rule == "no_result":
+    print(f"DUEL_NO_RESULT seed={e['VCMI_DUEL_SEED']} actions=40 rounds=4 ms=90")
+    print("AIDuelTest.cpp:496: Failure\nbattle ended without a result after 40 actions")
     sys.exit(1)
 if rule == "rejected":
     print(f"DUEL_REJECTED seed={e['VCMI_DUEL_SEED']} ai={e['VCMI_DUEL_LEFT']} action=bad")
@@ -54,7 +67,9 @@ if rule == "rejected":
 w = {"win_r": "R", "draw": "draw"}.get(rule, "L")
 lk, rk = {"L": (600, 0), "R": (0, 300)}.get(w, (200, 200))
 print(f"DUEL_RESULT seed={e['VCMI_DUEL_SEED']} L={e['VCMI_DUEL_LEFT']} R={e['VCMI_DUEL_RIGHT']} winner={w} rounds=3 actions=20 ms=50 "
-      f"L_avg_ms=12.5 L_max_ms=40 R_avg_ms=3.25 R_max_ms=9 L_ai_start=1000 L_ai_kept={lk} R_ai_start=1000 R_ai_kept={rk}")
+      f"L_avg_ms=12.5 L_max_ms=40 R_avg_ms=3.25 R_max_ms=9 L_ai_start=1000 L_ai_kept={lk} R_ai_start=1000 R_ai_kept={rk}", flush=True)
+if rule == "result_then_hang":
+    time.sleep(30)
 '''
 
 EARLY_BATTLES = 45 * 2 * 2  # pairs with mirrors x orientations x variants
@@ -76,18 +91,21 @@ class RunnerTest(unittest.TestCase):
         self.bin.write_text(FAKE_VCMITEST)
         self.bin.chmod(self.bin.stat().st_mode | stat.S_IXUSR)
         (root / "bin" / "AI" / "libMCTSBattleAI.so").write_text("fake library")
+        (root / "config").mkdir()
+        (root / "config" / "creatures.json").write_text("{}")
         self.out = root / "out"
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("VCMI_")}
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def cmd(self, *extra):
+    def cmd(self, *extra, unequal=True):
         return [sys.executable, "-I", str(RUNNER), "--bin", str(self.bin), "--out", str(self.out), "--stage", "early", "--seeds", "1",
-                "--par", "8", "--timeout", "5", "--max-actions", "3000", "--ai-left", "MCTSBattleAI", "--ai-right", "BattleAI", *extra]
+                "--par", "8", "--timeout", "5", "--max-actions", "3000", "--ai-left", "MCTSBattleAI", "--ai-right", "BattleAI",
+                *(["--unequal"] if unequal else []), *extra]
 
-    def run_stages(self, *extra, env=None, check=True):
-        p = subprocess.run(self.cmd(*extra), env=dict(self.env, **(env or {})), capture_output=True, text=True)
+    def run_stages(self, *extra, env=None, check=True, unequal=True):
+        p = subprocess.run(self.cmd(*extra, unequal=unequal), env=dict(self.env, **(env or {})), capture_output=True, text=True)
         if check:
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         return p
@@ -107,28 +125,39 @@ class RunnerTest(unittest.TestCase):
     RULES = {"core:tower core:castle 0 1": "timeout", "core:inferno core:castle 0 1": "unfinished",
              "core:necropolis core:castle 0 1": "unfinished_old",
              "core:dungeon core:castle 0 1": "crash", "core:stronghold core:castle 0 1": "rejected",
-             "core:fortress core:castle 0 1": "draw", "core:conflux core:castle 0 1": "win_r"}
+             "core:fortress core:castle 0 1": "draw", "core:conflux core:castle 0 1": "win_r",
+             "core:tower core:rampart 0 1": "no_result", "core:inferno core:rampart 0 1": "old_other_cap",
+             "core:necropolis core:rampart 0 1": "result_then_hang", "core:dungeon core:rampart 0 1": "capped"}
 
     def test_outcomes_rows_and_passport(self):
         self.run_stages(env={"FAKE_DUEL_RULES": json.dumps(self.RULES), "VCMI_MCTS_ITERS": "300"})
         rows = self.rows()
         self.assertEqual(len(rows), EARLY_BATTLES)
         self.assertEqual(len({tuple(r[k] for k in ("stage", "variant", "a", "b", "orient", "seed")) for r in rows}), EARLY_BATTLES)
-        want = {"core:tower": ("limit_draw", "timeout"), "core:inferno": ("limit_draw", "actions"),
-                "core:necropolis": ("limit_draw", "actions"), "core:dungeon": ("crash", ""),
-                "core:stronghold": ("rejected", ""), "core:fortress": ("draw", ""), "core:conflux": ("win", "")}
-        for faction, outcome in want.items():
-            r = self.row(faction, "core:castle")
-            self.assertEqual((r["outcome"], r["limit"]), outcome, faction)
+        want = {("core:tower", "core:castle"): ("timeout", ""), ("core:inferno", "core:castle"): ("limit_draw", "actions"),
+                ("core:necropolis", "core:castle"): ("limit_draw", "actions_unconfirmed"), ("core:dungeon", "core:castle"): ("crash", ""),
+                ("core:stronghold", "core:castle"): ("rejected", ""), ("core:fortress", "core:castle"): ("draw", ""),
+                ("core:conflux", "core:castle"): ("win", ""), ("core:tower", "core:rampart"): ("crash", ""),
+                ("core:inferno", "core:rampart"): ("crash", ""), ("core:necropolis", "core:rampart"): ("win", ""),
+                ("core:dungeon", "core:rampart"): ("win", "")}
+        for (fl, fr), outcome in want.items():
+            r = self.row(fl, fr)
+            self.assertEqual((r["outcome"], r["limit"]), outcome, (fl, fr))
+        # a result printed before the timeout counts; the time cap MCTS hit is counted
+        self.assertEqual(self.row("core:necropolis", "core:rampart")["rc"], "124")
+        self.assertEqual((self.row("core:dungeon", "core:rampart")["mcts_decisions"], self.row("core:dungeon", "core:rampart")["mcts_capped"]),
+                         ("4", "1"))
+        self.assertEqual(self.row("core:castle", "core:rampart")["mcts_capped"], "0")
         self.assertEqual(self.row("core:conflux", "core:castle")["winner"], "R")
         # a battle stopped by the action cap is a draw, with what DUEL_LIMIT printed
         r = self.row("core:inferno", "core:castle")
         self.assertEqual((r["winner"], r["rounds"], r["actions"], r["l_avg_ms"], r["margin"]), ("draw", "90", "3000", "10", "0"))
         self.assertTrue(r["raw"].startswith("DUEL_LIMIT "), r["raw"])
-        self.assertEqual(self.row("core:necropolis", "core:castle")["actions"], "1000")
-        self.assertEqual(self.row("core:tower", "core:castle")["winner"], "draw")
+        self.assertEqual(self.row("core:necropolis", "core:castle")["actions"], "3000")
+        self.assertEqual((self.row("core:tower", "core:castle")["winner"], self.row("core:tower", "core:castle")["margin"]), ("", ""))
         # signed margin from the left AI's side: +kept share on a win, -enemy's kept share on a loss, 0 on a draw, none on a failure
         self.assertEqual(self.row("core:castle", "core:rampart")["margin"], "0.6000")
+        self.assertEqual(self.row("core:castle", "core:rampart")["margin_ai"], "MCTSBattleAI")
         self.assertEqual(self.row("core:conflux", "core:castle")["margin"], "-0.3000")
         self.assertEqual(self.row("core:fortress", "core:castle")["margin"], "0")
         self.assertEqual(self.row("core:dungeon", "core:castle")["margin"], "")
@@ -139,6 +168,7 @@ class RunnerTest(unittest.TestCase):
         r = self.row("core:inferno", "core:castle")
         self.assertEqual(r["mcts_c"], "0.1")
         self.assertIn("VCMI_MCTS_C=0.1", (self.out / "limit_draws" / "early_equal_core-castle_core-inferno_1_1.txt").read_text())
+        self.assertIn("VCMI_MCTS_MAX_MS=60000", (self.out / "limit_draws" / "early_equal_core-castle_core-inferno_1_1.txt").read_text())
         self.assertIn(f"VCMI_MCTS_SEED={r['mcts_seed']}", (self.out / "limit_draws" / "early_equal_core-castle_core-inferno_1_1.txt").read_text())
         r = self.row("core:castle", "core:rampart")
         self.assertEqual((r["ai_l"], r["ai_r"], r["outcome"], r["winner"]), ("MCTSBattleAI", "BattleAI", "win", "L"))
@@ -147,18 +177,21 @@ class RunnerTest(unittest.TestCase):
         self.assertRegex(r["mcts_hash"], r"^[0-9a-f]{12}$")
         # the whole output of a battle stopped by a limit is kept in limit_draws/, of a failed one in failures/
         limit_logs = sorted(x.name for x in (self.out / "limit_draws").iterdir())
-        self.assertEqual(len(limit_logs), 6, limit_logs)
-        timeout_file = self.out / "limit_draws" / "early_equal_core-castle_core-tower_1_1.txt"
+        self.assertEqual(len(limit_logs), 4, limit_logs)
+        timeout_file = self.out / "failures" / "early_equal_core-castle_core-tower_1_1.txt"
         self.assertIn("--- round 1 ---", timeout_file.read_text())
-        self.assertIn("outcome=limit_draw limit=timeout", timeout_file.read_text())
+        self.assertIn("outcome=timeout limit= rc=124", timeout_file.read_text())
         self.assertIn("DUEL_LIMIT", (self.out / "limit_draws" / "early_equal_core-castle_core-inferno_1_1.txt").read_text())
-        self.assertEqual(len(list((self.out / "failures").iterdir())), 4)
+        self.assertIn("DUEL_NO_RESULT", (self.out / "failures" / "early_equal_core-rampart_core-tower_1_1.txt").read_text())
+        # timeout 2, rejected 2, crash 6, and the two wins after which the battle hung (rc 124)
+        self.assertEqual(len(list((self.out / "failures").iterdir())), 12)
         # passport
         m = json.loads((self.out / "manifest.json").read_text())
         self.assertEqual((m["ai_left"], m["ai_right"], m["par"], m["timeout"], m["max_actions"]), ("MCTSBattleAI", "BattleAI", 8, 5, 3000))
         self.assertEqual(m["env"], {"VCMI_MCTS_ITERS": "300"})
         self.assertTrue(m["mcts_seed"].startswith("per battle"), m["mcts_seed"])
         self.assertEqual(m["mcts_c"], "0.1")
+        self.assertEqual((m["mcts_max_ms"], m["unequal"], m["game_config"]["files"]), ("60000", True, 1))
         self.assertEqual(m["binary"]["libs"], 1)
         self.assertEqual(len(m["binary"]["sha256"]), 64)
         self.assertIn("commit", m["git"])
@@ -166,30 +199,33 @@ class RunnerTest(unittest.TestCase):
         # report counts every kind of end
         report = (self.out / "report.md").read_text()
         self.assertIn("AI: MCTSBattleAI (left) vs BattleAI (right)", report)
-        self.assertIn("win 168, draw 2, limit_draw 6, rejected 2, crash 2", report)
+        self.assertIn("win 164, draw 2, limit_draw 4, timeout 2, rejected 2, crash 6", report)
+        self.assertIn("**MCTS hit its time cap** in 2 of 720 decisions", report)
+        self.assertIn("**2 battles were stopped by --timeout**", report)
         self.assertIn("left AI mean 12 ms, longest 40 ms", report)
-        self.assertIn("## Battles stopped by a limit\n\n6 battles", report)
-        self.assertIn("| early | equal | tower | castle | 1 | MCTSBattleAI vs BattleAI | timeout | - | - | early_equal_core-castle_core-tower_1_1.txt |",
-                      report)
+        self.assertIn("## Battles stopped by a limit\n\n4 battles", report)
         self.assertIn("| early | unequal | inferno | castle | 1 | MCTSBattleAI vs BattleAI | actions | 90 | 3000 |", report)
-        # equal armies: 90 battles, 1 win of the right side (-0.3), 1 draw, 3 limit draws (0), 4 failures without a margin
-        mean = (81 * 0.6 - 0.3) / 86
-        self.assertIn(f"**Signed margin** of the left AI (a win +its kept share of aiValue, a loss -the enemy's kept share, a draw 0; "
-                      f"mean with 95% interval): equal armies {mean:+.3f} [", report)
-        self.assertIn("| castle - rampart | +0.600 [+0.600; +0.600] (n=2) |", report)
-        self.assertIn("| castle - conflux | +0.150 [", report)
+        self.assertIn("| early | equal | necropolis | castle | 1 | MCTSBattleAI vs BattleAI | actions_unconfirmed | - | 3000 |", report)
+        # equal armies: 82 wins (one of the right side, -0.3), 1 draw and 2 limit draws (0), 5 battles without a result
+        mean = (81 * 0.6 - 0.3) / 85
+        self.assertIn(f"**Signed margin** of MCTSBattleAI (a win +its kept share of aiValue, a loss -the enemy's kept share, a draw 0; "
+                      f"mean, 95% t interval over pairs x seeds, both sides of a pair counted once): equal armies {mean:+.3f} [", report)
+        self.assertIn("(n=85, 45 groups); unequal armies", report)
+        # one seed: one group per pair, too few for an interval
+        self.assertIn("| castle - rampart | +0.600 (n=2; no interval: 1 independent group, needs 3) |", report)
+        self.assertIn("| castle - conflux | +0.150 (n=2;", report)
 
     def test_resume_keeps_failures_and_writes_no_duplicates(self):
         rules = {"FAKE_DUEL_RULES": json.dumps(self.RULES)}
         self.run_stages(env=rules)
         before = self.rows()
         p = self.run_stages(env=rules)
-        self.assertIn("0 battles to run (180 already in results, 4 of them failed", p.stdout)
+        self.assertIn("0 battles to run (180 already in results, 10 of them failed", p.stdout)
         self.assertEqual(self.rows(), before)
-        # --retry-failed runs the four failed battles again (each rule hits the equal and the unequal variant), now they end;
-        # limit draws are results and stay; still one row per battle
+        # --retry-failed runs the ten failed battles (timeout, rejected, crash; each rule hits the equal and the unequal variant)
+        # again, now they end; limit draws are results and stay; still one row per battle
         p = self.run_stages("--retry-failed")
-        self.assertIn("4 battles to run", p.stdout)
+        self.assertIn("10 battles to run", p.stdout)
         rows = self.rows()
         self.assertEqual(len(rows), EARLY_BATTLES)
         self.assertEqual(len((self.out / "results.tsv").read_text().splitlines()), EARLY_BATTLES + 1)
@@ -199,25 +235,29 @@ class RunnerTest(unittest.TestCase):
     def test_other_configuration_is_refused(self):
         self.run_stages("--dry-run")
         self.assertFalse((self.out / "manifest.json").exists())
-        self.run_stages(env={"VCMI_MCTS_ITERS": "100"})
+        self.run_stages(env={"VCMI_MCTS_ITERS": "100"}, unequal=False)
         before = (self.out / "results.tsv").read_text()
         for extra, env, what in ((("--seeds", "2"), {"VCMI_MCTS_ITERS": "1000"}, "env"),
                                  (("--seeds", "2", "--ai-left", "BattleAI"), {"VCMI_MCTS_ITERS": "100"}, "ai_left"),
-                                 (("--seeds", "2", "--par", "2"), {"VCMI_MCTS_ITERS": "100"}, "par"),
+                                 (("--seeds", "2", "--unequal"), {"VCMI_MCTS_ITERS": "100"}, "unequal"),
                                  (("--seeds", "2", "--max-actions", "1000"), {"VCMI_MCTS_ITERS": "100"}, "max_actions"),
                                  (("--seeds", "2", "--timeout", "6"), {"VCMI_MCTS_ITERS": "100"}, "timeout")):
-            p = self.run_stages(*extra, env=env, check=False)
+            p = self.run_stages(*extra, env=env, check=False, unequal=False)
             self.assertNotEqual(p.returncode, 0)
             self.assertIn(f"  {what}:", p.stderr)
             self.assertEqual((self.out / "results.tsv").read_text(), before)
-        self.bin.write_text(FAKE_VCMITEST + "\n# rebuilt\n")
+        (self.bin.parent.parent / "config" / "creatures.json").write_text('{"changed": 1}')
         p = self.run_stages("--seeds", "2", env={"VCMI_MCTS_ITERS": "100"}, check=False)
+        self.assertIn("game_config.sha256", p.stderr)
+        (self.bin.parent.parent / "config" / "creatures.json").write_text("{}")
+        self.bin.write_text(FAKE_VCMITEST + "\n# rebuilt\n")
+        p = self.run_stages("--seeds", "2", env={"VCMI_MCTS_ITERS": "100"}, check=False, unequal=False)
         self.assertIn("binary.sha256", p.stderr)
         # a second seed with the same configuration continues in the same folder
         self.bin.write_text(FAKE_VCMITEST)
-        p = self.run_stages("--seeds", "2", env={"VCMI_MCTS_ITERS": "100"})
-        self.assertIn("180 battles to run (180 already in results", p.stdout)
-        self.assertEqual(len(self.rows()), 2 * EARLY_BATTLES)
+        p = self.run_stages("--seeds", "2", env={"VCMI_MCTS_ITERS": "100"}, unequal=False)
+        self.assertIn("90 battles to run (90 already in results", p.stdout)
+        self.assertEqual(len(self.rows()), EARLY_BATTLES)
 
     def test_mcts_seed_is_the_same_on_a_rerun_and_fixed_when_set(self):
         self.run_stages()
@@ -240,6 +280,27 @@ class RunnerTest(unittest.TestCase):
         self.run_stages("--ai-left", "BattleAI")
         self.assertEqual({(r["mcts_seed"], r["mcts_c"], r["mcts_hash"]) for r in self.rows()}, {("-", "-", "-")})
 
+    def test_mcts_on_the_right_side(self):
+        self.run_stages("--ai-left", "BattleAI", "--ai-right", "MCTSBattleAI",
+                        env={"FAKE_DUEL_RULES": json.dumps({"core:conflux core:castle 0 1": "win_r"})}, unequal=False)
+        r = self.row("core:castle", "core:rampart")  # the left side (BattleAI) wins and keeps 60%
+        self.assertEqual((r["margin"], r["margin_ai"]), ("-0.6000", "MCTSBattleAI"))
+        r = self.row("core:conflux", "core:castle")  # MCTS on the right wins and keeps 30%
+        self.assertEqual(r["margin"], "0.3000")
+        report = (self.out / "report.md").read_text()
+        self.assertIn("**Signed margin** of MCTSBattleAI", report)
+        self.assertIn(f"equal armies {(-0.6 * 89 + 0.3) / 90:+.3f} [", report)
+
+    def test_unequal_fights_are_off_by_default(self):
+        p = self.run_stages(unequal=False)
+        self.assertIn("90 battles to run", p.stdout)
+        self.assertEqual({r["variant"] for r in self.rows()}, {"equal"})
+        self.assertFalse(json.loads((self.out / "manifest.json").read_text())["unequal"])
+        report = (self.out / "report.md").read_text()
+        self.assertNotIn("Unequal armies", report)
+        self.assertNotIn("armies with bonus", report)
+        self.assertIn("unequal fights off", report)
+
     def test_report_takes_ai_names_from_the_passport(self):
         self.run_stages()
         p = self.run_stages("--report-only", "--ai-left", "BattleAI", "--ai-right", "StupidAI")
@@ -257,8 +318,8 @@ class RunnerTest(unittest.TestCase):
         self.assertIn("no manifest.json", p.stderr)
         p = self.run_stages("--report-only")
         self.assertIn("from the command line: this folder has no passport", p.stdout)
-        self.assertIn("win 1, draw 0, limit_draw 1, rejected 0, crash 0", p.stdout)
-        self.assertIn("| early | equal | castle | tower | 1 | ? vs ? | timeout |", p.stdout)
+        self.assertIn("win 1, draw 0, limit_draw 0, timeout 1, rejected 0, crash 0", p.stdout)
+        self.assertIn("**1 battles were stopped by --timeout**", p.stdout)
 
     def test_results_are_written_as_battles_end(self):
         # the first battle of the run is slow; the battles after it are written before it
@@ -315,8 +376,9 @@ class RunnerTest(unittest.TestCase):
         m = json.loads((self.out / "manifest.json").read_text())
         m["git"]["commit"] = "0" * 40
         (self.out / "manifest.json").write_text(json.dumps(m))
-        p = self.run_stages("--seeds", "2")
+        p = self.run_stages("--seeds", "2", "--par", "4")
         self.assertIn("warning: git differs from the passport", p.stdout)
+        self.assertIn("warning: par differs from the passport", p.stdout)
         runs = json.loads((self.out / "manifest.json").read_text())["runs"]
         self.assertEqual(len(runs), 2)
         self.assertNotEqual(runs[1]["git"]["commit"], "0" * 40)
@@ -326,7 +388,8 @@ class JobOrderTest(unittest.TestCase):
     def test_seed_is_the_outermost_loop(self):
         rs = load_runner()
         cfg, stages = rs.load_config()
-        jobs = rs.job_list(cfg, stages, 3)
+        self.assertEqual(len(rs.job_list(cfg, stages, 1)), len(stages) * EARLY_BATTLES // 2)
+        jobs = rs.job_list(cfg, stages, 3, unequal=True)
         per_seed = len(jobs) // 3
         self.assertEqual(per_seed, len(stages) * EARLY_BATTLES)
         self.assertEqual([j["seed"] for j in jobs], [s for s in (1, 2, 3) for _ in range(per_seed)])

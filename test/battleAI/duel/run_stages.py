@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -27,16 +28,21 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 KEY = ("stage", "variant", "a", "b", "orient", "seed")
 FIELDS = list(KEY) + ["ai_l", "ai_r", "mcts_hash", "mcts_c", "mcts_seed", "outcome", "limit", "winner", "winner_faction", "rounds", "actions", "ms",
-                      "l_avg_ms", "r_avg_ms", "l_max_ms", "r_max_ms", "l_start", "l_kept", "r_start", "r_kept", "margin", "rejected", "rc", "raw"]
-# outcome of a battle: win (either side), draw, limit_draw (stopped by --max-actions or --timeout, column limit says which;
-# counted as a draw, listed apart and its log kept in limit_draws/ to look into), rejected (the server refused an action),
-# crash (any other end without DUEL_RESULT)
+                      "l_avg_ms", "r_avg_ms", "l_max_ms", "r_max_ms", "l_start", "l_kept", "r_start", "r_kept", "margin", "margin_ai", "mcts_decisions", "mcts_capped",
+                      "rejected", "rc", "raw"]
+# outcome of a battle: win (either side), draw, limit_draw (stopped by --max-actions: counted as a draw, listed apart and its
+# log kept in limit_draws/ to look into; column limit is "actions", or "actions_unconfirmed" for a vcmitest that does not print
+# DUEL_LIMIT and stopped at exactly --max-actions), timeout (stopped by --timeout: depends on the machine, so not a result and
+# run again by --retry-failed), rejected (the server refused an action), crash (any other end without a result)
 FINISHED = ("win", "draw", "limit_draw")
-OUTCOMES = FINISHED + ("rejected", "crash")
+OUTCOMES = FINISHED + ("timeout", "rejected", "crash")
 # variables the runner sets for every battle; the passport records the other VCMI_* variables
 RUNNER_ENV = {"VCMI_DUEL_STAGE", "VCMI_DUEL_LEVELS", "VCMI_DUEL_WEEKS", "VCMI_DUEL_UPGRADED", "VCMI_DUEL_HERO",
               "VCMI_DUEL_FACTION_L", "VCMI_DUEL_FACTION_R", "VCMI_DUEL_BONUS_L", "VCMI_DUEL_BONUS_R",
               "VCMI_DUEL_LEFT", "VCMI_DUEL_RIGHT", "VCMI_DUEL_SEED", "VCMI_DUEL_MAX_ACTIONS"}
+# MCTS's time cap per decision when VCMI_MCTS_MAX_MS is not set: the budget is the number of iterations, the time cap is only a
+# safety net; the decisions that still hit it are counted per battle (columns mcts_decisions, mcts_capped)
+MCTS_MAX_MS_DEFAULT = "60000"
 
 
 def load_config():
@@ -48,14 +54,15 @@ def load_config():
     return cfg, dict(sorted(stages.items(), key=lambda kv: (kv[1]["weeks"], kv[1]["levels"])))
 
 
-def job_list(cfg, stages, seeds):
-    """Every unordered pair of factions (mirrors included), each in both orientations, equal and with a bonus for the first faction.
-    The seed is the outermost loop, so an interrupted run has whole seeds of every stage rather than all seeds of a few pairs."""
+def job_list(cfg, stages, seeds, unequal=False):
+    """Every unordered pair of factions (mirrors included), each in both orientations, with equal armies and, with unequal, also
+    with a bonus for the first faction. The seed is the outermost loop, so an interrupted run has whole seeds of every stage
+    rather than all seeds of a few pairs."""
     f = cfg["factions"]
     jobs = []
     for seed in range(1, seeds + 1):
         for stage, st in stages.items():
-            for variant in ("equal", "unequal"):
+            for variant in ("equal", "unequal") if unequal else ("equal",):
                 for i in range(len(f)):
                     for j in range(i, len(f)):
                         for orient in (0, 1):
@@ -103,6 +110,19 @@ def git_info():
     return {"commit": commit, "dirty": dirty, "diff_sha256": hashlib.sha256(diff.encode()).hexdigest() if dirty else None}
 
 
+def config_info(binary):
+    """sha256 of VCMI's JSON configs that vcmitest reads: config/ next to the binary or one level up, else the repository's"""
+    b = Path(binary).resolve().parent
+    d = next((c for c in (b / "config", b.parent / "config", REPO / "config") if c.is_dir()), None)
+    if d is None:
+        return {"path": None, "sha256": None, "files": 0}
+    h = hashlib.sha256()
+    files = sorted(x for x in d.rglob("*.json") if x.is_file())
+    for x in files:
+        h.update(str(x.relative_to(d)).encode() + b"\0" + sha256_file(x).encode() + b"\n")
+    return {"path": str(d), "sha256": h.hexdigest(), "files": len(files)}
+
+
 def user_env():
     return {k: v for k, v in sorted(os.environ.items()) if k.startswith("VCMI_") and k not in RUNNER_ENV}
 
@@ -114,6 +134,15 @@ MCTS_C_DEFAULT = "0.1"
 
 def mcts_c():
     return user_env().get("VCMI_MCTS_C", MCTS_C_DEFAULT)
+
+
+def mcts_max_ms():
+    return user_env().get("VCMI_MCTS_MAX_MS", MCTS_MAX_MS_DEFAULT)
+
+
+def margin_side(ai_l, ai_r):
+    """Side the signed margin is counted from: MCTS's when exactly one AI is MCTS, else the left AI's"""
+    return "r" if "MCTS" in ai_r.upper() and "MCTS" not in ai_l.upper() else "l"
 
 
 def has_mcts(ai_left, ai_right):
@@ -134,6 +163,7 @@ def mcts_hash(ai_left, ai_right):
     mcts = {k: v for k, v in user_env().items() if k.startswith("VCMI_MCTS_")}
     mcts.setdefault("VCMI_MCTS_SEED", "per-battle")
     mcts.setdefault("VCMI_MCTS_C", MCTS_C_DEFAULT)
+    mcts.setdefault("VCMI_MCTS_MAX_MS", MCTS_MAX_MS_DEFAULT)
     return hashlib.sha256(json.dumps(mcts, sort_keys=True).encode()).hexdigest()[:12]
 
 
@@ -151,13 +181,16 @@ def make_passport(cfg, stages, args):
     return {"ai_left": args.ai_left, "ai_right": args.ai_right, "env": user_env(), "git": git_info(), "binary": binary_info(args.bin),
             "mcts_seed": mcts_seed_mode() if has_mcts(args.ai_left, args.ai_right) else "-",
             "mcts_c": mcts_c() if has_mcts(args.ai_left, args.ai_right) else "-",
+            "mcts_max_ms": mcts_max_ms() if has_mcts(args.ai_left, args.ai_right) else "-",
+            "unequal": args.unequal, "game_config": config_info(args.bin),
             "par": args.par, "timeout": args.timeout, "max_actions": args.max_actions, "mem_limit": args.mem_limit, "hero": cfg["hero"], "factions": cfg["factions"],
             "stages": stages}
 
 
-# passport entries that only warn when they change: the binary and library hashes already catch any change of the battle code,
-# and the memory limit only decides whether a battle is killed (then it is a crash, not a result)
-SOFT = ("git", "mem_limit")
+# passport entries that only warn when they change: the binary, library and config hashes already catch any change of the battle
+# code and data, the memory limit only decides whether a battle is killed (then it is a crash, not a result), and the number of
+# battles in parallel no longer changes MCTS's play, as its budget is iterations (the decisions that hit the time cap are counted)
+SOFT = ("git", "mem_limit", "par")
 
 
 def passport_diff(old, new):
@@ -167,6 +200,9 @@ def passport_diff(old, new):
         if k == "binary":
             ob = old.get("binary") or {}
             diff += [f"binary.{x}" for x in ("sha256", "libs_sha256") if ob.get(x) != v[x]]
+        elif k == "game_config":
+            if (old.get(k) or {}).get("sha256") != v["sha256"]:
+                diff.append("game_config.sha256")
         elif old.get(k) != v:
             diff.append(k)
     return diff
@@ -188,6 +224,8 @@ def check_passport(out_dir, passport):
     def show(k):
         if k.startswith("binary."):
             return f"  {k}: {(old.get('binary') or {}).get(k[7:])} -> {passport['binary'][k[7:]]}"
+        if k == "game_config.sha256":
+            return f"  {k}: {(old.get('game_config') or {}).get('sha256')} -> {passport['game_config']['sha256']}"
         return f"  {k}: {json.dumps(old.get(k), sort_keys=True)} -> {json.dumps(passport[k], sort_keys=True)}"
     diff = passport_diff(old, passport)
     hard = [k for k in diff if k not in SOFT]
@@ -195,7 +233,7 @@ def check_passport(out_dir, passport):
         sys.exit(f"{out_dir}/manifest.json was written for another configuration; not continuing there. Differences:\n"
                  + "\n".join(show(k) for k in hard) + "\nUse a new --out for this configuration.")
     for k in diff:
-        print(f"warning: {k} differs from the passport, continuing (the binary hashes are the same; this run records its own):\n{show(k)}",
+        print(f"warning: {k} differs from the passport, continuing; this run records its own:\n{show(k)}",
               flush=True)
     return old
 
@@ -225,8 +263,13 @@ def run_job(j, cfg, args):
                VCMI_DUEL_MAX_ACTIONS=str(args.max_actions))
     mseed = battle_mcts_seed(j) if has_mcts(args.ai_left, args.ai_right) else "-"
     mc = mcts_c() if mseed != "-" else "-"
+    stats_dir = None
     if mseed != "-":
-        env.update(VCMI_MCTS_SEED=mseed, VCMI_MCTS_C=mc)
+        env.update(VCMI_MCTS_SEED=mseed, VCMI_MCTS_C=mc, VCMI_MCTS_MAX_MS=mcts_max_ms())
+        if "VCMI_MCTS_STATS" not in user_env():
+            # MCTS writes a line per decision there, with timeout=1 when it hit the time cap
+            stats_dir = tempfile.TemporaryDirectory(prefix="duel_mcts_")
+            env["VCMI_MCTS_STATS"] = os.path.join(stats_dir.name, "stats.txt")
     cmd = [str(args.bin), "--gtest_filter=AIDuelTest.WholeBattleBetweenTwoAIs"]
     if args.mem_limit and shutil.which("systemd-run"):
         cmd = ["systemd-run", "--user", "--scope", "--quiet", "-p", f"MemoryMax={args.mem_limit}", "-p", "MemorySwapMax=0", "env"] + \
@@ -239,22 +282,21 @@ def run_job(j, cfg, args):
         # keep what the battle printed before it was stopped
         out = "".join(x.decode(errors="replace") if isinstance(x, bytes) else x for x in (e.stdout, e.stderr) if x)
         rc, timed_out = 124, True
-    res = None if timed_out else re.search(r"DUEL_RESULT .*", out)
-    limit = None if timed_out or res else re.search(r"DUEL_LIMIT .*", out)
+    decisions = capped = ""
+    if stats_dir:
+        stats = Path(env["VCMI_MCTS_STATS"])
+        lines = stats.read_text(errors="replace").splitlines() if stats.exists() else []
+        decisions, capped = len(lines), sum(1 for x in lines if " timeout=1" in x)
+        stats_dir.cleanup()
+    # a result printed before the timeout still counts
+    res = re.search(r"DUEL_RESULT .*", out)
+    limit = None if res else re.search(r"DUEL_LIMIT .*", out)
     row = dict(stage=j["stage"], variant=j["variant"], a=j["a"], b=j["b"], orient=j["orient"], seed=j["seed"], rc=rc,
                ai_l=args.ai_left, ai_r=args.ai_right, mcts_hash=args.mcts_hash, mcts_c=mc, mcts_seed=mseed,
+               mcts_decisions=decisions, mcts_capped=capped,
                rejected=len(re.findall(r"DUEL_REJECTED", out)), winner="", winner_faction="")
-    if timed_out:
-        outcome = "limit_draw"
-        row.update(limit="timeout", winner="draw", ms=args.timeout * 1000)
-    elif limit:
-        # the battle reached --max-actions: a draw, marked
-        kv = dict(x.split("=", 1) for x in limit.group(0).split()[1:] if "=" in x)
-        outcome = "limit_draw"
-        row.update(limit="actions", winner="draw", rounds=kv.get("rounds", ""), actions=kv.get("actions", ""), ms=kv.get("ms", ""),
-                   l_avg_ms=kv.get("L_avg_ms", ""), r_avg_ms=kv.get("R_avg_ms", ""), l_max_ms=kv.get("L_max_ms", ""),
-                   r_max_ms=kv.get("R_max_ms", ""), raw=limit.group(0).strip())
-    elif res:
+    old_cap = re.search(r"did not finish in (\d+) actions", out)
+    if res:
         kv = dict(x.split("=", 1) for x in res.group(0).split()[1:] if "=" in x)
         w = kv.get("winner", "")
         outcome = "win" if w in ("L", "R") else "draw" if w == "draw" else "crash"
@@ -263,16 +305,31 @@ def run_job(j, cfg, args):
                    l_max_ms=kv.get("L_max_ms", ""), r_max_ms=kv.get("R_max_ms", ""), l_start=kv.get("L_ai_start", ""),
                    l_kept=kv.get("L_ai_kept", ""), r_start=kv.get("R_ai_start", ""), r_kept=kv.get("R_ai_kept", ""),
                    raw=res.group(0).strip())
-    elif m := re.search(r"did not finish in (\d+) actions", out):
-        # a vcmitest without DUEL_LIMIT
+    elif limit:
+        # the battle reached --max-actions: a draw, marked
+        kv = dict(x.split("=", 1) for x in limit.group(0).split()[1:] if "=" in x)
         outcome = "limit_draw"
-        row.update(limit="actions", winner="draw", actions=m.group(1))
+        row.update(limit="actions", winner="draw", rounds=kv.get("rounds", ""), actions=kv.get("actions", ""), ms=kv.get("ms", ""),
+                   l_avg_ms=kv.get("L_avg_ms", ""), r_avg_ms=kv.get("R_avg_ms", ""), l_max_ms=kv.get("L_max_ms", ""),
+                   r_max_ms=kv.get("R_max_ms", ""), raw=limit.group(0).strip())
+    elif timed_out:
+        # depends on the machine and its load, so not a result: --retry-failed runs it again
+        outcome = "timeout"
+        row.update(ms=args.timeout * 1000)
+    elif old_cap and int(old_cap.group(1)) == args.max_actions:
+        # a vcmitest without DUEL_LIMIT stopped at exactly this cap; it prints the same for a battle that ended without a
+        # result earlier, so the limit is marked as not confirmed
+        outcome = "limit_draw"
+        row.update(limit="actions_unconfirmed", winner="draw", actions=old_cap.group(1))
     elif row["rejected"]:
         outcome = "rejected"
     else:
+        # includes a vcmitest whose own cap differs from --max-actions, and a battle that ended without a result
         outcome = "crash"
     row["outcome"] = outcome
-    row["margin"] = signed_margin(dict.fromkeys(FIELDS, "") | {k: str(v) for k, v in row.items()})
+    full = dict.fromkeys(FIELDS, "") | {k: str(v) for k, v in row.items()}
+    row["margin"] = signed_margin(full)
+    row["margin_ai"] = margin_ai(full)
     armies = re.findall(r"DUEL_ARMY .*", out)
     log = ""
     if outcome != "win" and outcome != "draw" or rc != 0:
@@ -310,9 +367,16 @@ def pct(k, n):
     return f"{100 * k / n:.1f}% [{100 * lo:.1f}; {100 * hi:.1f}]" if n else "-"
 
 
+def margin_ai(r):
+    if not r["ai_l"]:
+        return "left side"
+    return r["ai_r"] if margin_side(r["ai_l"], r["ai_r"]) == "r" else r["ai_l"]
+
+
 def signed_margin(r):
-    """Signed margin from the left AI's side: a win gives +(left kept / left start), a loss -(right kept / right start),
-    a draw (a limit_draw too) 0; empty when the battle has no result or its army values are missing"""
+    """Signed margin from MCTS's side (the left AI's when neither or both are MCTS): a win gives +(its kept share of aiValue),
+    a loss -(the enemy's kept share), a draw (a limit_draw too) 0; empty when the battle has no result or its army values are
+    missing"""
     if r["outcome"] in ("draw", "limit_draw"):
         return "0"
     if r["outcome"] != "win":
@@ -321,7 +385,8 @@ def signed_margin(r):
     if side not in ("l", "r") or not r[f"{side}_start"] or not r[f"{side}_kept"] or int(r[f"{side}_start"]) == 0:
         return ""
     m = int(r[f"{side}_kept"]) / int(r[f"{side}_start"])
-    return f"{(m if side == 'l' else -m) + 0.0:.4f}"
+    own = margin_side(r["ai_l"], r["ai_r"]) if r["ai_l"] else "l"
+    return f"{(m if side == own else -m) + 0.0:.4f}"
 
 
 def legacy_outcome(r):
@@ -331,8 +396,7 @@ def legacy_outcome(r):
     if r["winner"] == "draw":
         return "draw"
     if r["rc"] == "124":
-        r.update(limit="timeout", winner="draw")
-        return "limit_draw"
+        return "timeout"
     if r["rejected"] not in ("", "0"):
         return "rejected"
     return "crash"
@@ -355,10 +419,12 @@ def read_rows(path):
         r.update(zip(header, cells))
         if not r["outcome"]:
             r["outcome"] = legacy_outcome(r)
-        elif r["outcome"] in ("unfinished", "timeout"):  # names of the first version of this runner
-            r.update(limit="actions" if r["outcome"] == "unfinished" else "timeout", outcome="limit_draw", winner="draw")
-        if not r["margin"]:
-            r["margin"] = signed_margin(r)
+        elif r["outcome"] == "unfinished":  # name of the first version of this runner
+            r.update(limit="actions", outcome="limit_draw", winner="draw")
+        elif r["outcome"] == "limit_draw" and r["limit"] == "timeout":  # a timeout was a draw in the second version
+            r.update(limit="", outcome="timeout", winner="")
+        if not r["margin_ai"]:
+            r["margin"], r["margin_ai"] = signed_margin(r), margin_ai(r)
         rows[tuple(r[k] for k in KEY)] = r
     return list(rows.values())
 
@@ -424,14 +490,44 @@ def mean_ci(xs):
     return f"{100 * m:.1f}% ±{100 * h:.1f} (n={len(xs)})"
 
 
-def margin_ci(rows):
-    xs = [float(r["margin"]) for r in rows if r["margin"] != ""]
-    if not xs:
+T975 = (12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160, 2.145, 2.131, 2.120, 2.110,
+        2.101, 2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042)
+
+
+def t975(df):
+    """Two-sided 95% quantile of Student's t; a series expansion past the table"""
+    if df <= len(T975):
+        return T975[df - 1]
+    z = 1.959964
+    return z + (z ** 3 + z) / (4 * df) + (5 * z ** 5 + 16 * z ** 3 + 3 * z) / (96 * df * df)
+
+
+def margin_ci(rows, group):
+    """Mean signed margin with a 95% t interval over independent groups: the battles of one group (e.g. both sides of a pair
+    with one seed) share their armies, so each group counts once, by its mean. Fewer than 3 groups give no interval."""
+    groups = {}
+    for r in rows:
+        if r["margin"] != "":
+            groups.setdefault(group(r), []).append(float(r["margin"]))
+    if not groups:
         return "-"
-    m = sum(xs) / len(xs)
-    sd = math.sqrt(sum((x - m) ** 2 for x in xs) / (len(xs) - 1)) if len(xs) > 1 else 0
-    h = 1.96 * sd / math.sqrt(len(xs))
-    return f"{m:+.3f} [{m - h:+.3f}; {m + h:+.3f}] (n={len(xs)})"
+    n = sum(len(g) for g in groups.values())
+    m = sum(x for g in groups.values() for x in g) / n
+    k = len(groups)
+    if k < 3:
+        return f"{m:+.3f} (n={n}; no interval: {k} independent group{'s' if k > 1 else ''}, needs 3)"
+    gm = [sum(g) / len(g) for g in groups.values()]
+    mg = sum(gm) / k
+    h = t975(k - 1) * math.sqrt(sum((x - mg) ** 2 for x in gm) / (k - 1)) / math.sqrt(k)
+    return f"{m:+.3f} [{mg - h:+.3f}; {mg + h:+.3f}] (n={n}, {k} groups)"
+
+
+def by_pair_seed(r):
+    return r["variant"], r["a"], r["b"], r["seed"]
+
+
+def by_seed(r):
+    return r["seed"]
 
 
 def short(f):
@@ -449,12 +545,22 @@ def report(out_dir, cfg, stages, args):
         env = ", ".join(f"{k}={v}" for k, v in passport["env"].items()) or "none (defaults in the code)"
         L.append(f"Passport: commit {g['commit']}{' (dirty)' if g['dirty'] else ''}; vcmitest sha256 {b['sha256'][:12]}, "
                  f"libraries {b['libs_sha256'][:12]} ({b['libs']}); --par {passport['par']}, --timeout {passport['timeout']} s, "
-                 f"--max-actions {passport.get('max_actions', '-')}; MCTS C {passport.get('mcts_c', '-')}, seed: {passport.get('mcts_seed', '-')}; VCMI variables: {env}.\n")
+                 f"--max-actions {passport.get('max_actions', '-')}; MCTS C {passport.get('mcts_c', '-')}, time cap {passport.get('mcts_max_ms', '-')} ms, "
+                 f"seed: {passport.get('mcts_seed', '-')}; unequal fights {'on' if passport.get('unequal') else 'off'}; "
+                 f"game config sha256 {((passport.get('game_config') or {}).get('sha256') or '-')[:12]}; VCMI variables: {env}.\n")
     else:
         L.append("Passport: none (results written by an older runner).\n")
     lim = [r for r in rows if r["outcome"] == "limit_draw" and r["stage"] in stages]
+    capped = sum(int(r["mcts_capped"] or 0) for r in rows if r["stage"] in stages)
+    if capped:
+        L.append(f"**MCTS hit its time cap** in {capped} of {sum(int(r['mcts_decisions'] or 0) for r in rows if r['stage'] in stages)} "
+                 f"decisions: they used fewer iterations than set.\n")
+    timeouts = sum(1 for r in rows if r["outcome"] == "timeout" and r["stage"] in stages)
+    if timeouts:
+        L.append(f"**{timeouts} battles were stopped by --timeout**: not a result, they are left out of the statistics; "
+                 f"--retry-failed runs them again (logs in failures/).\n")
     if lim:
-        L.append(f"## Battles stopped by a limit\n\n{len(lim)} battles reached the action cap or the timeout. They count as draws in the "
+        L.append(f"## Battles stopped by a limit\n\n{len(lim)} battles reached the action cap. They count as draws in the "
                  f"win rates below; their logs are in limit_draws/.\n")
         L.append("| stage | variant | left | right | seed | AIs | limit | rounds | actions | log |\n|---|---|---|---|---|---|---|---|---|---|")
         for r in lim:
@@ -476,8 +582,11 @@ def report(out_dir, cfg, stages, args):
         rw = sum(1 for r in eq if r["winner"] == "R")
         L.append(f"**Equal armies** ({len(eq)} battles, draws {sum(1 for r in eq if r['winner']=='draw')}): left side wins {pct(lw, lw + rw)}, "
                  f"p={binom_p(lw, lw + rw):.3g} against 50%.\n")
-        L.append(f"**Signed margin** of the left AI (a win +its kept share of aiValue, a loss -the enemy's kept share, a draw 0; "
-                 f"mean with 95% interval): equal armies {margin_ci(eq)}; unequal armies {margin_ci(un)}.\n")
+        who = "; ".join(sorted({margin_ai(r) for r in sr})) or "-"
+        un_part = f"; unequal armies {margin_ci(un, by_pair_seed)}" if un else ""
+        L.append(f"**Signed margin** of {who} (a win +its kept share of aiValue, a loss -the enemy's kept share, a draw 0; mean, "
+                 f"95% t interval over pairs x seeds, both sides of a pair counted once): equal armies {margin_ci(eq, by_pair_seed)}"
+                 f"{un_part}.\n")
         # per faction, mirrors excluded
         L.append("Win rate per faction, equal armies, mirrors excluded (95% Wilson interval, exact binomial p against 50%, "
                  f"significant after Bonferroni at p < {0.05 / len(cfg['factions']):.4f}):\n")
@@ -501,12 +610,13 @@ def report(out_dir, cfg, stages, args):
                 cells.append(f"{sum(1 for r in g if r['winner_faction'] == f)}/{len(g)}")
             L.append(f"| {short(f)} | " + " | ".join(cells) + " |")
         L.append("")
-        L.append("Signed margin of the left AI per castle pair, equal armies, both sides of the pair and all seeds (mean, 95% interval):\n")
+        L.append(f"Signed margin of {who} per castle pair, equal armies, both sides of the pair (mean, 95% t interval over seeds):\n")
         L.append("| pair | signed margin |\n|---|---|")
         for i, f in enumerate(fs):
             for g2 in fs[i:]:
-                L.append(f"| {short(f)} - {short(g2)} | {margin_ci([r for r in eq if {r['a'], r['b']} == {f, g2}])} |")
+                L.append(f"| {short(f)} - {short(g2)} | {margin_ci([r for r in eq if {r['a'], r['b']} == {f, g2}], by_seed)} |")
         L.append("")
+        has_un = any(r["variant"] == "unequal" for r in sr)
         # unequal
         bonus_rows = [r for r in un if r["winner"] in ("L", "R")]
         def bonus_won(r):
@@ -515,9 +625,10 @@ def report(out_dir, cfg, stages, args):
         mi = [r for r in bonus_rows if r["a"] == r["b"]]
         w_nm = sum(1 for r in nm if bonus_won(r))
         w_mi = sum(1 for r in mi if bonus_won(r))
-        L.append(f"**Unequal armies** (+{st['unequalBonusPercent']}% on every stack of the first faction of the pair, {len(un)} battles): "
-                 f"the side with the bonus wins {pct(w_nm + w_mi, len(nm) + len(mi))} overall, p={binom_p(w_nm + w_mi, len(nm) + len(mi)):.3g}; "
-                 f"different factions {pct(w_nm, len(nm))}, mirrors {pct(w_mi, len(mi))}.\n")
+        if has_un:
+            L.append(f"**Unequal armies** (+{st['unequalBonusPercent']}% on every stack of the first faction of the pair, {len(un)} battles): "
+                     f"the side with the bonus wins {pct(w_nm + w_mi, len(nm) + len(mi))} overall, p={binom_p(w_nm + w_mi, len(nm) + len(mi)):.3g}; "
+                     f"different factions {pct(w_nm, len(nm))}, mirrors {pct(w_mi, len(mi))}.\n")
         # does the bonus go to the stronger or the weaker faction
         strong, weak = [0, 0], [0, 0]
         for r in nm:
@@ -528,16 +639,18 @@ def report(out_dir, cfg, stages, args):
             tgt = strong if 2 * wa > len(g) else weak
             tgt[0] += 1 if bonus_won(r) else 0
             tgt[1] += 1
-        L.append(f"Bonus on the faction that was stronger in the equal fights of that pair: wins {pct(*strong)}; "
-                 f"on the weaker one: wins {pct(*weak)}.\n")
+        if has_un:
+            L.append(f"Bonus on the faction that was stronger in the equal fights of that pair: wins {pct(*strong)}; "
+                     f"on the weaker one: wins {pct(*weak)}.\n")
         # kept share
         won_eq = kept_share(eq)
         un_with = [r for r in bonus_rows if bonus_won(r)]
         un_without = [r for r in bonus_rows if not bonus_won(r)]
         L.append("Share of the army's aiValue kept by the winner (won battles only; units not counted as casualties, partly hurt stacks count in full):\n")
         L.append(f"- equal armies: {mean_ci(won_eq)}")
-        L.append(f"- armies with bonus, bonus side won: {mean_ci(kept_share(un_with))}")
-        L.append(f"- armies with bonus, the other side won: {mean_ci(kept_share(un_without))}")
+        if has_un:
+            L.append(f"- armies with bonus, bonus side won: {mean_ci(kept_share(un_with))}")
+            L.append(f"- armies with bonus, the other side won: {mean_ci(kept_share(un_without))}")
         lengths = [int(r["rounds"]) for r in eq if r["outcome"] != "limit_draw" and r["rounds"]]
         L.append(f"- battle length, equal, without limit draws: mean {sum(lengths) / max(1, len(lengths)):.1f} rounds\n")
     # compositions
@@ -591,8 +704,10 @@ def main():
                     help="actions per battle (VCMI_DUEL_MAX_ACTIONS); a battle that reaches it counts as a marked draw")
     ap.add_argument("--dry-run", action="store_true", help="only count the battles")
     ap.add_argument("--report-only", action="store_true", help="rebuild report.md from the saved results")
+    ap.add_argument("--unequal", action="store_true",
+                    help="also play every pair with the stage's bonus on the first faction (off: the +25%% fights are dropped for now)")
     ap.add_argument("--retry-failed", action="store_true",
-                    help="run again the battles that failed (rejected, crash); by default they are kept as they are")
+                    help="run again the battles that failed (timeout, rejected, crash); by default they are kept as they are")
     args = ap.parse_args()
 
     if args.bin is None:
@@ -620,7 +735,7 @@ def main():
     old_passport = check_passport(out_dir, passport)
     res_path = out_dir / "results.tsv"
     rows = read_rows(res_path)
-    wanted = job_list(cfg, chosen, args.seeds)
+    wanted = job_list(cfg, chosen, args.seeds, args.unequal)
     wanted_keys = {key(j) for j in wanted}
     failed = [r for r in rows if r["outcome"] not in FINISHED and tuple(r[k] for k in KEY) in wanted_keys]
     # with --retry-failed the failed rows stay until their battles are played again: the new row comes later and wins
