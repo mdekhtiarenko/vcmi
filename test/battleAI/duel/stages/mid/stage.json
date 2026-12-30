@@ -1,7 +1,0 @@
-{
-	"description": "Mid game: levels 1-6, three weeks of growth, upgraded creatures",
-	"levels": 6,
-	"weeks": 3,
-	"upgraded": true,
-	"unequalBonusPercent": 25
-}

@@ -1,7 +1,0 @@
-{
-	"description": "Settings shared by all stages. Army sizes are not stored here: the test computes them from the game data (weekly growth of a town with Castle and hordes, no Grail), one stack per creature level.",
-	"factions": ["core:castle", "core:rampart", "core:tower", "core:inferno", "core:necropolis", "core:dungeon", "core:stronghold", "core:fortress", "core:conflux"],
-	"hero": "core:lordHaart",
-	"ais": { "left": "BattleAI", "right": "BattleAI" },
-	"seeds": 10
-}

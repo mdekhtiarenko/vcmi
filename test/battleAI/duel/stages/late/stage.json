@@ -1,7 +1,0 @@
-{
-	"description": "Late game: levels 1-7, five weeks of growth, upgraded creatures",
-	"levels": 7,
-	"weeks": 5,
-	"upgraded": true,
-	"unequalBonusPercent": 25
-}
