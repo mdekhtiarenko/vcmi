@@ -25,9 +25,11 @@
 #ifdef ENABLE_MMAI
 #  include "../../AI/MMAI/MMAI.h"
 #endif
+#ifdef ENABLE_BATTLE_MODEL
+#  include "../../AI/BattleAIImprovedModel/BattleAI.h"
+#endif
 #ifdef ENABLE_MCTS_AI
 #  include "../../AI/MCTSBattleAI/MCTSBattleAI.h"
-#  include "../../AI/MCTSBattleAI/model/BattleAI.h"
 #endif
 #include "../../AI/EmptyAI/CEmptyAI.h"
 
@@ -83,10 +85,10 @@ std::shared_ptr<CBattleGameInterface> AIFactory::createBattleAI(const std::strin
 		throw std::runtime_error("MCTSBattleAI is not available in this build!");
 #endif
 
-	// BattleAI's decisions on MCTSBattleAI's model of the battle, which has our fixes; "BattleAI" keeps the model of clean VCMI
+	// BattleAI's decisions on our own battle model, which has our fixes; "BattleAI" keeps the model of clean VCMI
 	if(name == "BattleAIImprovedModel")
-#ifdef ENABLE_MCTS_AI
-		return std::make_shared<MCTSModel::CBattleAI>();
+#ifdef ENABLE_BATTLE_MODEL
+		return std::make_shared<BattleModel::CBattleAI>();
 #else
 		throw std::runtime_error("BattleAIImprovedModel is not available in this build!");
 #endif
@@ -116,8 +118,12 @@ bool AIFactory::isAvailableBattleAI(const std::string & name)
 	if(name == "MMAI")
 		return true;
 #endif
+#ifdef ENABLE_BATTLE_MODEL
+	if(name == "BattleAIImprovedModel")
+		return true;
+#endif
 #ifdef ENABLE_MCTS_AI
-	if(name == "MCTSBattleAI" || name == "BattleAIImprovedModel")
+	if(name == "MCTSBattleAI")
 		return true;
 #endif
 	return false;

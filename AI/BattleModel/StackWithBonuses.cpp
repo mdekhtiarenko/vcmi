@@ -12,32 +12,33 @@
 
 #include <vcmi/events/EventBus.h>
 
-#include "../../../lib/battle/BattleLayout.h"
-#include "../../../lib/battle/actions/AutomaticActions.h"
-#include "../../../lib/bonuses/BonusSelector.h"
-#include "../../../lib/bonuses/BonusParameters.h"
+#include "../../lib/battle/BattleLayout.h"
+#include "../../lib/battle/actions/AutomaticActions.h"
+#include "../../lib/bonuses/BonusSelector.h"
+#include "../../lib/bonuses/BonusParameters.h"
 
-#include "../../../lib/bonuses/BonusParameters.h"
-#include "../../../lib/battleScripts/IBattleEventScript.h"
-#include "../../../lib/scripting/ScriptService.h"
-#include "../../../lib/spells/AbilityCaster.h"
-#include "../../../lib/spells/CSpellHandler.h"
-#include "../../../lib/spells/ISpellMechanics.h"
-#include "../../../lib/spells/AbilityCaster.h"
-#include "../../../lib/bonuses/BonusParameters.h"
-#include "../../../lib/battle/CObstacleInstance.h"
-#include "../../../lib/entities/building/TownFortifications.h"
-#include "../../../lib/GameLibrary.h"
-#include "../../../lib/IGameSettings.h"
-#include "../../../lib/CStack.h"
-#include "../../../lib/bonuses/Limiters.h"
-#include "../../../lib/mapObjects/CGHeroInstance.h"
-#include "../../../lib/gameState/GameStatePackVisitor.h"
-#include "../../../lib/networkPacks/PacksForClient.h"
-#include "../../../lib/networkPacks/PacksForClientBattle.h"
-#include "../../../lib/networkPacks/SetStackEffect.h"
+#include "../../lib/bonuses/BonusParameters.h"
+#include "../../lib/battleScripts/IBattleEventScript.h"
+#include "../../lib/scripting/ScriptService.h"
+#include "../../lib/spells/AbilityCaster.h"
+#include "../../lib/spells/CSpellHandler.h"
+#include "../../lib/spells/ISpellMechanics.h"
+#include "../../lib/spells/AbilityCaster.h"
+#include "../../lib/bonuses/BonusParameters.h"
+#include "../../lib/battle/CObstacleInstance.h"
+#include "../../lib/entities/building/TownFortifications.h"
+#include "../../lib/GameLibrary.h"
+#include "../../lib/IGameSettings.h"
+#include "../../lib/CStack.h"
+#include "../../lib/gameState/InfoAboutArmy.h"
+#include "../../lib/bonuses/Limiters.h"
+#include "../../lib/mapObjects/CGHeroInstance.h"
+#include "../../lib/gameState/GameStatePackVisitor.h"
+#include "../../lib/networkPacks/PacksForClient.h"
+#include "../../lib/networkPacks/PacksForClientBattle.h"
+#include "../../lib/networkPacks/SetStackEffect.h"
 
-namespace MCTSModel
+namespace BattleModel
 {
 
 void actualizeEffect(TBonusListPtr target, const Bonus & ef)
@@ -1536,6 +1537,30 @@ int32_t HypotheticBattle::getHeroMana(BattleSide side) const
 	return std::max(0, BattleProxy::getHeroMana(side) - vstd::find_or(heroManaSpent, side, 0));
 }
 
+const CArmedInstance * HypotheticBattle::getSideArmy(BattleSide side) const
+{
+	if(!battleDoWeKnowAbout(side))
+		return nullptr;
+	return BattleProxy::getSideArmy(side);
+}
+
+const CGHeroInstance * HypotheticBattle::getSideHero(BattleSide side) const
+{
+	if(!battleDoWeKnowAbout(side))
+		return nullptr;
+	return BattleProxy::getSideHero(side);
+}
+
+bool HypotheticBattle::battleHasHero(BattleSide side) const
+{
+	return subject->battleHasHero(side);
+}
+
+InfoAboutHero HypotheticBattle::battleGetHeroInfo(BattleSide side) const
+{
+	return subject->battleGetHeroInfo(side);
+}
+
 void HypotheticBattle::recordPack(CPackForClient & pack)
 {
 	// the hero's own state, as GameStatePackVisitor::visitSetMana and visitBattleSpellCast change it on the server
@@ -1565,6 +1590,73 @@ void HypotheticBattle::recordPack(CPackForClient & pack)
 				heroManaSpent[opponent] -= spellCast->manaGained;
 		}
 	}
+}
+
+int32_t HypotheticBattle::hiddenHeroSpellCost(const spells::Spell * spell, const spells::Caster * caster) const
+{
+	int32_t manaReduction = 0;
+	int32_t manaIncrease = 0;
+	for(const auto * unit : battleGetAllUnits())
+	{
+		if(unit->unitOwner() == caster->getCasterOwner())
+			vstd::amax(manaReduction, unit->valOfBonuses(BonusType::CHANGES_SPELL_COST_FOR_ALLY));
+		else
+			vstd::amax(manaIncrease, unit->valOfBonuses(BonusType::CHANGES_SPELL_COST_FOR_ENEMY));
+	}
+	return std::max(0, spell->getCost(caster->getSpellSchoolLevel(spell)) - manaReduction + manaIncrease);
+}
+
+void HypotheticBattle::evaluateCast(spells::BattleCast & cast, const battle::Target & target)
+{
+	if(cast.getMode() == spells::Mode::HERO)
+	{
+		const auto * caster = cast.getCaster();
+		const auto * spell = cast.getSpell();
+		const BattleSide side = playerToSide(caster->getCasterOwner());
+		const auto * hero = dynamic_cast<const CGHeroInstance *>(caster);
+
+		// the mana the cast costs: a hero's as the engine counts it; a guess of a hidden hero sets its own price
+		// (hiddenHeroSpellCost)
+		std::optional<int32_t> ownCost;
+		if(!hero)
+			ownCost = caster->getOwnSpellCost(spell);
+		const int32_t spellCost = hero ? battleGetSpellCost(spell, hero) : ownCost.value_or(0);
+		if(hero || ownCost)
+			caster->spendMana(getServerCallback(), spellCost);
+
+		// the mana the opponent's familiars channel to their hero
+		const BattleSide opponent = otherSide(side);
+		int32_t manaGained = 0;
+		if(battleHasHero(opponent))
+		{
+			const PlayerColor opponentPlayer = sideToPlayer(opponent);
+			int32_t manaChannel = 0;
+			for(const auto * stack : battleGetAllStacks(true))
+			{
+				// a hypnotized familiar channels mana to the player controlling it
+				if(battleGetOwner(stack) == opponentPlayer && stack->alive())
+					vstd::amax(manaChannel, stack->valOfBonuses(BonusType::MANA_CHANNELING));
+			}
+			manaGained = (manaChannel * spellCost) / 100;
+		}
+
+		// the cast counts for the round; recordPack gives the channelled mana to an opponent hero this view does not see
+		BattleSpellCast sc;
+		sc.battleID = getBattle()->getBattleID();
+		sc.side = side;
+		sc.spellID = spell->getId();
+		sc.castByHero = true;
+		sc.activeCast = true;
+		sc.manaGained = manaGained;
+		getServerCallback()->apply(sc);
+
+		// and to an opponent hero it sees, as the engine does with SetMana
+		if(manaGained > 0 && battleDoWeKnowAbout(opponent))
+			if(const auto * receiver = battleGetFightingHero(opponent))
+				receiver->spendMana(getServerCallback(), -manaGained);
+	}
+
+	cast.castEval(getServerCallback(), target);
 }
 
 int3 HypotheticBattle::getLocation() const
@@ -1727,4 +1819,4 @@ const Environment::GameCb * HypotheticBattle::HypotheticEnvironment::game() cons
 	return env->game();
 }
 
-} // namespace MCTSModel
+} // namespace BattleModel

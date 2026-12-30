@@ -16,7 +16,7 @@
 #include "battle/BattleAction.h"
 #include "battle/BattleHex.h"
 
-namespace MCTSModel
+namespace BattleModel
 {
 
 namespace
@@ -668,4 +668,4 @@ void TacticsHandler::onActionFinished(const BattleAction & action)
 	advance();
 }
 
-} // namespace MCTSModel
+} // namespace BattleModel

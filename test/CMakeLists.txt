@@ -251,15 +251,16 @@ if(ENABLE_BATTLE_AI)
 	)
 endif()
 
-# tests of the MCTS search and of its battle model (AI/MCTSBattleAI/model), which has our fixes of HypotheticBattle
+# tests of the MCTS search (AI/MCTSBattleAI) and of our own battle model (AI/BattleModel), which has our fixes of
+# HypotheticBattle; the model's tests reach the model through MCTSBattleAI, so they need it too
 if(ENABLE_MCTS_AI)
 	list(APPEND test_SRCS
-		battleAI/MagicModelTest.cpp
-		battleAI/EnemyHeroVisibilityTest.cpp
-		battleAI/MCTSStateValueTest.cpp
-		battleAI/WarMachineModelTest.cpp
-		battleAI/MCTSTreeReuseTest.cpp
-		battleAI/MCTSActionsTest.cpp
+		battleModel/MagicModelTest.cpp
+		battleModel/EnemyHeroVisibilityTest.cpp
+		battleModel/WarMachineModelTest.cpp
+		mctsBattleAI/MCTSStateValueTest.cpp
+		mctsBattleAI/MCTSTreeReuseTest.cpp
+		mctsBattleAI/MCTSActionsTest.cpp
 	)
 endif()
 
@@ -350,7 +351,7 @@ if(ENABLE_NULLKILLER2_AI)
 endif()
 
 set(vcmitest_LIBS gtest gmock vcmiMain vcmiservercommon ${SYSTEM_LIBS})
-foreach(optional_vcmitest_target IN ITEMS vcmiLua EmptyAI StupidAI MMAI MCTSBattleAI TBB::tbb)
+foreach(optional_vcmitest_target IN ITEMS vcmiLua EmptyAI StupidAI MMAI BattleModel BattleAIImprovedModel MCTSBattleAI TBB::tbb)
 	if(TARGET ${optional_vcmitest_target})
 		list(APPEND vcmitest_LIBS ${optional_vcmitest_target})
 	endif()

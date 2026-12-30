@@ -14,17 +14,24 @@
 #include <vcmi/Environment.h>
 #include <vcmi/ServerCallback.h>
 
-#include "../../../lib/bonuses/Bonus.h"
-#include "../../../lib/battle/BattleProxy.h"
-#include "../../../lib/battle/CUnitState.h"
-#include "../../../lib/battle/BattleAction.h"
-#include "../../../lib/battleScripts/BattleEventPayload.h"
+#include "../../lib/bonuses/Bonus.h"
+#include "../../lib/battle/BattleProxy.h"
+#include "../../lib/battle/CUnitState.h"
+#include "../../lib/battle/BattleAction.h"
+#include "../../lib/battleScripts/BattleEventPayload.h"
 
 class IBattleEventScript;
 class CStack;
 struct SpellCreatedObstacle;
 
-namespace MCTSModel
+namespace spells
+{
+class BattleCast;
+class Caster;
+class Spell;
+}
+
+namespace BattleModel
 {
 class HypotheticBattle;
 
@@ -151,6 +158,15 @@ public:
 	/// mana a hero this view does not see pays for a cast in the model (a hero it sees pays with SetMana)
 	void spendHiddenHeroMana(BattleSide side, int32_t amount) { heroManaSpent[side] += amount; }
 
+	/// Evaluates a cast in the model. The engine's castEval plays only the spell's effects; for a hero's spell the
+	/// model also pays the mana, counts the cast for the round and gives the opponent the mana its familiars
+	/// channel, as a real cast does, so that an evaluation that goes on after it does not let the hero cast again
+	/// for free. Units' and obstacles' spells are evaluated as the engine does it.
+	void evaluateCast(spells::BattleCast & cast, const battle::Target & target);
+	/// Mana a hero spell costs a guess of a hero this view does not see: the spell's cost at the school level the
+	/// guess casts with, changed by the units that make spells cheaper for their side or dearer for the enemy
+	int32_t hiddenHeroSpellCost(const spells::Spell * spell, const spells::Caster * caster) const;
+
 	const Environment * env;
 
 	HypotheticBattle(const Environment * ENV, Subject realBattle);
@@ -207,6 +223,14 @@ public:
 	std::vector<SpellID> getUsedSpells(BattleSide side) const override;
 	int32_t getCastSpells(BattleSide side) const override;
 	int32_t getHeroMana(BattleSide side) const override;
+	/// nullptr for a side this view does not know: the army object of a hero's side is the hero, whose
+	/// spellbook, artifacts and secondary skills a player does not see
+	const CArmedInstance * getSideArmy(BattleSide side) const override;
+	/// nullptr for a side this view does not know
+	const CGHeroInstance * getSideHero(BattleSide side) const override;
+	/// what a player sees of a hero, read from the real battle, also for a side whose hero object is hidden
+	bool battleHasHero(BattleSide side) const override;
+	InfoAboutHero battleGetHeroInfo(BattleSide side) const override;
 	int32_t getRound() const override;
 	int32_t getEnchanterCounter(BattleSide side) const override;
 	int3 getLocation() const override;
@@ -373,4 +397,4 @@ private:
 	std::unique_ptr<HypotheticEnvironment> localEnvironment;
 };
 
-} // namespace MCTSModel
+} // namespace BattleModel

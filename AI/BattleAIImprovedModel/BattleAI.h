@@ -8,15 +8,15 @@
  *
  */
 #pragma once
-#include "../../../lib/battle/ReachabilityInfo.h"
-#include "../../../lib/callback/CGameInterface.h"
+#include "../../lib/battle/ReachabilityInfo.h"
+#include "../../lib/callback/CGameInterface.h"
 #include "PossibleSpellcast.h"
-#include "PotentialTargets.h"
+#include "../BattleModel/PotentialTargets.h"
 #include "TacticsHandler.h"
 
 class CSpell;
 
-namespace MCTSModel
+namespace BattleModel
 {
 
 /*
@@ -91,4 +91,4 @@ public:
 	static float getStrengthRatio(std::shared_ptr<CBattleInfoCallback> cb, BattleSide side);
 };
 
-} // namespace MCTSModel
+} // namespace BattleModel

@@ -147,6 +147,10 @@ void CSettingsView::fillValidCombatAILibraries(QComboBox * comboBox, QString act
 	comboBox->addItem(tr("MMAI"), "MMAI");
 #endif
 
+#ifdef ENABLE_BATTLE_MODEL
+	comboBox->addItem(tr("BattleAIImprovedModel (experimental)"), "BattleAIImprovedModel");
+#endif
+
 #ifdef ENABLE_MCTS_AI
 	comboBox->addItem(tr("MCTSBattleAI (experimental)"), "MCTSBattleAI");
 #endif

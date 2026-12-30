@@ -15,6 +15,11 @@ if(ENABLE_MMAI)
 	add_subdirectory(MMAI)
 endif()
 
+if(ENABLE_BATTLE_MODEL)
+	add_subdirectory(BattleModel)
+	add_subdirectory(BattleAIImprovedModel)
+endif()
+
 if(ENABLE_MCTS_AI)
 	add_subdirectory(MCTSBattleAI)
 endif()

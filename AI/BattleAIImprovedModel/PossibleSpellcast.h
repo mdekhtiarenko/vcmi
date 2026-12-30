@@ -12,11 +12,11 @@
 
 #include <vcmi/spells/Magic.h>
 
-#include "../../../lib/battle/Destination.h"
+#include "../../lib/battle/Destination.h"
 
 class CSpell;
 
-namespace MCTSModel
+namespace BattleModel
 {
 
 class PossibleSpellcast
@@ -32,4 +32,4 @@ public:
 	virtual ~PossibleSpellcast();
 };
 
-} // namespace MCTSModel
+} // namespace BattleModel

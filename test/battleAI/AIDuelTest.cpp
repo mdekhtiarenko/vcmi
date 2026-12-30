@@ -7,7 +7,7 @@
  *
  * Env vars:
  *   VCMI_DUEL_LEFT / VCMI_DUEL_RIGHT  - "BattleAI" (default left; the model of clean VCMI), "StupidAI" (default right),
- *                                       "MCTSBattleAI" or "BattleAIImprovedModel" (BattleAI on MCTSBattleAI's model)
+ *                                       "MCTSBattleAI" or "BattleAIImprovedModel" (BattleAI on our own battle model, AI/BattleModel)
  *   VCMI_DUEL_SEED                    - battle RNG seed (default 1337)
  *   VCMI_DUEL_MAX_ACTIONS             - actions after which an unfinished battle stops; it then prints DUEL_LIMIT and fails (default 5000);
  *                                       a battle that stops earlier without a result prints DUEL_NO_RESULT and fails

@@ -11,34 +11,34 @@
 #include "BattleEvaluator.h"
 #include "BattleExchangeVariant.h"
 
-#include "StackWithBonuses.h"
+#include "../BattleModel/StackWithBonuses.h"
 #include "tbb/parallel_for.h"
 #include "SpellTargetsEvaluator.h"
-#include "../../../lib/CStopWatch.h"
-#include "../../../lib/CThreadHelper.h"
-#include "../../../lib/battle/CPlayerBattleCallback.h"
-#include "../../../lib/callback/CBattleCallback.h"
-#include "../../../lib/mapObjects/CGTownInstance.h"
-#include "../../../lib/entities/building/TownFortifications.h"
-#include "../../../lib/spells/BattleSpellMechanics.h"
-#include "../../../lib/spells/ISpellMechanics.h"
-#include "../../../lib/spells/CSpellHandler.h"
-#include "../../../lib/battle/BattleStateInfoForRetreat.h"
-#include "../../../lib/battle/CObstacleInstance.h"
-#include "../../../lib/battle/BattleAction.h"
-#include "../../../lib/battle/actions/BattleActionType.h"
-#include "../../../lib/CRandomGenerator.h"
-#include "../../../lib/GameLibrary.h"
+#include "../../lib/CStopWatch.h"
+#include "../../lib/CThreadHelper.h"
+#include "../../lib/battle/CPlayerBattleCallback.h"
+#include "../../lib/callback/CBattleCallback.h"
+#include "../../lib/mapObjects/CGTownInstance.h"
+#include "../../lib/entities/building/TownFortifications.h"
+#include "../../lib/spells/BattleSpellMechanics.h"
+#include "../../lib/spells/ISpellMechanics.h"
+#include "../../lib/spells/CSpellHandler.h"
+#include "../../lib/battle/BattleStateInfoForRetreat.h"
+#include "../../lib/battle/CObstacleInstance.h"
+#include "../../lib/battle/BattleAction.h"
+#include "../../lib/battle/actions/BattleActionType.h"
+#include "../../lib/CRandomGenerator.h"
+#include "../../lib/GameLibrary.h"
 
 // TODO: remove
 // Eventually only IBattleInfoCallback and battle::Unit should be used,
 // CUnitState should be private and CStack should be removed completely
-#include "../../../lib/CStack.h"
+#include "../../lib/CStack.h"
 
 #define LOGL(text) print(text)
 #define LOGFL(text, formattingEl) print(boost::str(boost::format(text) % formattingEl))
 
-namespace MCTSModel
+namespace BattleModel
 {
 
 enum class SpellTypes
@@ -887,7 +887,7 @@ bool BattleEvaluator::attemptCastingSpell(const CStack * activeStack)
 				auto state = std::make_shared<HypotheticBattle>(env.get(), cb->getBattle(battleID));
 
 				spells::BattleCast cast(state.get(), hero, spells::Mode::HERO, ps.spell);
-				cast.castEval(state->getServerCallback(), ps.dest);
+				state->evaluateCast(cast, ps.dest);
 
 				auto allUnits = state->battleGetUnitsIf([](const battle::Unit * u) -> bool { return u->isValidTarget(true); });
 
@@ -1112,4 +1112,4 @@ void BattleEvaluator::print(const std::string & text) const
 	logAi->trace("%s Battle AI[%p]: %s", playerID.toString(), this, text);
 }
 
-} // namespace MCTSModel
+} // namespace BattleModel

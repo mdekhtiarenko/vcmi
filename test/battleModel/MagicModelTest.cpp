@@ -1,7 +1,7 @@
 /*
  * MagicModelTest.cpp, part of VCMI engine (local experiment, not for upstream)
  *
- * Checks how the search model of the battle (MCTSBattleAI's own HypotheticBattle, AI/MCTSBattleAI/model)
+ * Checks how the search model of the battle (our own HypotheticBattle, AI/BattleModel)
  * handles hero spells, against the real server. Each case starts from the same position, the hero
  * casts one spell at one mastery, then every unit defends for a few rounds. The model plays the
  * same sequence first (HypotheticBattle reads through to the live battle, so the model has to run
@@ -16,7 +16,7 @@
  *   VCMI_MAGIC_SPELLS   - comma separated spell identifiers to test (default: every hero combat spell)
  *   VCMI_MAGIC_ROUNDS   - rounds to play after the cast (default 3)
  *   VCMI_MAGIC_LEVELS   - masteries to test, e.g. "0,3" (default "0,1,2,3")
- *   VCMI_MAGIC_MODE     - "eval" (castEval, what BattleAI uses, default) or "cast" (full cast on the model)
+ *   VCMI_MAGIC_MODE     - "eval" (the model's evaluateCast, what BattleAI uses on it, default) or "cast" (full cast on the model)
  *   VCMI_DUEL_SEED      - battle RNG seed (default 1)
  *
  * License: GNU General Public License v2.0 or later
@@ -27,7 +27,7 @@
 
 #ifdef ENABLE_MCTS_AI
 #include "AI/MCTSBattleAI/MCTSBattleAI.h"
-#include "AI/MCTSBattleAI/model/StackWithBonuses.h"
+#include "AI/BattleModel/StackWithBonuses.h"
 #include "lib/callback/AIFactory.h"
 #include "lib/callback/CBattleGameInterface.h"
 #include "lib/callback/CBattleCallback.h"
@@ -55,9 +55,9 @@
 namespace test
 {
 
-// the model under test is the search's own copy (AI/MCTSBattleAI/model); BattleAI keeps the model of clean VCMI
-using MCTSModel::HypotheticBattle;
-using MCTSModel::StackWithBonuses;
+// the model under test is our own battle model (AI/BattleModel); BattleAI keeps the model of clean VCMI
+using BattleModel::HypotheticBattle;
+using BattleModel::StackWithBonuses;
 
 namespace
 {
@@ -510,7 +510,7 @@ public:
 			if(fullCast)
 				cast.cast(hb->getServerCallback(), buildTarget(*hb, *targetSteps));
 			else
-				cast.castEval(hb->getServerCallback(), buildTarget(*hb, *targetSteps));
+				hb->evaluateCast(cast, buildTarget(*hb, *targetSteps));
 			modelSnaps.push_back(snapshot(*hb, knownIds));
 			// rounds are counted here from the turn queue, the same way on the model and on the server
 			int roundsPassed = 0;
@@ -927,7 +927,7 @@ TEST_F(MagicModelTest, ManaChannelledToEnemy)
 		if(fullCast)
 			cast.cast(hb->getServerCallback(), aim);
 		else
-			cast.castEval(hb->getServerCallback(), aim);
+			hb->evaluateCast(cast, aim);
 		modelGain[fullCast ? "cast" : "castEval"] = hb->getHeroMana(BattleSide::DEFENDER) - before;
 	}
 
@@ -982,7 +982,7 @@ TEST_F(MagicModelTest, SameSpellAtTwoMasteries)
 		if(fullCast)
 			cast.cast(hb->getServerCallback(), aim);
 		else
-			cast.castEval(hb->getServerCallback(), aim);
+			hb->evaluateCast(cast, aim);
 		modelAttack[fullCast ? "cast" : "castEval"] = hb->battleGetUnitByID(target->unitId())->getAttack(false);
 	}
 

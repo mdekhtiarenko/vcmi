@@ -12,28 +12,28 @@
 #include "BattleEvaluator.h"
 #include "BattleExchangeVariant.h"
 
-#include "StackWithBonuses.h"
+#include "../BattleModel/StackWithBonuses.h"
 #include "tbb/parallel_for.h"
-#include "../../../lib/CStopWatch.h"
-#include "../../../lib/CThreadHelper.h"
-#include "../../../lib/battle/CPlayerBattleCallback.h"
-#include "../../../lib/callback/CBattleCallback.h"
-#include "../../../lib/callback/IGameInfoCallback.h"
-#include "../../../lib/mapObjects/CGTownInstance.h"
-#include "../../../lib/spells/ISpellMechanics.h"
-#include "../../../lib/battle/BattleAction.h"
-#include "../../../lib/battle/BattleStateInfoForRetreat.h"
-#include "../../../lib/battle/CObstacleInstance.h"
-#include "../../../lib/StartInfo.h"
-#include "../../../lib/CStack.h" // TODO: remove
+#include "../../lib/CStopWatch.h"
+#include "../../lib/CThreadHelper.h"
+#include "../../lib/battle/CPlayerBattleCallback.h"
+#include "../../lib/callback/CBattleCallback.h"
+#include "../../lib/callback/IGameInfoCallback.h"
+#include "../../lib/mapObjects/CGTownInstance.h"
+#include "../../lib/spells/ISpellMechanics.h"
+#include "../../lib/battle/BattleAction.h"
+#include "../../lib/battle/BattleStateInfoForRetreat.h"
+#include "../../lib/battle/CObstacleInstance.h"
+#include "../../lib/StartInfo.h"
+#include "../../lib/CStack.h" // TODO: remove
                               // Eventually only IBattleInfoCallback and battle::Unit should be used,
                               // CUnitState should be private and CStack should be removed completely
-#include "../../../lib/logging/VisualLogger.h"
+#include "../../lib/logging/VisualLogger.h"
 
 #define LOGL(text) print(text)
 #define LOGFL(text, formattingEl) print(boost::str(boost::format(text) % formattingEl))
 
-namespace MCTSModel
+namespace BattleModel
 {
 
 CBattleAI::CBattleAI() = default;
@@ -217,7 +217,7 @@ std::optional<BattleAction> CBattleAI::considerFleeingOrSurrendering(const Battl
 	bs.canSurrender = cb->getBattle(battleID)->battleCanSurrender(playerID);
 	bs.ourSide = cb->getBattle(battleID)->battleGetMySide();
 	bs.ourHero = cb->getBattle(battleID)->battleGetMyHero();
-	bs.enemyHero = nullptr;
+	bs.enemyHero = nullptr; // a player does not see the enemy hero object, so the improved model does not take it either
 	int enemyCreatureCount = 0;
 
 	for(auto stack : cb->getBattle(battleID)->battleGetAllStacks(false))
@@ -230,7 +230,6 @@ std::optional<BattleAction> CBattleAI::considerFleeingOrSurrendering(const Battl
 			{
 				bs.enemyStacks.push_back(stack);
 				enemyCreatureCount += stack->getCount();
-				bs.enemyHero = cb->getBattle(battleID)->battleGetOwnerHero(stack);
 			}
 		}
 	}
@@ -259,4 +258,4 @@ std::optional<BattleAction> CBattleAI::considerFleeingOrSurrendering(const Battl
 	return cb->makeSurrenderRetreatDecision(battleID, bs);
 }
 
-} // namespace MCTSModel
+} // namespace BattleModel

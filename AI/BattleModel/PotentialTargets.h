@@ -10,7 +10,7 @@
 #pragma once
 #include "AttackPossibility.h"
 
-namespace MCTSModel
+namespace BattleModel
 {
 
 class PotentialTargets
@@ -29,4 +29,4 @@ public:
 	int64_t bestActionValue() const;
 };
 
-} // namespace MCTSModel
+} // namespace BattleModel

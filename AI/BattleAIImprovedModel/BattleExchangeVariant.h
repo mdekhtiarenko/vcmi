@@ -9,11 +9,11 @@
  */
 #pragma once
 
-#include "../../../lib/battle/ReachabilityInfo.h"
-#include "PotentialTargets.h"
-#include "StackWithBonuses.h"
+#include "../../lib/battle/ReachabilityInfo.h"
+#include "../BattleModel/PotentialTargets.h"
+#include "../BattleModel/StackWithBonuses.h"
 
-namespace MCTSModel
+namespace BattleModel
 {
 
 struct BattleScore
@@ -218,4 +218,4 @@ public:
 	float getNegativeEffectMultiplier() const { return negativeEffectMultiplier; }
 };
 
-} // namespace MCTSModel
+} // namespace BattleModel

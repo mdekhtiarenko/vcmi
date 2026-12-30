@@ -8,9 +8,9 @@
 #include "StdInc.h"
 #include "MCTSBattleAI.h"
 
-#include "model/AttackPossibility.h"
-#include "model/PotentialTargets.h"
-#include "model/StackWithBonuses.h"
+#include "../BattleModel/AttackPossibility.h"
+#include "../BattleModel/PotentialTargets.h"
+#include "../BattleModel/StackWithBonuses.h"
 
 #include "../../lib/CStack.h"
 #include "../../lib/IGameSettings.h"
@@ -36,8 +36,8 @@
 #include <chrono>
 #include <fstream>
 
-// the search runs on its own copy of the battle model, see AI/MCTSBattleAI/model
-using namespace MCTSModel;
+// the search runs on our own battle model, see AI/BattleModel
+using namespace BattleModel;
 
 namespace
 {
@@ -154,6 +154,11 @@ public:
 	}
 	int32_t manaLimit() const override { return std::numeric_limits<int32_t>::max(); }
 	const CGHeroInstance * getHeroCaster() const override { return nullptr; }
+	/// the guess prices its spells itself: lib's battleGetSpellCost needs a hero object, which a player does not see
+	std::optional<int32_t> getOwnSpellCost(const spells::Spell * spell) const override
+	{
+		return battle ? battle->hiddenHeroSpellCost(spell, this) : 0;
+	}
 
 private:
 	PlayerColor owner;
@@ -921,7 +926,7 @@ CMCTSBattleAI::Settings CMCTSBattleAI::Settings::fromEnvironment()
 	s.greedyRollouts = envOr("VCMI_MCTS_ROLLOUT", "greedy") != "random";
 	s.rolloutEpsilon = std::stod(envOr("VCMI_MCTS_ROLLOUT_EPS", "0.1"));
 	s.reuseTree = envOr("VCMI_MCTS_REUSE", "1") != "0";
-	s.exploration = std::stod(envOr("VCMI_MCTS_C", "1.4"));
+	s.exploration = std::stod(envOr("VCMI_MCTS_C", "0.1"));
 	const std::string rolloutSpells = envOr("VCMI_MCTS_ROLLOUT_SPELLS", "plan");
 	s.rolloutSpells = rolloutSpells == "0" ? Settings::RolloutSpells::OFF : rolloutSpells == "eval" ? Settings::RolloutSpells::EVAL : Settings::RolloutSpells::PLAN;
 	const std::string actionSet = envOr("VCMI_MCTS_ACTIONS", "all");
@@ -1545,7 +1550,7 @@ std::vector<MCTSAction> CMCTSBattleAI::generateSpellActions(std::shared_ptr<Hypo
 			{
 				const auto innerCaster = sideCaster(*inner, casterSide, guess);
 				spells::BattleCast cast(inner.get(), innerCaster.get(), spells::Mode::HERO, s);
-				cast.castEval(inner->getServerCallback(), *target);
+				inner->evaluateCast(cast, *target);
 			}
 			catch(const std::exception &)
 			{

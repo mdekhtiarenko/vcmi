@@ -14,8 +14,8 @@
 
 #ifdef ENABLE_MCTS_AI
 #include "AI/MCTSBattleAI/MCTSBattleAI.h"
-#include "AI/MCTSBattleAI/model/StackWithBonuses.h"
-#include "AI/MCTSBattleAI/model/AttackPossibility.h"
+#include "AI/BattleModel/StackWithBonuses.h"
+#include "AI/BattleModel/AttackPossibility.h"
 #include "lib/callback/AIFactory.h"
 #include "lib/callback/CBattleGameInterface.h"
 #include "lib/callback/CBattleCallback.h"
@@ -38,8 +38,8 @@
 namespace test
 {
 
-// the search runs on its own copy of the battle model (AI/MCTSBattleAI/model)
-using MCTSModel::DamageCache;
+// the search runs on our own battle model (AI/BattleModel)
+using BattleModel::DamageCache;
 
 namespace
 {
@@ -85,10 +85,24 @@ public:
 	std::shared_ptr<CBattleGameInterface> ai;
 	CMCTSBattleAI * mcts = nullptr;
 
+	/// VCMI_MCTS_ACTIONS as it was before the test, put back afterwards so that later tests in the same run see it
+	std::optional<std::string> savedActions;
+
 	void SetUp() override
 	{
 		BattleTestFixture::SetUp();
+		if(const char * value = std::getenv("VCMI_MCTS_ACTIONS"))
+			savedActions = value;
 		setenv("VCMI_MCTS_ACTIONS", "all", 1);
+	}
+
+	void TearDown() override
+	{
+		if(savedActions)
+			setenv("VCMI_MCTS_ACTIONS", savedActions->c_str(), 1);
+		else
+			unsetenv("VCMI_MCTS_ACTIONS");
+		BattleTestFixture::TearDown();
 	}
 
 	/// The AI of the attacker, started on the battle as the game starts it, and the first round begun

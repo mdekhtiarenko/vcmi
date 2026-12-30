@@ -8,13 +8,13 @@
  *
  */
 #pragma once
-#include "../../../lib/battle/CUnitState.h"
-#include "../../../lib/battle/CombatValue.h"
+#include "../../lib/battle/CUnitState.h"
+#include "../../lib/battle/CombatValue.h"
 #include "StackWithBonuses.h"
 
 #define BATTLE_TRACE_LEVEL 0
 
-namespace MCTSModel
+namespace BattleModel
 {
 
 class DamageCache
@@ -90,4 +90,4 @@ private:
 		std::shared_ptr<CBattleInfoCallback> state);
 };
 
-} // namespace MCTSModel
+} // namespace BattleModel

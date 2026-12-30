@@ -1,7 +1,7 @@
 /*
  * WarMachineModelTest.cpp, part of VCMI engine (local experiment, not for upstream)
  *
- * War machines in the search model of the battle (MCTSBattleAI's own HypotheticBattle, AI/MCTSBattleAI/model) against
+ * War machines in the search model of the battle (our own HypotheticBattle, AI/BattleModel) against
  * the real server. A machine that its hero does not control (no Artillery, First Aid or Ballistics) acts on its
  * own on the server: a ballista shoots the target of the tower rule, a first aid tent heals the most wounded unit.
  * The model has to play the same turn by itself, and leave a machine its own hero controls to the player.
@@ -21,7 +21,7 @@
 
 #ifdef ENABLE_MCTS_AI
 #include "AI/MCTSBattleAI/MCTSBattleAI.h"
-#include "AI/MCTSBattleAI/model/StackWithBonuses.h"
+#include "AI/BattleModel/StackWithBonuses.h"
 #include "lib/callback/AIFactory.h"
 #include "lib/callback/CBattleGameInterface.h"
 #include "lib/callback/CBattleCallback.h"
@@ -40,9 +40,9 @@
 namespace test
 {
 
-// the model under test is the search's own copy (AI/MCTSBattleAI/model); BattleAI keeps the model of clean VCMI
-using MCTSModel::HypotheticBattle;
-using MCTSModel::StackWithBonuses;
+// the model under test is our own battle model (AI/BattleModel); BattleAI keeps the model of clean VCMI
+using BattleModel::HypotheticBattle;
+using BattleModel::StackWithBonuses;
 
 namespace
 {
