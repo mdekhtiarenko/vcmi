@@ -9,7 +9,8 @@
  *   VCMI_DUEL_LEFT / VCMI_DUEL_RIGHT  - "BattleAI" (default left; the model of clean VCMI), "StupidAI" (default right),
  *                                       "MCTSBattleAI" or "BattleAIImprovedModel" (BattleAI on MCTSBattleAI's model)
  *   VCMI_DUEL_SEED                    - battle RNG seed (default 1337)
- *   VCMI_DUEL_MAX_ACTIONS             - actions after which an unfinished battle stops; it then prints DUEL_LIMIT and fails (default 5000)
+ *   VCMI_DUEL_MAX_ACTIONS             - actions after which an unfinished battle stops; it then prints DUEL_LIMIT and fails (default 5000);
+ *                                       a battle that stops earlier without a result prints DUEL_NO_RESULT and fails
  *   VCMI_DUEL_LOG                     - file to write the log to (default: stdout)
  *   VCMI_DUEL_PREDICT_LOG             - file to append MCTS model-vs-server comparisons to (default: none)
  *   VCMI_DUEL_SPELLS                  - spells both heroes know, comma separated (e.g. "core:slow,core:lightningBolt");
@@ -499,7 +500,11 @@ TEST_F(AIDuelTest, WholeBattleBetweenTwoAIs)
 		}
 		std::cout << std::endl;
 	}
-	ASSERT_FALSE(server.battleResults.empty()) << "battle did not finish in " << maxActions << " actions";
+	if(server.battleResults.empty() && actions < maxActions)
+		std::cout << "DUEL_NO_RESULT seed=" << seed << " actions=" << actions << " rounds=" << lastRound << " ms=" << ms << std::endl;
+	ASSERT_FALSE(server.battleResults.empty()) << (actions >= maxActions
+		? "battle did not finish in " + std::to_string(maxActions) + " actions"
+		: "battle ended without a result after " + std::to_string(actions) + " actions");
 	const auto & result = server.battleResults.front();
 	std::cout << "DUEL_RESULT seed=" << seed << " L=" << sides[BattleSide::ATTACKER].aiName << " R=" << sides[BattleSide::DEFENDER].aiName
 		<< " winner=" << (result.winner == BattleSide::ATTACKER ? "L" : result.winner == BattleSide::DEFENDER ? "R" : "draw")
