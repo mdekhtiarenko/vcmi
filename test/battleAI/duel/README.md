@@ -30,6 +30,9 @@ same passport continue in the same folder. One run at a time per folder: a secon
 
 - `duel.json` (in `--config`): the factions, the hero (his starting skills go to both sides), the AIs, the number of seeds.
 - `stages/<stage>/stage.json` (in `--config`): creature levels, weeks of growth, upgraded or not, and the bonus of the unequal fights.
+- The setups in this folder: the nine factions, hero `core:lordHaart`, 3 seeds; stages `early` (levels 1-4, 1 week, base
+  creatures), `mid` (levels 1-6, 3 weeks, upgraded), `late` (levels 1-7, 5 weeks, upgraded), unequal bonus 25%. Army sizes are not
+  stored: the test computes them from the game data at run time.
 - `run_stages.py`: the runner, the statistics and the report. `run.sh` starts it.
 
 ## Method
