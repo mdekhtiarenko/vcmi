@@ -2,7 +2,7 @@
 """Runs the stage duels of AIDuelTest and writes manifest.json, results.tsv, armies.tsv and report.md.
 
 Every battle is one `vcmitest` process (AIDuelTest.WholeBattleBetweenTwoAIs), configured through VCMI_DUEL_* variables.
-The stages live in stages/<name>/stage.json, shared settings in duel.json. Army sizes are computed by the test itself
+The stages are read from <config>/stages/<name>/stage.json, shared settings from <config>/duel.json (--config, default this folder). Army sizes are computed by the test itself
 from the game data, so nothing derived from the game files is stored in the repository. Results go to results/ (ignored by git).
 
 manifest.json is the passport of the run: AIs, VCMI_* variables, git commit, hashes of the test binary and its libraries,
@@ -31,8 +31,7 @@ FIELDS = list(KEY) + ["ai_l", "ai_r", "mcts_hash", "mcts_c", "mcts_seed", "outco
                       "l_avg_ms", "r_avg_ms", "l_max_ms", "r_max_ms", "l_start", "l_kept", "r_start", "r_kept", "margin", "margin_ai", "mcts_decisions", "mcts_capped",
                       "rejected", "rc", "raw"]
 # outcome of a battle: win (either side), draw, limit_draw (stopped by --max-actions: counted as a draw, listed apart and its
-# log kept in limit_draws/ to look into; column limit is "actions", or "actions_unconfirmed" for a vcmitest that does not print
-# DUEL_LIMIT and stopped at exactly --max-actions), timeout (stopped by --timeout: depends on the machine, so not a result and
+# log kept in limit_draws/ to look into; column limit is "actions"; older results may hold "actions_unconfirmed"), timeout (stopped by --timeout: depends on the machine, so not a result and
 # run again by --retry-failed), rejected (the server refused an action), crash (any other end without a result)
 FINISHED = ("win", "draw", "limit_draw")
 OUTCOMES = FINISHED + ("timeout", "rejected", "crash")
@@ -45,10 +44,14 @@ RUNNER_ENV = {"VCMI_DUEL_STAGE", "VCMI_DUEL_LEVELS", "VCMI_DUEL_WEEKS", "VCMI_DU
 MCTS_MAX_MS_DEFAULT = "60000"
 
 
-def load_config():
-    cfg = json.loads((HERE / "duel.json").read_text())
+def load_config(conf=HERE):
+    """Reads duel.json and stages/<name>/stage.json from conf (by default next to this script)."""
+    conf = Path(conf)
+    if not (conf / "duel.json").is_file() or not (conf / "stages").is_dir():
+        sys.exit(f"no duel configs in {conf}: it needs duel.json and stages/<name>/stage.json (pass --config DIR)")
+    cfg = json.loads((conf / "duel.json").read_text())
     stages = {}
-    for d in sorted((HERE / "stages").iterdir()):
+    for d in sorted((conf / "stages").iterdir()):
         if (d / "stage.json").is_file():
             stages[d.name] = json.loads((d / "stage.json").read_text())
     return cfg, dict(sorted(stages.items(), key=lambda kv: (kv[1]["weeks"], kv[1]["levels"])))
@@ -189,8 +192,9 @@ def make_passport(cfg, stages, args):
 
 # passport entries that only warn when they change: the binary, library and config hashes already catch any change of the battle
 # code and data, the memory limit only decides whether a battle is killed (then it is a crash, not a result), and the number of
-# battles in parallel no longer changes MCTS's play, as its budget is iterations (the decisions that hit the time cap are counted)
-SOFT = ("git", "mem_limit", "par")
+# battles in parallel no longer changes MCTS's play, as its budget is iterations (the decisions that hit the time cap are counted);
+# --timeout only decides which battles are stopped, and those are not results but retried, so a retry may use a longer one
+SOFT = ("git", "mem_limit", "par", "timeout")
 
 
 def passport_diff(old, new):
@@ -295,7 +299,6 @@ def run_job(j, cfg, args):
                ai_l=args.ai_left, ai_r=args.ai_right, mcts_hash=args.mcts_hash, mcts_c=mc, mcts_seed=mseed,
                mcts_decisions=decisions, mcts_capped=capped,
                rejected=len(re.findall(r"DUEL_REJECTED", out)), winner="", winner_faction="")
-    old_cap = re.search(r"did not finish in (\d+) actions", out)
     if res:
         kv = dict(x.split("=", 1) for x in res.group(0).split()[1:] if "=" in x)
         w = kv.get("winner", "")
@@ -316,15 +319,11 @@ def run_job(j, cfg, args):
         # depends on the machine and its load, so not a result: --retry-failed runs it again
         outcome = "timeout"
         row.update(ms=args.timeout * 1000)
-    elif old_cap and int(old_cap.group(1)) == args.max_actions:
-        # a vcmitest without DUEL_LIMIT stopped at exactly this cap; it prints the same for a battle that ended without a
-        # result earlier, so the limit is marked as not confirmed
-        outcome = "limit_draw"
-        row.update(limit="actions_unconfirmed", winner="draw", actions=old_cap.group(1))
     elif row["rejected"]:
         outcome = "rejected"
     else:
-        # includes a vcmitest whose own cap differs from --max-actions, and a battle that ended without a result
+        # includes a battle that ended without a result, and "did not finish in N actions" without DUEL_LIMIT: every vcmitest that
+        # reads VCMI_DUEL_MAX_ACTIONS prints DUEL_LIMIT at the cap, so without it the battle stopped for another reason
         outcome = "crash"
     row["outcome"] = outcome
     full = dict.fromkeys(FIELDS, "") | {k: str(v) for k, v in row.items()}
@@ -504,7 +503,8 @@ def t975(df):
 
 def margin_ci(rows, group):
     """Mean signed margin with a 95% t interval over independent groups: the battles of one group (e.g. both sides of a pair
-    with one seed) share their armies, so each group counts once, by its mean. Fewer than 3 groups give no interval."""
+    with one seed) share their armies, so each group counts once, by its mean, in the mean and in the interval. Fewer than
+    3 groups give no interval."""
     groups = {}
     for r in rows:
         if r["margin"] != "":
@@ -512,14 +512,14 @@ def margin_ci(rows, group):
     if not groups:
         return "-"
     n = sum(len(g) for g in groups.values())
-    m = sum(x for g in groups.values() for x in g) / n
     k = len(groups)
-    if k < 3:
-        return f"{m:+.3f} (n={n}; no interval: {k} independent group{'s' if k > 1 else ''}, needs 3)"
     gm = [sum(g) / len(g) for g in groups.values()]
+    # the mean of the group means, the same mean the interval is built around
     mg = sum(gm) / k
+    if k < 3:
+        return f"{mg:+.3f} (n={n}; no interval: {k} independent group{'s' if k > 1 else ''}, needs 3)"
     h = t975(k - 1) * math.sqrt(sum((x - mg) ** 2 for x in gm) / (k - 1)) / math.sqrt(k)
-    return f"{m:+.3f} [{mg - h:+.3f}; {mg + h:+.3f}] (n={n}, {k} groups)"
+    return f"{mg:+.3f} [{mg - h:+.3f}; {mg + h:+.3f}] (n={n}, {k} groups)"
 
 
 def by_pair_seed(r):
@@ -555,6 +555,11 @@ def report(out_dir, cfg, stages, args):
     if capped:
         L.append(f"**MCTS hit its time cap** in {capped} of {sum(int(r['mcts_decisions'] or 0) for r in rows if r['stage'] in stages)} "
                  f"decisions: they used fewer iterations than set.\n")
+    uncounted = sum(1 for r in rows if r["stage"] in stages and r["outcome"] in FINISHED and r.get("mcts_seed", "-") not in ("", "-")
+                    and r.get("mcts_decisions", "") == "")
+    if uncounted:
+        L.append(f"**MCTS's time cap was not counted** in {uncounted} battles: VCMI_MCTS_STATS was set by you, so the runner "
+                 f"did not read MCTS's per-decision lines.\n")
     timeouts = sum(1 for r in rows if r["outcome"] == "timeout" and r["stage"] in stages)
     if timeouts:
         L.append(f"**{timeouts} battles were stopped by --timeout**: not a result, they are left out of the statistics; "
@@ -689,8 +694,11 @@ def report(out_dir, cfg, stages, args):
 def main():
     if sys.version_info < (3, 9):
         sys.exit("run_stages.py needs Python 3.9 or newer")
-    cfg, stages = load_config()
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", default=str(HERE))
+    cfg, stages = load_config(pre.parse_known_args()[0].config)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", default=str(HERE), help="folder with duel.json and stages/<name>/stage.json (default %(default)s)")
     ap.add_argument("--stage", action="append", choices=list(stages), help="stage to run (repeatable, default all)")
     ap.add_argument("--seeds", type=int, default=cfg["seeds"], help="battles per pair, side and variant (default %(default)s)")
     ap.add_argument("--par", type=int, default=6, help="parallel battles (default %(default)s)")
@@ -699,7 +707,7 @@ def main():
     ap.add_argument("--ai-right", default=cfg["ais"]["right"])
     ap.add_argument("--out", default=str(HERE / "results"), help="result directory (default %(default)s)")
     ap.add_argument("--mem-limit", default=None, help="MemoryMax for every battle via systemd-run, e.g. 1G")
-    ap.add_argument("--timeout", type=int, default=1800, help="seconds per battle; a battle stopped by it counts as a marked draw")
+    ap.add_argument("--timeout", type=int, default=1800, help="seconds per battle; a battle stopped by it is not a result, --retry-failed runs it again")
     ap.add_argument("--max-actions", type=int, default=5000,
                     help="actions per battle (VCMI_DUEL_MAX_ACTIONS); a battle that reaches it counts as a marked draw")
     ap.add_argument("--dry-run", action="store_true", help="only count the battles")
@@ -777,8 +785,13 @@ def main():
                 if line not in known_armies:
                     known_armies.add(line)
                     append_line(out_dir / "armies.tsv", line)
-            if log:
-                (out_dir / ("limit_draws" if row["outcome"] == "limit_draw" else "failures") / log_name(j)).write_text(log)
+            # the battle's log goes to one folder; a log left there by an earlier try of the same battle is removed
+            dest = "limit_draws" if row["outcome"] == "limit_draw" else "failures"
+            for folder in ("limit_draws", "failures"):
+                if log and folder == dest:
+                    (out_dir / folder / log_name(j)).write_text(log)
+                else:
+                    (out_dir / folder / log_name(j)).unlink(missing_ok=True)
             count += 1
             if count % 100 == 0 or count == len(jobs):
                 print(f"  {count}/{len(jobs)} done, {time.time() - started:.0f} s", flush=True)
