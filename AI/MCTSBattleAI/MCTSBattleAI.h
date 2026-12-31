@@ -191,7 +191,9 @@ enum class MCTSTier : uint8_t
 struct MCTSActionRank
 {
 	MCTSTier tier = MCTSTier::MOVE;
-	double prior = 0; ///< share of the search the quick estimates give the action; the priors of a list sum to 1
+	/// share of the search the quick estimates give the action; the priors of a list sum to 1, an always-keep action
+	/// has at least 0.03 / (their number), an attack on a blind, paralysed or petrified unit less than one on an active unit
+	double prior = 0;
 	/// in the set no pruning may drop: defend, wait, the best attack on each enemy, the unit's own spells and heals, one
 	/// cast of every hero spell
 	bool alwaysKeep = false;

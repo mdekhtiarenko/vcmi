@@ -2458,6 +2458,17 @@ std::vector<MCTSActionRank> CMCTSBattleAI::rankActions(const HypotheticBattle & 
 		return a.aims.empty() || a.aims.front().first < 0 ? nullptr : state.battleGetUnitByID(a.aims.front().first);
 	};
 
+	// damage ends blind, paralysis and petrification, so an attack on such a unit is kept but not tried first
+	std::map<uint32_t, bool> disabledTargets;
+	auto disabled = [&](uint32_t targetId)
+	{
+		const auto it = disabledTargets.find(targetId);
+		if(it != disabledTargets.end())
+			return it->second;
+		const auto * target = state.battleGetUnitByID(targetId);
+		return disabledTargets[targetId] = target && target->hasBonusOfType(BonusType::NOT_ACTIVE);
+	};
+
 	// the best attack on each enemy, and for each enemy no attack reaches the move that ends nearest to it
 	std::map<uint32_t, size_t> bestAttack;
 	std::map<uint32_t, size_t> bestMove;
@@ -2512,11 +2523,8 @@ std::vector<MCTSActionRank> CMCTSBattleAI::rankActions(const HypotheticBattle & 
 		case Kind::ATTACK:
 			if(bestAttack.at(a.targetId) == i)
 			{
-				// damage ends blind, paralysis and petrification, so an attack on such a unit is kept but not tried first
-				const auto * target = state.battleGetUnitByID(a.targetId);
-				const bool disabled = target && target->hasBonusOfType(BonusType::NOT_ACTIVE);
 				r.alwaysKeep = true;
-				r.tier = a.rolloutValue > 0 && !disabled ? MCTSTier::BEST : MCTSTier::BASE;
+				r.tier = a.rolloutValue > 0 && !disabled(a.targetId) ? MCTSTier::BEST : MCTSTier::BASE;
 			}
 			else
 				r.tier = MCTSTier::ATTACK;
@@ -2558,7 +2566,8 @@ std::vector<MCTSActionRank> CMCTSBattleAI::rankActions(const HypotheticBattle & 
 		switch(a.kind)
 		{
 		case Kind::ATTACK:
-			attacks.members.emplace_back(i, a.rolloutValue / scale);
+			// an attack on a disabled unit below every attack on an active one: its value is often the highest
+			attacks.members.emplace_back(i, a.rolloutValue / scale - (disabled(a.targetId) ? 1 : 0));
 			break;
 		case Kind::HERO_SPELL:
 			if(a.spellScore > 0)
@@ -2597,6 +2606,46 @@ std::vector<MCTSActionRank> CMCTSBattleAI::rankActions(const HypotheticBattle & 
 			sum += std::exp((member.second - top) / g->temperature);
 		for(const auto & [index, score] : g->members)
 			ranks[index].prior = g->share / totalShare * std::exp((score - top) / g->temperature) / sum;
+	}
+
+	// every always-keep action gets at least keptFloor / (their number), so that a prior-led search does not starve the
+	// actions no pruning may drop; the mass comes from the other priors in proportion, and a kept prior that this
+	// scaling would take below the floor is set to the floor as well
+	const double keptFloor = 0.03;
+	const auto keptCount = std::ranges::count_if(ranks, [](const MCTSActionRank & r) { return r.alwaysKeep; });
+	if(keptCount > 0)
+	{
+		const double minPrior = keptFloor / static_cast<double>(keptCount);
+		std::vector<bool> atFloor(ranks.size(), false);
+		while(true)
+		{
+			double floorMass = 0;
+			double freeMass = 0;
+			for(size_t i = 0; i < ranks.size(); ++i)
+			{
+				if(atFloor[i])
+					floorMass += minPrior;
+				else
+					freeMass += ranks[i].prior;
+			}
+			if(freeMass <= 0)
+				throw std::logic_error("rankActions: no prior left besides the floor of the always-keep actions");
+			const double factor = (1 - floorMass) / freeMass;
+			bool raised = false;
+			for(size_t i = 0; i < ranks.size(); ++i)
+			{
+				if(!atFloor[i] && ranks[i].alwaysKeep && ranks[i].prior * factor < minPrior)
+				{
+					atFloor[i] = true;
+					raised = true;
+				}
+			}
+			if(raised)
+				continue;
+			for(size_t i = 0; i < ranks.size(); ++i)
+				ranks[i].prior = atFloor[i] ? minPrior : ranks[i].prior * factor;
+			break;
+		}
 	}
 
 	std::vector<size_t> order(legal.size());
