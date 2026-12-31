@@ -3,8 +3,9 @@
  *
  * MCTSBattleAI::rankActions, the tier order and prior that the search's selection strategies widen over, the
  * "expandall" selection: every root action is tried once, in list order, before any is tried again, and the "pw"
- * selection: the root gets k(n) children in widenOrder, besides the always-keep actions. Also the settings the "pw"
- * variables give, and that a stats file changes no decision.
+ * selection: a node gets k(n) children in widenOrder besides the always-keep actions (defend, wait, the unit's own
+ * spells), which take no place in k. Also the settings the "pw" variables give, and that a stats file changes no
+ * decision.
  *
  * License: GNU General Public License v2.0 or later
  */
@@ -80,6 +81,7 @@ public:
 	const CStack * griffin = nullptr;
 	const CStack * lonePikeman = nullptr;
 	const CStack * pikemen = nullptr;
+	const CStack * ogreMagi = nullptr;
 	SpellID forceField;
 
 	/// Our griffins in reach of a lone pikeman they kill and out of reach of a unit of 25 pikemen; our hero knows Slow,
@@ -118,6 +120,23 @@ public:
 		ASSERT_EQ(battle()->battleActiveUnit()->unitId(), griffin->unitId());
 	}
 
+	/// Our ogre magi, who can cast Bloodlust on themselves or our pikemen, in reach of a lone pikeman and out of reach of
+	/// a unit of 25 pikemen; our hero knows no spell. The ogre magi act first.
+	void setUpOgreMagi()
+	{
+		startGame();
+		gameHandler->randomizer->setSeed(1);
+		startBattle();
+		battle()->stacks.clear();
+		ogreMagi = addStack(BattleSide::ATTACKER, creatureByName("core:ogreMage"), BattleHex(1, 5), 10);
+		addStack(BattleSide::ATTACKER, creatureByName("core:pikeman"), BattleHex(1, 8), 25);
+		lonePikeman = addStack(BattleSide::DEFENDER, creatureByName("core:pikeman"), BattleHex(4, 5), 1);
+		pikemen = addStack(BattleSide::DEFENDER, creatureByName("core:pikeman"), BattleHex(15, 8), 25);
+		gameHandler->activities->addActivity(std::make_shared<BattleActivity>(gameHandler.get(), battle()));
+		beginCombat();
+		ASSERT_EQ(battle()->battleActiveUnit()->unitId(), ogreMagi->unitId());
+	}
+
 	/// Settings without hero casts, as in the duels of a hero with no spellbook
 	static CMCTSBattleAI::Settings noSpells()
 	{
@@ -136,7 +155,7 @@ public:
 		ai->battleStart(BattleID(0), attackerSideHero, defenderSideHero, int3(4, 4, 0), attackerSideHero, defenderSideHero, BattleSide::ATTACKER, false);
 	}
 
-	/// One decision of the griffins with these settings and `iterations` iterations, on a new tree
+	/// One decision of the unit that acts first with these settings and `iterations` iterations, on a new tree
 	CMCTSBattleAI::DecisionStats decide(CMCTSBattleAI::Settings settings, int iterations)
 	{
 		settings.iterations = iterations;
@@ -144,7 +163,7 @@ public:
 		settings.rolloutRounds = 1;
 		settings.reuseTree = false;
 		startAI(settings);
-		ai->activeStack(BattleID(0), griffin);
+		ai->activeStack(BattleID(0), battle()->battleGetStackByID(battle()->battleActiveUnit()->unitId()));
 		return ai->decisions.at(0);
 	}
 
@@ -211,8 +230,10 @@ TEST_F(MCTSRankActionsTest, PriorsSumToOneAndRanksOrderTheList)
 	EXPECT_EQ(*positions.rbegin(), static_cast<int>(actions.size()) - 1);
 }
 
-/// Defend, wait, the best attack on each enemy and one cast of every hero spell are kept, a move is not
-TEST_F(MCTSRankActionsTest, AlwaysKeepSetHasOneOfEachKind)
+/// Defend and wait are kept; moves, attacks and hero casts are not. The best attack on each enemy is in the BEST tier,
+/// so it comes first among the actions a widening node opens through k(n), and one cast of every hero spell is in the
+/// BEST or BASE tier
+TEST_F(MCTSRankActionsTest, AlwaysKeepSetIsDefendWaitAndTheUnitsOwnActions)
 {
 	setUpBattle();
 	startAI(CMCTSBattleAI::Settings());
@@ -220,10 +241,10 @@ TEST_F(MCTSRankActionsTest, AlwaysKeepSetHasOneOfEachKind)
 	const auto ranks = rank(actions);
 	ASSERT_EQ(ranks.size(), actions.size());
 
-	std::map<uint32_t, double> bestAttackValue;
-	std::map<uint32_t, int> keptAttacks;
-	std::map<SpellID, int> keptCasts;
+	std::map<uint32_t, size_t> bestAttack;
+	std::map<SpellID, int> earlyCasts;
 	std::set<SpellID> spells;
+	int passive = 0;
 	for(size_t i = 0; i < actions.size(); ++i)
 	{
 		const MCTSAction & a = actions[i];
@@ -232,37 +253,74 @@ TEST_F(MCTSRankActionsTest, AlwaysKeepSetHasOneOfEachKind)
 		case MCTSAction::Kind::DEFEND:
 		case MCTSAction::Kind::WAIT:
 			EXPECT_TRUE(ranks[i].alwaysKeep) << a.toString();
+			passive++;
 			break;
 		case MCTSAction::Kind::MOVE:
 			EXPECT_FALSE(ranks[i].alwaysKeep) << a.toString();
 			break;
 		case MCTSAction::Kind::ATTACK:
-			if(!bestAttackValue.contains(a.targetId) || a.rolloutValue > bestAttackValue[a.targetId])
-				bestAttackValue[a.targetId] = a.rolloutValue;
-			if(ranks[i].alwaysKeep)
-				keptAttacks[a.targetId]++;
+			EXPECT_FALSE(ranks[i].alwaysKeep) << a.toString();
+			if(!bestAttack.contains(a.targetId) || a.rolloutValue > actions[bestAttack[a.targetId]].rolloutValue)
+				bestAttack[a.targetId] = i;
 			break;
 		case MCTSAction::Kind::HERO_SPELL:
+			EXPECT_FALSE(ranks[i].alwaysKeep) << a.toString();
 			spells.insert(a.spell);
-			if(ranks[i].alwaysKeep)
-				keptCasts[a.spell]++;
-			if(a.spellScore > 0)
-				EXPECT_TRUE(ranks[i].alwaysKeep) << a.toString();
+			if(ranks[i].tier == MCTSTier::BEST || ranks[i].tier == MCTSTier::BASE)
+				earlyCasts[a.spell]++;
 			break;
 		default:
+			EXPECT_TRUE(ranks[i].alwaysKeep) << a.toString();
 			break;
 		}
 	}
-	for(size_t i = 0; i < actions.size(); ++i)
-		if(actions[i].kind == MCTSAction::Kind::ATTACK && ranks[i].alwaysKeep)
-			EXPECT_EQ(actions[i].rolloutValue, bestAttackValue.at(actions[i].targetId)) << actions[i].toString();
-
-	EXPECT_EQ(bestAttackValue.size(), keptAttacks.size());
-	for(const auto & [target, count] : keptAttacks)
-		EXPECT_EQ(count, 1) << "attacks kept on unit " << target;
+	EXPECT_EQ(passive, 2);
+	ASSERT_TRUE(bestAttack.contains(lonePikeman->unitId()));
+	for(const auto & [target, index] : bestAttack)
+		EXPECT_EQ(ranks[index].tier, MCTSTier::BEST) << actions[index].toString();
 	ASSERT_TRUE(spells.contains(forceField));
 	for(const auto & spell : spells)
-		EXPECT_EQ(keptCasts[spell], 1) << spell.toSpell()->getJsonKey();
+		EXPECT_GE(earlyCasts[spell], 1) << spell.toSpell()->getJsonKey();
+}
+
+/// A unit's own spell casts are kept with defend and wait. Under "pw" a root visited n times has every kept action and
+/// at most k(n) others: with |G| kept actions and I iterations, at most |G| + k(I) children
+TEST_F(MCTSRankActionsTest, OwnSpellCastsAreKeptAndTakeNoPlaceInK)
+{
+	setUpOgreMagi();
+	startAI(noSpells());
+	const auto actions = ai->treeActions(BattleID(0), ogreMagi);
+	const auto ranks = rank(actions);
+	ASSERT_EQ(ranks.size(), actions.size());
+	int casts = 0;
+	for(size_t i = 0; i < actions.size(); ++i)
+	{
+		const auto kind = actions[i].kind;
+		const bool own = kind == MCTSAction::Kind::DEFEND || kind == MCTSAction::Kind::WAIT || kind == MCTSAction::Kind::CREATURE_SPELL;
+		EXPECT_EQ(ranks[i].alwaysKeep, own) << actions[i].toString();
+		if(kind == MCTSAction::Kind::CREATURE_SPELL)
+			casts++;
+	}
+	ASSERT_GT(casts, 0);
+	const int kept = casts + 2;
+
+	CMCTSBattleAI::Settings widening = noSpells();
+	widening.selection = CMCTSBattleAI::Settings::Selection::PROGRESSIVE_WIDENING;
+	const int iterations = kept + 8;
+	const auto pw = decide(widening, iterations);
+	ASSERT_FALSE(pw.timedOut);
+	ASSERT_EQ(pw.rootVisits.size(), actions.size());
+	EXPECT_EQ(pw.widenKept, kept);
+	EXPECT_EQ(pw.widenK, static_cast<int>(std::ceil(std::pow(iterations + 1.0, 0.5))));
+	int keptTried = 0;
+	int othersTried = 0;
+	for(size_t i = 0; i < actions.size(); ++i)
+		if(pw.rootVisits[i] > 0)
+			(ranks[i].alwaysKeep ? keptTried : othersTried)++;
+	EXPECT_EQ(keptTried, kept);
+	EXPECT_GE(othersTried, 1);
+	EXPECT_LE(othersTried, pw.widenK);
+	EXPECT_LE(pw.widenTried, kept + pw.widenK);
 }
 
 /// With no more iterations than root actions, every iteration adds the next root action's child, so each child has one
@@ -293,8 +351,8 @@ TEST_F(MCTSRankActionsTest, ExpandAllTriesEveryRootActionOnceInListOrder)
 }
 
 /// An always-keep action listed behind its rank: "pw" tries it within rank + 1 iterations, because the always-keep
-/// actions come first in widenOrder, by rank, and are allowed at the root besides k(n); "expandall" with as many
-/// iterations tries only the actions listed before it
+/// actions come first in widenOrder, by rank, and are open besides k(n); "expandall" with as many iterations tries only
+/// the actions listed before it
 TEST_F(MCTSRankActionsTest, WideningTriesAKeptActionThatExpandAllDoesNotReach)
 {
 	setUpBattle();
@@ -329,9 +387,9 @@ TEST_F(MCTSRankActionsTest, WideningTriesAKeptActionThatExpandAllDoesNotReach)
 		EXPECT_EQ(all.rootVisits[i], static_cast<int>(i) < iterations ? 1 : 0) << actions[i].toString();
 }
 
-/// "pw" with the always-keep actions allowed besides k(n) at the root (VCMI_MCTS_PW_KEEP root and 1) gives the root
-/// every always-keep action and at most k(n) others, the first others in widenOrder; with KEEP 0 it gives the root at
-/// most k(n) children, the first in widenOrder
+/// "pw" with the always-keep actions open besides k(n) at the root (VCMI_MCTS_PW_KEEP 1, the default, and root) gives
+/// the root every always-keep action and at most k(n) others, the first others in widenOrder, which start with the BEST
+/// tier: the scored hero casts and the best attack; with KEEP 0 it gives the root at most k(n) children, the first in widenOrder
 TEST_F(MCTSRankActionsTest, WideningKeepsTheRootWithinKOfN)
 {
 	using WidenKeep = CMCTSBattleAI::Settings::WidenKeep;
@@ -348,6 +406,15 @@ TEST_F(MCTSRankActionsTest, WideningKeepsTheRootWithinKOfN)
 		if(!ranks[i].alwaysKeep)
 			others.push_back(i);
 	const int kept = static_cast<int>(actions.size() - others.size());
+	// the best attack comes first among the others, after only the hero casts the quick estimate scores (Slow here)
+	const auto firstAttack = std::ranges::find_if(others, [&actions](size_t i) { return actions[i].kind == MCTSAction::Kind::ATTACK; });
+	ASSERT_NE(firstAttack, others.end());
+	EXPECT_EQ(ranks[*firstAttack].tier, MCTSTier::BEST) << actions[*firstAttack].toString();
+	for(auto it = others.begin(); it != firstAttack; ++it)
+	{
+		EXPECT_EQ(actions[*it].kind, MCTSAction::Kind::HERO_SPELL) << actions[*it].toString();
+		EXPECT_EQ(ranks[*it].tier, MCTSTier::BEST) << actions[*it].toString();
+	}
 	const int iterations = kept + 20;
 	const int k = static_cast<int>(std::ceil(std::pow(iterations + 1.0, 0.5)));
 	ASSERT_LT(k + kept, static_cast<int>(actions.size()));
@@ -356,7 +423,7 @@ TEST_F(MCTSRankActionsTest, WideningKeepsTheRootWithinKOfN)
 	widening.selection = CMCTSBattleAI::Settings::Selection::PROGRESSIVE_WIDENING;
 	widening.widenC = 1;
 	widening.widenAlpha = 0.5;
-	for(const auto keep : {WidenKeep::ROOT, WidenKeep::EVERY_NODE})
+	for(const auto keep : {WidenKeep::EVERY_NODE, WidenKeep::ROOT})
 	{
 		widening.widenKeep = keep;
 		const auto pw = decide(widening, iterations);
@@ -373,6 +440,7 @@ TEST_F(MCTSRankActionsTest, WideningKeepsTheRootWithinKOfN)
 		EXPECT_GE(othersTried, 1);
 		EXPECT_LE(othersTried, pw.widenK);
 		EXPECT_EQ(pw.widenTried, keptTried + othersTried);
+		EXPECT_LE(pw.widenTried, kept + pw.widenK);
 		for(size_t position = 0; position < others.size(); ++position)
 			EXPECT_EQ(pw.rootVisits[others[position]] > 0, static_cast<int>(position) < othersTried) << actions[others[position]].toString();
 	}
@@ -388,8 +456,8 @@ TEST_F(MCTSRankActionsTest, WideningKeepsTheRootWithinKOfN)
 		EXPECT_EQ(strict.rootVisits[order[position]] > 0, static_cast<std::ptrdiff_t>(position) < tried) << actions[order[position]].toString();
 }
 
-/// widenOrder: the always-keep actions by rank, the other BEST and BASE actions by rank, then the ATTACK, SPELL and
-/// MOVE tiers in turns, each by rank
+/// widenOrder: the always-keep actions by rank, the other BEST and BASE actions by rank (the best attacks first), then
+/// the ATTACK, SPELL and MOVE tiers in turns, each by rank
 TEST(MCTSWidenOrderTest, KeptFirstThenTheOtherTiersTakeTurns)
 {
 	auto make = [](MCTSTier tier, bool keep, int rank)
@@ -402,7 +470,7 @@ TEST(MCTSWidenOrderTest, KeptFirstThenTheOtherTiersTakeTurns)
 	};
 	const std::vector<MCTSActionRank> ranks{
 		make(MCTSTier::MOVE, false, 7),
-		make(MCTSTier::BEST, true, 0), // the best attack on an enemy
+		make(MCTSTier::BEST, false, 0), // the best attack on an enemy
 		make(MCTSTier::ATTACK, false, 3),
 		make(MCTSTier::BASE, false, 1), // a move towards an enemy out of reach
 		make(MCTSTier::ATTACK, false, 4),
@@ -410,12 +478,12 @@ TEST(MCTSWidenOrderTest, KeptFirstThenTheOtherTiersTakeTurns)
 		make(MCTSTier::MOVE, false, 6),
 		make(MCTSTier::ATTACK, false, 5),
 	};
-	const std::vector<size_t> expected{1, 5, 3, 2, 6, 4, 0, 7};
+	const std::vector<size_t> expected{5, 1, 3, 2, 6, 4, 0, 7};
 	EXPECT_EQ(CMCTSBattleAI::widenOrder(ranks), expected);
 }
 
-/// With every enemy in reach the always-keep set has no move; "pw" still tries a move at a small budget, because the
-/// other hexes of the attacks and the moves take turns in widenOrder
+/// With every enemy in reach "pw" still tries a move at a small budget, because the other hexes of the attacks and the
+/// moves take turns in widenOrder after the best attacks
 TEST_F(MCTSRankActionsTest, WideningTriesAMoveWhenEveryEnemyIsInReach)
 {
 	setUpAllInReach();
@@ -502,7 +570,7 @@ TEST_F(MCTSRankActionsTest, StatsFileChangesNoDecision)
 		const std::string line = text.str();
 		std::vector<std::string> fields{" sumsq=", " rank=", " attacks=", " moves=", " unitspells=", " passive="};
 		if(selection == CMCTSBattleAI::Settings::Selection::PROGRESSIVE_WIDENING)
-			fields.insert(fields.end(), {" pwk=", " pwtried=", " pwkeep=", " ties=", " pwheldback="});
+			fields.insert(fields.end(), {" pwk=", " pwtried=", " pwkeep=", " ties="});
 		for(const auto & field : fields)
 			EXPECT_NE(line.find(field), std::string::npos) << field << " in " << line;
 	}
@@ -524,7 +592,7 @@ TEST(MCTSSettingsTest, WideningVariablesReachTheSettings)
 		EXPECT_EQ(s.selection, Settings::Selection::EXPAND_ALL);
 		EXPECT_EQ(s.widenC, 1.0);
 		EXPECT_EQ(s.widenAlpha, 0.5);
-		EXPECT_EQ(s.widenKeep, Settings::WidenKeep::ROOT);
+		EXPECT_EQ(s.widenKeep, Settings::WidenKeep::EVERY_NODE);
 		EXPECT_EQ(s.widenBias, 0.0);
 	}
 	{
@@ -541,8 +609,8 @@ TEST(MCTSSettingsTest, WideningVariablesReachTheSettings)
 		EXPECT_EQ(s.widenBias, 0.125);
 	}
 	{
-		ScopedEnv keep("VCMI_MCTS_PW_KEEP", "1");
-		EXPECT_EQ(Settings::fromEnvironment().widenKeep, Settings::WidenKeep::EVERY_NODE);
+		ScopedEnv keep("VCMI_MCTS_PW_KEEP", "root");
+		EXPECT_EQ(Settings::fromEnvironment().widenKeep, Settings::WidenKeep::ROOT);
 	}
 	const std::vector<std::pair<std::string, std::string>> wrong{
 		{"VCMI_MCTS_SELECT", "widen"},
