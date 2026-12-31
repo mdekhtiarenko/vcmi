@@ -169,6 +169,27 @@ struct MCTSEnemyHero
 	static int32_t massLevel(const SpellID & id);
 };
 
+/// Where CMCTSBattleAI::rankActions puts an action in the order a node widens over; a lower tier comes first
+enum class MCTSTier : uint8_t
+{
+	BEST, ///< the best attack on each enemy that can act, when its attack value is positive; the hero casts the quick estimate scores above 0
+	BASE, ///< the rest of the always-keep set, and one move towards each enemy the unit can't attack
+	ATTACK, ///< every other attack
+	SPELL, ///< every other hero cast
+	MOVE ///< every other move
+};
+
+/// How CMCTSBattleAI::rankActions ranks one action of a list
+struct MCTSActionRank
+{
+	MCTSTier tier = MCTSTier::MOVE;
+	double prior = 0; ///< share of the search the quick estimates give the action; the priors of a list sum to 1
+	/// in the set no pruning may drop: defend, wait, the best attack on each enemy, the unit's own spells and heals, one
+	/// cast of every hero spell
+	bool alwaysKeep = false;
+	int rank = 0; ///< position in the order by tier, then prior (higher first), then position in the list; 0 is first
+};
+
 /// Predicted state of every unit after an action, used to compare the search model with the server
 struct MCTSPrediction
 {
@@ -279,6 +300,9 @@ public:
 	/// spells), with the same knowledge of the enemy hero as generateSpellActions; casts on hexes that touch the same
 	/// units count once, except for spells that place an obstacle
 	static std::vector<MCTSAction> generateAllHeroSpellActions(std::shared_ptr<HypotheticBattle> hb, const battle::Unit * unit, const MCTSEnemyHero * enemyHero = nullptr);
+	/// Tier, prior and always-keep flag of every action of `legal`, the actions of one unit whose turn it is in `state`.
+	/// The prior is a softmax of the quick estimates within groups of actions of one kind, each group with a fixed share
+	static std::vector<MCTSActionRank> rankActions(const HypotheticBattle & state, const std::vector<MCTSAction> & legal, const DamageCache & cache);
 	/// The spells a master genie may cast at `subject`, in the order of scripts/battleAction/randomSpell.lua
 	static std::vector<const CSpell *> genieSpells(const CBattleInfoCallback & battle, const battle::Unit * caster, const battle::Unit * subject);
 	/// Applies an action of the active unit and passes the turn to the next unit (starting a new round if needed).

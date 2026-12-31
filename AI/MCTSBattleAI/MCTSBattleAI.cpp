@@ -2371,6 +2371,193 @@ std::vector<MCTSAction> CMCTSBattleAI::treeActions(const BattleID & battleID, co
 	return treeActionsOf(hb, stack, cache, &spellRoll);
 }
 
+namespace
+{
+/// Whether a unit carries an effect of a positive spell, or with `positive` false of a negative one
+bool hasSpellEffect(const battle::Unit & u, bool positive)
+{
+	for(const auto & b : *u.getBonuses(Selector::sourceTypeSel(BonusSource::SPELL_EFFECT)))
+	{
+		const SpellID id = b->sid.as<SpellWithMasteryID>().getSpellID();
+		const CSpell * spell = id.hasValue() ? id.toSpell() : nullptr;
+		if(spell && (positive ? spell->isPositive() : spell->isNegative()))
+			return true;
+	}
+	return false;
+}
+}
+
+std::vector<MCTSActionRank> CMCTSBattleAI::rankActions(const HypotheticBattle & state, const std::vector<MCTSAction> & legal, const DamageCache & cache)
+{
+	using Kind = MCTSAction::Kind;
+	std::vector<MCTSActionRank> ranks(legal.size());
+	if(legal.empty())
+		return ranks;
+	const auto * unit = state.battleGetUnitByID(legal.front().unitId);
+	if(!unit)
+		throw std::logic_error("rankActions: the acting unit is not in the battle");
+	const BattleSide unitSide = unit->unitSide();
+	const BattleSide enemySide = unitSide == BattleSide::ATTACKER ? BattleSide::DEFENDER : BattleSide::ATTACKER;
+	// a change of V army value moves the reward by about V / (both armies' value)
+	const double scale = std::max(1e-9, armyValue(state, unitSide, cache) + armyValue(state, enemySide, cache));
+
+	auto aimUnit = [&](const MCTSAction & a) -> const battle::Unit *
+	{
+		return a.aims.empty() || a.aims.front().first < 0 ? nullptr : state.battleGetUnitByID(a.aims.front().first);
+	};
+
+	// the best attack on each enemy, and for each enemy no attack reaches the move that ends nearest to it
+	std::map<uint32_t, size_t> bestAttack;
+	std::map<uint32_t, size_t> bestMove;
+	for(size_t i = 0; i < legal.size(); ++i)
+		if(legal[i].kind == Kind::ATTACK)
+		{
+			const auto it = bestAttack.find(legal[i].targetId);
+			if(it == bestAttack.end() || legal[i].rolloutValue > legal[it->second].rolloutValue)
+				bestAttack[legal[i].targetId] = i;
+		}
+	for(size_t i = 0; i < legal.size(); ++i)
+		if(legal[i].kind == Kind::MOVE && !bestAttack.contains(legal[i].targetId))
+		{
+			const auto it = bestMove.find(legal[i].targetId);
+			if(it == bestMove.end() || legal[i].rolloutValue > legal[it->second].rolloutValue)
+				bestMove[legal[i].targetId] = i;
+		}
+
+	// one cast of every hero spell: the one the quick estimate scores above 0; else, for what the estimate can't score,
+	// Dispel on a unit whose effects hurt our side, a rising spell on a corpse, the most valuable unit, the first cast
+	auto castKey = [&](const MCTSAction & a)
+	{
+		const auto * u = aimUnit(a);
+		bool helps = true;
+		if(a.spell == SpellID::DISPEL || a.spell == SpellID::DISPEL_HELPFUL_SPELLS)
+			helps = u && hasSpellEffect(*u, u->unitSide() != unitSide);
+		const bool corpse = u && !u->alive();
+		double value = 0;
+		if(a.spellScore > 0)
+			value = a.spellScore;
+		else if(corpse)
+			value = static_cast<double>(u->unitType()->getAIValue()) * u->unitBaseAmount();
+		else if(u)
+			value = cache.getOriginalValue(u) * static_cast<double>(u->getAvailableHealth()) / std::max<uint32_t>(1, u->getMaxHealth());
+		return std::make_tuple(a.spellScore > 0, helps, corpse, value);
+	};
+	std::map<int32_t, size_t> keptCast; // spell -> index in legal
+	for(size_t i = 0; i < legal.size(); ++i)
+		if(legal[i].kind == Kind::HERO_SPELL)
+		{
+			const auto it = keptCast.find(legal[i].spell.getNum());
+			if(it == keptCast.end() || castKey(legal[i]) > castKey(legal[it->second]))
+				keptCast[legal[i].spell.getNum()] = i;
+		}
+
+	for(size_t i = 0; i < legal.size(); ++i)
+	{
+		const MCTSAction & a = legal[i];
+		MCTSActionRank & r = ranks[i];
+		switch(a.kind)
+		{
+		case Kind::ATTACK:
+			if(bestAttack.at(a.targetId) == i)
+			{
+				// damage ends blind, paralysis and petrification, so an attack on such a unit is kept but not tried first
+				const auto * target = state.battleGetUnitByID(a.targetId);
+				const bool disabled = target && target->hasBonusOfType(BonusType::NOT_ACTIVE);
+				r.alwaysKeep = true;
+				r.tier = a.rolloutValue > 0 && !disabled ? MCTSTier::BEST : MCTSTier::BASE;
+			}
+			else
+				r.tier = MCTSTier::ATTACK;
+			break;
+		case Kind::HERO_SPELL:
+			r.alwaysKeep = keptCast.at(a.spell.getNum()) == i;
+			r.tier = a.spellScore > 0 ? MCTSTier::BEST : r.alwaysKeep ? MCTSTier::BASE : MCTSTier::SPELL;
+			break;
+		case Kind::MOVE:
+			r.tier = bestMove.contains(a.targetId) && bestMove.at(a.targetId) == i ? MCTSTier::BASE : MCTSTier::MOVE;
+			break;
+		default: // defend, wait, the unit's own spells, heals, catapult shots
+			r.alwaysKeep = true;
+			r.tier = MCTSTier::BASE;
+			break;
+		}
+	}
+
+	// the prior: a fixed share per group of actions of one kind, shared within the group by a softmax of a score;
+	// shares and temperatures are starting values (scores in reward units, moves in hexes)
+	struct Group
+	{
+		double share;
+		double temperature;
+		std::vector<std::pair<size_t, double>> members; // (index in legal, score)
+	};
+	// a shooter's moves count away from the enemy, and matter less
+	const bool shooter = unit->canShoot();
+	Group attacks{0.45, 0.01, {}};
+	Group bestCasts{0.25, 0.01, {}};
+	Group otherCasts{0.02, 1, {}};
+	Group defends{0.06, 1, {}};
+	Group waits{0.08, 1, {}};
+	Group moves{shooter ? 0.05 : 0.14, 2, {}};
+	Group unitSpells{0.10, 1, {}};
+	for(size_t i = 0; i < legal.size(); ++i)
+	{
+		const MCTSAction & a = legal[i];
+		switch(a.kind)
+		{
+		case Kind::ATTACK:
+			attacks.members.emplace_back(i, a.rolloutValue / scale);
+			break;
+		case Kind::HERO_SPELL:
+			if(a.spellScore > 0)
+				bestCasts.members.emplace_back(i, a.spellScore / scale);
+			else
+				otherCasts.members.emplace_back(i, 0);
+			break;
+		case Kind::MOVE:
+			moves.members.emplace_back(i, shooter ? -a.rolloutValue : a.rolloutValue);
+			break;
+		case Kind::DEFEND:
+			defends.members.emplace_back(i, 0);
+			break;
+		case Kind::WAIT:
+			waits.members.emplace_back(i, 0);
+			break;
+		default:
+			unitSpells.members.emplace_back(i, 0);
+			break;
+		}
+	}
+	const std::array<const Group *, 7> groups{&attacks, &bestCasts, &otherCasts, &defends, &waits, &moves, &unitSpells};
+	double totalShare = 0;
+	for(const auto * g : groups)
+		if(!g->members.empty())
+			totalShare += g->share;
+	for(const auto * g : groups)
+	{
+		if(g->members.empty())
+			continue;
+		double top = g->members.front().second;
+		for(const auto & member : g->members)
+			top = std::max(top, member.second);
+		double sum = 0;
+		for(const auto & member : g->members)
+			sum += std::exp((member.second - top) / g->temperature);
+		for(const auto & [index, score] : g->members)
+			ranks[index].prior = g->share / totalShare * std::exp((score - top) / g->temperature) / sum;
+	}
+
+	std::vector<size_t> order(legal.size());
+	std::iota(order.begin(), order.end(), 0);
+	std::ranges::stable_sort(order, [&ranks](size_t x, size_t y)
+	{
+		return ranks[x].tier != ranks[y].tier ? ranks[x].tier < ranks[y].tier : ranks[x].prior > ranks[y].prior;
+	});
+	for(size_t position = 0; position < order.size(); ++position)
+		ranks[order[position]].rank = static_cast<int>(position);
+	return ranks;
+}
+
 MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack, DecisionStats & stats)
 {
 	const auto started = std::chrono::steady_clock::now();
