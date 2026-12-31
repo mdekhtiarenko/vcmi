@@ -202,6 +202,7 @@ struct Node
 	// make the same actions end in different states), so who acts here and what it may do depends on the descent
 	std::vector<MCTSAction> actions;
 	std::vector<int> children; // children[i] was reached by actions[i], -1 while untried
+	std::vector<int> actionAvailable; // actionAvailable[i]: descents through this node in which actions[i] could be made, tried or not
 	BattleSide mover = BattleSide::NONE; // the side of the first unit seen acting in this node
 	bool terminal = false;
 	int visits = 0;
@@ -324,12 +325,19 @@ std::vector<Node> subtree(const std::vector<Node> & nodes, int top, const std::v
 	result[0].actions = rootActions;
 	result[0].mover = nodes[top].mover;
 	result[0].children.assign(rootActions.size(), -1);
+	result[0].actionAvailable.assign(rootActions.size(), 0);
 
+	// a root action keeps the availability count of the same action of `top`, tried or not; an inner node keeps its own
+	// counts with the rest of the node
 	std::vector<std::pair<int, int>> copied; // (index in nodes, index in result)
 	const Node & old = nodes[top];
 	for(size_t i = 0; i < rootActions.size(); ++i)
 		for(size_t j = 0; j < old.actions.size(); ++j)
-			if(old.children[j] >= 0 && sameEdge(rootActions[i], old.actions[j]))
+		{
+			if(!sameEdge(rootActions[i], old.actions[j]))
+				continue;
+			result[0].actionAvailable[i] = old.actionAvailable[j];
+			if(old.children[j] >= 0)
 			{
 				copied.emplace_back(old.children[j], static_cast<int>(result.size()));
 				result[0].children[i] = static_cast<int>(result.size());
@@ -339,6 +347,7 @@ std::vector<Node> subtree(const std::vector<Node> & nodes, int top, const std::v
 				result.back().parent = 0;
 				break;
 			}
+		}
 
 	for(size_t k = 0; k < copied.size(); ++k)
 	{
@@ -356,6 +365,62 @@ std::vector<Node> subtree(const std::vector<Node> & nodes, int top, const std::v
 		}
 	}
 	return result;
+}
+
+/// UCB1 score of a child: its mean reward for the side that picks, plus the exploration term
+double ucb1(double mean, int available, int visits, double c)
+{
+	return mean + c * std::sqrt(std::log(std::max(1, available)) / std::max(1, visits));
+}
+
+/// The position in legalIndex of the tried legal child with the highest UCB1 score, -1 when no legal action has a child.
+/// The availability of a child is its own Node::available, or with `perAction` the node's Node::actionAvailable.
+int bestByUcb1(const std::vector<Node> & tree, int node, const std::vector<int> & legalIndex, bool ourTurn, double c, bool perAction)
+{
+	const Node & n = tree[node];
+	int best = -1;
+	double bestScore = -1;
+	for(size_t k = 0; k < legalIndex.size(); ++k)
+	{
+		const int childIndex = n.children[legalIndex[k]];
+		if(childIndex < 0)
+			continue;
+		const Node & child = tree[childIndex];
+		double mean = child.total / std::max(1, child.visits);
+		if(!ourTurn)
+			mean = 1.0 - mean;
+		const int available = perAction ? n.actionAvailable[legalIndex[k]] : child.available;
+		const double score = ucb1(mean, available, child.visits, c);
+		if(score > bestScore)
+		{
+			bestScore = score;
+			best = static_cast<int>(k);
+		}
+	}
+	return best;
+}
+
+/// The step a descent takes from a node: the position of the action in the legal list, and whether it adds a child
+struct ChildChoice
+{
+	int legal = -1;
+	bool expand = false;
+};
+
+/// The child a descent takes from `node`, whose legal actions in this state are legalIndex (indices in Node::actions);
+/// `ourTurn` when the searching side acts in the node
+ChildChoice chooseChild(const std::vector<Node> & tree, int node, const std::vector<int> & legalIndex, bool ourTurn, const CMCTSBattleAI::Settings & settings)
+{
+	switch(settings.selection)
+	{
+	case CMCTSBattleAI::Settings::Selection::EXPAND_ALL:
+		for(size_t k = 0; k < legalIndex.size(); ++k)
+			if(tree[node].children[legalIndex[k]] < 0)
+				return {static_cast<int>(k), true};
+		// with the number of descents in which a child was available in place of the parent's visits (single-observer ISMCTS)
+		return {bestByUcb1(tree, node, legalIndex, ourTurn, settings.exploration, false), false};
+	}
+	throw std::logic_error("unknown MCTS selection strategy");
 }
 
 /// The server's AutomaticActions::chooseBadMoraleAction: a unit with negative morale may lose its turn
@@ -931,6 +996,10 @@ CMCTSBattleAI::Settings CMCTSBattleAI::Settings::fromEnvironment()
 	s.rolloutSpells = rolloutSpells == "0" ? Settings::RolloutSpells::OFF : rolloutSpells == "eval" ? Settings::RolloutSpells::EVAL : Settings::RolloutSpells::PLAN;
 	const std::string actionSet = envOr("VCMI_MCTS_ACTIONS", "all");
 	s.actionSet = actionSet == "reduced" ? Settings::ActionSet::REDUCED : actionSet == "units" ? Settings::ActionSet::UNITS : Settings::ActionSet::ALL;
+	const std::string selection = envOr("VCMI_MCTS_SELECT", "expandall");
+	if(selection != "expandall")
+		throw std::runtime_error("VCMI_MCTS_SELECT: unknown strategy '" + selection + "'");
+	s.selection = Settings::Selection::EXPAND_ALL;
 	return s;
 }
 
@@ -2354,6 +2423,7 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 		tree[0].actionsKnown = true;
 		tree[0].mover = stack->unitSide();
 		tree[0].children.assign(tree[0].actions.size(), -1);
+		tree[0].actionAvailable.assign(tree[0].actions.size(), 0);
 	}
 	auto keepTree = [&]()
 	{
@@ -2453,7 +2523,6 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 		return stateValue(hb.battleIsFinished(), side, own, enemy);
 	};
 
-	const double C = settings.exploration;
 	std::mt19937_64 chanceRng;
 	MCTSChance chance;
 	// the model rolls damage, luck, death blow and morale as the server does
@@ -2508,33 +2577,33 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 				{
 					n.actions.push_back(a);
 					n.children.push_back(-1);
+					n.actionAvailable.push_back(0);
 					found = static_cast<int>(n.actions.size()) - 1;
 				}
 				legalIndex.push_back(found);
 			}
 
 			{
-				const Node & n = tree[node];
+				Node & n = tree[node];
 				const auto tried = std::count_if(n.children.begin(), n.children.end(), [](int c) { return c >= 0; });
 				const auto triedLegal = std::count_if(legalIndex.begin(), legalIndex.end(), [&](int i) { return n.children[i] >= 0; });
 				stats.descentSteps++;
 				if(tried > triedLegal)
 					stats.skippedSteps++; // a stored action can't be made in this state: the old descent could have made it
-				// every child that could be taken now was available once more
+				// every action that could be made now was available once more
 				for(int i : legalIndex)
+				{
+					n.actionAvailable[i]++;
 					if(n.children[i] >= 0)
 						tree[n.children[i]].available++;
+				}
 			}
 
-			// first untried legal action, in the order the state gives them
-			int untried = -1;
-			for(size_t k = 0; k < legalIndex.size() && untried < 0; ++k)
-				if(tree[node].children[legalIndex[k]] < 0)
-					untried = static_cast<int>(k);
-
-			if(untried >= 0)
+			const ChildChoice choice = chooseChild(tree, node, legalIndex, active->unitSide() == side, settings);
+			assert(choice.legal >= 0);
+			if(choice.expand)
 			{
-				const MCTSAction action = legal[untried];
+				const MCTSAction action = legal[choice.legal];
 				const int depth = tree[node].depth + 1;
 				applyAction(hb, action, cache, chance);
 				Node child;
@@ -2544,35 +2613,15 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 				child.available = 1;
 				tree.push_back(child);
 				const int childIndex = static_cast<int>(tree.size()) - 1;
-				tree[node].children[legalIndex[untried]] = childIndex;
+				tree[node].children[legalIndex[choice.legal]] = childIndex;
 				node = childIndex;
 				stats.maxDepth = std::max(stats.maxDepth, depth);
 				break;
 			}
 
-			// UCB1 over the legal children, with the number of descents in which a child was available in place of the
-			// parent's visits (single-observer ISMCTS); rewards seen from the side of the unit that acts now
-			int best = -1;
-			int bestLegal = -1;
-			double bestScore = -1;
-			for(size_t k = 0; k < legalIndex.size(); ++k)
-			{
-				const int childIndex = tree[node].children[legalIndex[k]];
-				const Node & c = tree[childIndex];
-				double mean = c.total / std::max(1, c.visits);
-				if(active->unitSide() != side)
-					mean = 1.0 - mean;
-				const double score = mean + C * std::sqrt(std::log(std::max(1, c.available)) / std::max(1, c.visits));
-				if(score > bestScore)
-				{
-					bestScore = score;
-					best = childIndex;
-					bestLegal = static_cast<int>(k);
-				}
-			}
 			// the action as this state gives it, so details such as the attack distance fit the state
-			applyAction(hb, legal[bestLegal], cache, chance);
-			node = best;
+			applyAction(hb, legal[choice.legal], cache, chance);
+			node = tree[node].children[legalIndex[choice.legal]];
 		}
 
 		// rollout: both sides play on with the rollout policy for the rest of this round and rolloutRounds full rounds

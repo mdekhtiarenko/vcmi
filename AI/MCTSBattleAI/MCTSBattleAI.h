@@ -45,6 +45,8 @@
  *                     new tree for every decision
  *   VCMI_MCTS_PREDICT_SAMPLES  how many model outcomes of the chosen action to sample for the
  *                     model-vs-server comparison of the duel harness (default 0: none)
+ *   VCMI_MCTS_SELECT  how a node picks the child a descent takes: "expandall" (default): the first legal action
+ *                     without a child, in list order, and UCB1 over the legal children once every legal action has one
  *
  * License: GNU General Public License v2.0 or later
  */
@@ -199,6 +201,11 @@ public:
 		enum class RolloutSpells : uint8_t { OFF, PLAN, EVAL } rolloutSpells = RolloutSpells::PLAN;
 		bool reuseTree = true;
 		enum class ActionSet : uint8_t { REDUCED, UNITS, ALL } actionSet = ActionSet::ALL;
+		/// How a node picks the child a descent takes (VCMI_MCTS_SELECT)
+		enum class Selection : uint8_t
+		{
+			EXPAND_ALL ///< the first legal action without a child, in list order; UCB1 once every legal action has one
+		} selection = Selection::EXPAND_ALL;
 
 		static Settings fromEnvironment();
 	};
