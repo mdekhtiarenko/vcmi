@@ -3,7 +3,8 @@
  *
  * MCTSBattleAI::rankActions, the tier order and prior that the search's selection strategies widen over, the
  * "expandall" selection: every root action is tried once, in list order, before any is tried again, and the "pw"
- * selection: the root gets k(n) children in rank order, besides the always-keep actions.
+ * selection: the root gets k(n) children in widenOrder, besides the always-keep actions. Also the settings the "pw"
+ * variables give, and that a stats file changes no decision.
  *
  * License: GNU General Public License v2.0 or later
  */
@@ -25,6 +26,10 @@
 #include "server/activities/ActivityProcessor.h"
 #include "server/activities/BattleActivities.h"
 
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+
 namespace
 {
 class SilentClient : public IClient
@@ -32,6 +37,37 @@ class SilentClient : public IClient
 public:
 	std::optional<BattleAction> makeSurrenderRetreatDecision(PlayerColor, const BattleID &, const BattleStateInfoForRetreat &) override { return std::nullopt; }
 	int sendRequest(const CPackForServer &, PlayerColor, bool) override { return 0; }
+};
+
+/// Sets an environment variable for the life of the object and puts back what it was
+class ScopedEnv
+{
+	std::string name;
+	std::optional<std::string> old;
+
+	static void put(const std::string & variable, const std::optional<std::string> & value)
+	{
+#ifdef VCMI_WINDOWS
+		_putenv_s(variable.c_str(), value ? value->c_str() : "");
+#else
+		if(value)
+			setenv(variable.c_str(), value->c_str(), 1);
+		else
+			unsetenv(variable.c_str());
+#endif
+	}
+
+public:
+	ScopedEnv(std::string variable, const std::string & value)
+		: name(std::move(variable))
+	{
+		if(const char * current = std::getenv(name.c_str()))
+			old = current;
+		put(name, value);
+	}
+	~ScopedEnv() { put(name, old); }
+	ScopedEnv(const ScopedEnv &) = delete;
+	ScopedEnv & operator=(const ScopedEnv &) = delete;
 };
 }
 
@@ -64,6 +100,30 @@ public:
 		gameHandler->activities->addActivity(std::make_shared<BattleActivity>(gameHandler.get(), battle()));
 		beginCombat();
 		ASSERT_EQ(battle()->battleActiveUnit()->unitId(), griffin->unitId());
+	}
+
+	/// Our griffins in reach of a lone pikeman and of a unit of 25 pikemen; our hero knows no spell. The griffins act
+	/// first.
+	void setUpAllInReach()
+	{
+		startGame();
+		gameHandler->randomizer->setSeed(1);
+		startBattle();
+		battle()->stacks.clear();
+		griffin = addStack(BattleSide::ATTACKER, creatureByName("core:griffin"), BattleHex(1, 5), 8);
+		lonePikeman = addStack(BattleSide::DEFENDER, creatureByName("core:pikeman"), BattleHex(5, 5), 1);
+		pikemen = addStack(BattleSide::DEFENDER, creatureByName("core:pikeman"), BattleHex(3, 8), 25);
+		gameHandler->activities->addActivity(std::make_shared<BattleActivity>(gameHandler.get(), battle()));
+		beginCombat();
+		ASSERT_EQ(battle()->battleActiveUnit()->unitId(), griffin->unitId());
+	}
+
+	/// Settings without hero casts, as in the duels of a hero with no spellbook
+	static CMCTSBattleAI::Settings noSpells()
+	{
+		CMCTSBattleAI::Settings settings;
+		settings.heroSpells = false;
+		return settings;
 	}
 
 	/// The AI of the attacker with these settings
@@ -141,6 +201,11 @@ TEST_F(MCTSRankActionsTest, PriorsSumToOneAndRanksOrderTheList)
 				EXPECT_LT(ranks[i].rank, ranks[j].rank) << actions[i].toString() << " / " << actions[j].toString();
 	}
 	EXPECT_NEAR(sum, 1.0, 1e-9);
+	const auto kept = std::ranges::count_if(ranks, [](const MCTSActionRank & r) { return r.alwaysKeep; });
+	ASSERT_GT(kept, 0);
+	for(size_t i = 0; i < ranks.size(); ++i)
+		if(ranks[i].alwaysKeep)
+			EXPECT_GE(ranks[i].prior, 0.03 / static_cast<double>(kept) - 1e-12) << actions[i].toString();
 	EXPECT_EQ(positions.size(), actions.size());
 	EXPECT_EQ(*positions.begin(), 0);
 	EXPECT_EQ(*positions.rbegin(), static_cast<int>(actions.size()) - 1);
@@ -227,9 +292,9 @@ TEST_F(MCTSRankActionsTest, ExpandAllTriesEveryRootActionOnceInListOrder)
 	EXPECT_EQ(decision.chosen, actions.front().toString());
 }
 
-/// An always-keep action listed behind its rank: "pw" tries it within rank + 1 iterations, because every iteration adds
-/// the root child of the allowed untried action first by rank and a kept action is always allowed; "expandall" with as
-/// many iterations tries only the actions listed before it
+/// An always-keep action listed behind its rank: "pw" tries it within rank + 1 iterations, because the always-keep
+/// actions come first in widenOrder, by rank, and are allowed at the root besides k(n); "expandall" with as many
+/// iterations tries only the actions listed before it
 TEST_F(MCTSRankActionsTest, WideningTriesAKeptActionThatExpandAllDoesNotReach)
 {
 	setUpBattle();
@@ -264,65 +329,234 @@ TEST_F(MCTSRankActionsTest, WideningTriesAKeptActionThatExpandAllDoesNotReach)
 		EXPECT_EQ(all.rootVisits[i], static_cast<int>(i) < iterations ? 1 : 0) << actions[i].toString();
 }
 
-/// "pw" gives the root every always-keep action and at most k(n) others, the first others by rank; without widenKeep
-/// it gives the root at most k(n) children, the first in the order "always-keep actions first, then rank"
+/// "pw" with the always-keep actions allowed besides k(n) at the root (VCMI_MCTS_PW_KEEP root and 1) gives the root
+/// every always-keep action and at most k(n) others, the first others in widenOrder; with KEEP 0 it gives the root at
+/// most k(n) children, the first in widenOrder
 TEST_F(MCTSRankActionsTest, WideningKeepsTheRootWithinKOfN)
 {
+	using WidenKeep = CMCTSBattleAI::Settings::WidenKeep;
 	setUpBattle();
 	startAI(CMCTSBattleAI::Settings());
 	const auto actions = ai->treeActions(BattleID(0), griffin);
 	const auto ranks = rank(actions);
 	ASSERT_EQ(ranks.size(), actions.size());
+	const auto order = CMCTSBattleAI::widenOrder(ranks);
+	ASSERT_EQ(order.size(), actions.size());
 
-	std::vector<size_t> others; // actions not kept, by rank
-	int kept = 0;
-	for(size_t i = 0; i < actions.size(); ++i)
-	{
-		if(ranks[i].alwaysKeep)
-			kept++;
-		else
+	std::vector<size_t> others; // actions not kept, in widenOrder
+	for(const size_t i : order)
+		if(!ranks[i].alwaysKeep)
 			others.push_back(i);
-	}
-	std::ranges::sort(others, [&ranks](size_t x, size_t y) { return ranks[x].rank < ranks[y].rank; });
+	const int kept = static_cast<int>(actions.size() - others.size());
 	const int iterations = kept + 20;
+	const int k = static_cast<int>(std::ceil(std::pow(iterations + 1.0, 0.5)));
+	ASSERT_LT(k + kept, static_cast<int>(actions.size()));
 
 	CMCTSBattleAI::Settings widening;
 	widening.selection = CMCTSBattleAI::Settings::Selection::PROGRESSIVE_WIDENING;
 	widening.widenC = 1;
 	widening.widenAlpha = 0.5;
-	const int k = static_cast<int>(std::ceil(std::pow(iterations + 1.0, 0.5)));
-	ASSERT_LT(k + kept, static_cast<int>(actions.size()));
+	for(const auto keep : {WidenKeep::ROOT, WidenKeep::EVERY_NODE})
+	{
+		widening.widenKeep = keep;
+		const auto pw = decide(widening, iterations);
+		ASSERT_FALSE(pw.timedOut);
+		ASSERT_EQ(pw.rootVisits.size(), actions.size());
+		EXPECT_EQ(pw.widenK, k);
+		EXPECT_EQ(pw.widenKept, kept);
+		int keptTried = 0;
+		int othersTried = 0;
+		for(size_t i = 0; i < actions.size(); ++i)
+			if(pw.rootVisits[i] > 0)
+				(ranks[i].alwaysKeep ? keptTried : othersTried)++;
+		EXPECT_EQ(keptTried, kept);
+		EXPECT_GE(othersTried, 1);
+		EXPECT_LE(othersTried, pw.widenK);
+		EXPECT_EQ(pw.widenTried, keptTried + othersTried);
+		for(size_t position = 0; position < others.size(); ++position)
+			EXPECT_EQ(pw.rootVisits[others[position]] > 0, static_cast<int>(position) < othersTried) << actions[others[position]].toString();
+	}
 
-	const auto pw = decide(widening, iterations);
-	ASSERT_FALSE(pw.timedOut);
-	ASSERT_EQ(pw.rootVisits.size(), actions.size());
-	EXPECT_EQ(pw.widenK, k);
-	int keptTried = 0;
-	int othersTried = 0;
-	for(size_t i = 0; i < actions.size(); ++i)
-		if(pw.rootVisits[i] > 0)
-			(ranks[i].alwaysKeep ? keptTried : othersTried)++;
-	EXPECT_EQ(keptTried, kept);
-	EXPECT_GE(othersTried, 1);
-	EXPECT_LE(othersTried, pw.widenK);
-	for(size_t position = 0; position < others.size(); ++position)
-		EXPECT_EQ(pw.rootVisits[others[position]] > 0, static_cast<int>(position) < othersTried) << actions[others[position]].toString();
-
-	widening.widenKeep = false;
+	widening.widenKeep = WidenKeep::NONE;
 	const auto strict = decide(widening, iterations);
 	ASSERT_FALSE(strict.timedOut);
 	ASSERT_EQ(strict.rootVisits.size(), actions.size());
-	std::vector<size_t> order(actions.size());
-	std::iota(order.begin(), order.end(), 0);
-	std::ranges::sort(order, [&ranks](size_t x, size_t y)
-	{
-		return std::make_pair(!ranks[x].alwaysKeep, ranks[x].rank) < std::make_pair(!ranks[y].alwaysKeep, ranks[y].rank);
-	});
 	const auto tried = std::ranges::count_if(strict.rootVisits, [](int visits) { return visits > 0; });
 	EXPECT_GE(tried, 1);
 	EXPECT_LE(tried, strict.widenK);
 	for(size_t position = 0; position < order.size(); ++position)
 		EXPECT_EQ(strict.rootVisits[order[position]] > 0, static_cast<std::ptrdiff_t>(position) < tried) << actions[order[position]].toString();
+}
+
+/// widenOrder: the always-keep actions by rank, the other BEST and BASE actions by rank, then the ATTACK, SPELL and
+/// MOVE tiers in turns, each by rank
+TEST(MCTSWidenOrderTest, KeptFirstThenTheOtherTiersTakeTurns)
+{
+	auto make = [](MCTSTier tier, bool keep, int rank)
+	{
+		MCTSActionRank r;
+		r.tier = tier;
+		r.alwaysKeep = keep;
+		r.rank = rank;
+		return r;
+	};
+	const std::vector<MCTSActionRank> ranks{
+		make(MCTSTier::MOVE, false, 7),
+		make(MCTSTier::BEST, true, 0), // the best attack on an enemy
+		make(MCTSTier::ATTACK, false, 3),
+		make(MCTSTier::BASE, false, 1), // a move towards an enemy out of reach
+		make(MCTSTier::ATTACK, false, 4),
+		make(MCTSTier::BASE, true, 2), // defend
+		make(MCTSTier::MOVE, false, 6),
+		make(MCTSTier::ATTACK, false, 5),
+	};
+	const std::vector<size_t> expected{1, 5, 3, 2, 6, 4, 0, 7};
+	EXPECT_EQ(CMCTSBattleAI::widenOrder(ranks), expected);
+}
+
+/// With every enemy in reach the always-keep set has no move; "pw" still tries a move at a small budget, because the
+/// other hexes of the attacks and the moves take turns in widenOrder
+TEST_F(MCTSRankActionsTest, WideningTriesAMoveWhenEveryEnemyIsInReach)
+{
+	setUpAllInReach();
+	startAI(noSpells());
+	const auto actions = ai->treeActions(BattleID(0), griffin);
+	const auto ranks = rank(actions);
+	ASSERT_EQ(ranks.size(), actions.size());
+	std::set<uint32_t> targets;
+	for(size_t i = 0; i < actions.size(); ++i)
+	{
+		ASSERT_NE(actions[i].kind, MCTSAction::Kind::HERO_SPELL) << actions[i].toString();
+		if(actions[i].kind == MCTSAction::Kind::ATTACK)
+			targets.insert(actions[i].targetId);
+		if(actions[i].kind == MCTSAction::Kind::MOVE)
+			EXPECT_FALSE(ranks[i].alwaysKeep) << actions[i].toString();
+	}
+	ASSERT_EQ(targets, (std::set<uint32_t>{lonePikeman->unitId(), pikemen->unitId()}));
+
+	CMCTSBattleAI::Settings widening = noSpells();
+	widening.selection = CMCTSBattleAI::Settings::Selection::PROGRESSIVE_WIDENING;
+	widening.widenC = 1;
+	const auto pw = decide(widening, 40);
+	ASSERT_FALSE(pw.timedOut);
+	ASSERT_EQ(pw.rootVisits.size(), actions.size());
+	int movesTried = 0;
+	for(size_t i = 0; i < actions.size(); ++i)
+		if(actions[i].kind == MCTSAction::Kind::MOVE && pw.rootVisits[i] > 0)
+			movesTried++;
+	EXPECT_GE(movesTried, 1);
+}
+
+/// With more root actions than iterations, "expandall" gives every tried root action one visit and picks the first
+/// action of the list; "pw" spreads the budget over the always-keep actions and k(n) others, so the action it picks
+/// has more than one visit
+TEST_F(MCTSRankActionsTest, WideningGivesTheChosenActionMoreThanOneVisit)
+{
+	setUpAllInReach();
+	startAI(noSpells());
+	const auto actions = ai->treeActions(BattleID(0), griffin);
+	const int iterations = 50;
+	ASSERT_GT(static_cast<int>(actions.size()), iterations);
+
+	const auto all = decide(noSpells(), iterations);
+	ASSERT_FALSE(all.timedOut);
+	EXPECT_EQ(all.chosenVisits, 1);
+	EXPECT_EQ(all.chosen, actions.front().toString());
+
+	CMCTSBattleAI::Settings widening = noSpells();
+	widening.selection = CMCTSBattleAI::Settings::Selection::PROGRESSIVE_WIDENING;
+	const auto pw = decide(widening, iterations);
+	ASSERT_FALSE(pw.timedOut);
+	EXPECT_LT(pw.widenTried, iterations / 2);
+	EXPECT_GT(pw.chosenVisits, 1);
+	EXPECT_EQ(pw.ties, std::ranges::count(pw.rootVisits, pw.chosenVisits));
+}
+
+/// The stats file changes no decision: with and without it the same action is picked with the same visits and mean,
+/// and the line has the fields the duel harness reads
+TEST_F(MCTSRankActionsTest, StatsFileChangesNoDecision)
+{
+	setUpBattle();
+	const auto path = std::filesystem::temp_directory_path() / "vcmi-mcts-rank-actions-stats.txt";
+	for(const auto selection : {CMCTSBattleAI::Settings::Selection::EXPAND_ALL, CMCTSBattleAI::Settings::Selection::PROGRESSIVE_WIDENING})
+	{
+		std::filesystem::remove(path);
+		CMCTSBattleAI::Settings settings;
+		settings.selection = selection;
+		const auto without = decide(settings, 30);
+		settings.statsFile = path.string();
+		const auto with = decide(settings, 30);
+		ASSERT_FALSE(without.timedOut);
+		ASSERT_FALSE(with.timedOut);
+		EXPECT_EQ(with.chosen, without.chosen);
+		EXPECT_EQ(with.chosenVisits, without.chosenVisits);
+		EXPECT_DOUBLE_EQ(with.chosenMean, without.chosenMean);
+		EXPECT_EQ(with.rootVisits, without.rootVisits);
+		EXPECT_GE(with.chosenRank, 0);
+		EXPECT_LT(with.chosenRank, with.actions);
+
+		std::ifstream in(path);
+		ASSERT_TRUE(in.good()) << path;
+		std::stringstream text;
+		text << in.rdbuf();
+		const std::string line = text.str();
+		std::vector<std::string> fields{" sumsq=", " rank=", " attacks=", " moves=", " unitspells=", " passive="};
+		if(selection == CMCTSBattleAI::Settings::Selection::PROGRESSIVE_WIDENING)
+			fields.insert(fields.end(), {" pwk=", " pwtried=", " pwkeep=", " ties=", " pwheldback="});
+		for(const auto & field : fields)
+			EXPECT_NE(line.find(field), std::string::npos) << field << " in " << line;
+	}
+	std::filesystem::remove(path);
+}
+
+/// VCMI_MCTS_SELECT=pw and the VCMI_MCTS_PW_* variables reach the settings; a value that is not a number or out of
+/// range throws
+TEST(MCTSSettingsTest, WideningVariablesReachTheSettings)
+{
+	using Settings = CMCTSBattleAI::Settings;
+	{
+		ScopedEnv select("VCMI_MCTS_SELECT", "");
+		ScopedEnv c("VCMI_MCTS_PW_C", "");
+		ScopedEnv alpha("VCMI_MCTS_PW_ALPHA", "");
+		ScopedEnv keep("VCMI_MCTS_PW_KEEP", "");
+		ScopedEnv bias("VCMI_MCTS_PW_BIAS", "");
+		const Settings s = Settings::fromEnvironment();
+		EXPECT_EQ(s.selection, Settings::Selection::EXPAND_ALL);
+		EXPECT_EQ(s.widenC, 1.0);
+		EXPECT_EQ(s.widenAlpha, 0.5);
+		EXPECT_EQ(s.widenKeep, Settings::WidenKeep::ROOT);
+		EXPECT_EQ(s.widenBias, 0.0);
+	}
+	{
+		ScopedEnv select("VCMI_MCTS_SELECT", "pw");
+		ScopedEnv c("VCMI_MCTS_PW_C", "1.5");
+		ScopedEnv alpha("VCMI_MCTS_PW_ALPHA", "0.25");
+		ScopedEnv keep("VCMI_MCTS_PW_KEEP", "0");
+		ScopedEnv bias("VCMI_MCTS_PW_BIAS", "0.125");
+		const Settings s = Settings::fromEnvironment();
+		EXPECT_EQ(s.selection, Settings::Selection::PROGRESSIVE_WIDENING);
+		EXPECT_EQ(s.widenC, 1.5);
+		EXPECT_EQ(s.widenAlpha, 0.25);
+		EXPECT_EQ(s.widenKeep, Settings::WidenKeep::NONE);
+		EXPECT_EQ(s.widenBias, 0.125);
+	}
+	{
+		ScopedEnv keep("VCMI_MCTS_PW_KEEP", "1");
+		EXPECT_EQ(Settings::fromEnvironment().widenKeep, Settings::WidenKeep::EVERY_NODE);
+	}
+	const std::vector<std::pair<std::string, std::string>> wrong{
+		{"VCMI_MCTS_SELECT", "widen"},
+		{"VCMI_MCTS_PW_C", "2abc"},
+		{"VCMI_MCTS_PW_C", "0"},
+		{"VCMI_MCTS_PW_ALPHA", "1.5"},
+		{"VCMI_MCTS_PW_KEEP", "false"},
+		{"VCMI_MCTS_PW_BIAS", "-0.1"},
+	};
+	for(const auto & [name, value] : wrong)
+	{
+		ScopedEnv set(name, value);
+		EXPECT_THROW(Settings::fromEnvironment(), std::runtime_error) << name << "=" << value;
+	}
 }
 
 #endif
