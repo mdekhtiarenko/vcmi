@@ -109,6 +109,21 @@ public:
 		decide();
 		defendUntilGriffin();
 	}
+
+	/// The enemy units that act before the griffins' next turn play the last decision's principal line, the replies the
+	/// search tried most, so that its branch has visits to keep. A scripted reply such as defend may be tried only a few
+	/// times, and the next unit's reply under it may have no child.
+	void followLineUntilGriffin()
+	{
+		const auto & line = ai->decisions.back().principalLine;
+		for(size_t step = 1; step <= 4 && battle()->battleActiveUnit()->unitId() != griffin->unitId(); ++step)
+		{
+			ASSERT_LT(step, line.size());
+			const CStack * pikemen = battle()->battleGetStackByID(battle()->battleActiveUnit()->unitId());
+			ASSERT_EQ(line[step].unitId, pikemen->unitId()) << line[step].toString();
+			play(ai->toBattleAction(BattleID(0), pikemen, line[step]));
+		}
+	}
 };
 
 TEST_F(MCTSTreeReuseTest, NextDecisionGoesOnFromTheBranchThatHappened)
@@ -129,7 +144,8 @@ TEST_F(MCTSTreeReuseTest, NextDecisionGoesOnFromTheBranchThatHappened)
 TEST_F(MCTSTreeReuseTest, WideningGoesOnFromTheBranchThatHappened)
 {
 	setUpBattle(true, CMCTSBattleAI::Settings::Selection::PROGRESSIVE_WIDENING);
-	playRound();
+	decide();
+	followLineUntilGriffin();
 	ASSERT_EQ(ai->decisions.size(), 1);
 	EXPECT_EQ(ai->decisions[0].reusedVisits, 0);
 
