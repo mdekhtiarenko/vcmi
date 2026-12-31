@@ -259,6 +259,7 @@ if(ENABLE_MCTS_AI)
 		battleModel/EnemyHeroVisibilityTest.cpp
 		battleModel/WarMachineModelTest.cpp
 		battleModel/ModelBonusListLifetimeTest.cpp
+		battleModel/DamageMemoTest.cpp
 		mctsBattleAI/MCTSStateValueTest.cpp
 		mctsBattleAI/MCTSTreeReuseTest.cpp
 		mctsBattleAI/MCTSActionsTest.cpp
