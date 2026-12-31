@@ -515,7 +515,7 @@ TEST(MCTSSettingsTest, WideningVariablesReachTheSettings)
 {
 	using Settings = CMCTSBattleAI::Settings;
 	{
-		ScopedEnv select("VCMI_MCTS_SELECT", "");
+		ScopedEnv strategy("VCMI_MCTS_SELECT", "");
 		ScopedEnv c("VCMI_MCTS_PW_C", "");
 		ScopedEnv alpha("VCMI_MCTS_PW_ALPHA", "");
 		ScopedEnv keep("VCMI_MCTS_PW_KEEP", "");
@@ -528,7 +528,7 @@ TEST(MCTSSettingsTest, WideningVariablesReachTheSettings)
 		EXPECT_EQ(s.widenBias, 0.0);
 	}
 	{
-		ScopedEnv select("VCMI_MCTS_SELECT", "pw");
+		ScopedEnv strategy("VCMI_MCTS_SELECT", "pw");
 		ScopedEnv c("VCMI_MCTS_PW_C", "1.5");
 		ScopedEnv alpha("VCMI_MCTS_PW_ALPHA", "0.25");
 		ScopedEnv keep("VCMI_MCTS_PW_KEEP", "0");
