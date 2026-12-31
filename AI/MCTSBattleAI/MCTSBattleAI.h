@@ -278,7 +278,14 @@ public:
 		int unitSpellActions = 0; ///< the unit's own spells and first aid heals among the root's actions
 		int passiveActions = 0; ///< defend and wait among the root's actions
 		int widenK = 0; ///< PROGRESSIVE_WIDENING: k(n) of the root for its visit count at the end
-		std::vector<int> rootVisits; ///< visits of every root action, in the order of the root's actions; 0: untried
+		int widenTried = 0; ///< PROGRESSIVE_WIDENING: root actions with a child at the end
+		int widenKept = 0; ///< PROGRESSIVE_WIDENING: always-keep actions of the root
+		/// PROGRESSIVE_WIDENING: descent steps that held an untried always-keep action to k(n) because a variant of it
+		/// (another hex of the attack, another target of the cast) had a child, summed over the held actions
+		int widenKeptHeldBack = 0;
+		int ties = 0; ///< root actions with the visit count of the chosen one, the chosen included
+		/// visits of every root action, in the order of the root's actions; 0: untried. Filled under every selection
+		std::vector<int> rootVisits;
 	};
 
 	CMCTSBattleAI();

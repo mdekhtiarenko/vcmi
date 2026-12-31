@@ -3019,6 +3019,7 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 				innerRanks = rankActions(*hb, legal, cache);
 			const ChildChoice choice = chooseChild(tree, node, legalIndex, node == 0 ? rootRanks : innerRanks, active->unitSide() == side, settings);
 			assert(choice.legal >= 0);
+			stats.widenKeptHeldBack += choice.keptHeldBack;
 			if(choice.expand)
 			{
 				const MCTSAction action = legal[choice.legal];
@@ -3114,11 +3115,16 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 	stats.chosenTotal2 = chosenNode < 0 ? 0 : tree[chosenNode].total2;
 	if(!settings.statsFile.empty())
 		stats.chosenRank = rankActions(*root, tree[0].actions, cache).at(bestIndex).rank;
-	if(widening)
-		stats.widenK = widenLimit(settings, tree[0].visits);
 	stats.rootVisits.reserve(tree[0].children.size());
 	for(const int child : tree[0].children)
 		stats.rootVisits.push_back(child < 0 ? 0 : tree[child].visits);
+	stats.ties = static_cast<int>(std::ranges::count(stats.rootVisits, bestVisits));
+	if(widening)
+	{
+		stats.widenK = widenLimit(settings, tree[0].visits);
+		stats.widenTried = static_cast<int>(std::ranges::count_if(tree[0].children, [](int child) { return child >= 0; }));
+		stats.widenKept = static_cast<int>(std::ranges::count_if(rootRanks, [](const MCTSActionRank & r) { return r.alwaysKeep; }));
+	}
 
 	// prediction of the model for the chosen action, compared with the server by the duel harness
 	// (with random damage this is one draw; the duel harness can ask for many draws to compare distributions)
@@ -3177,7 +3183,13 @@ void CMCTSBattleAI::writeStats(const BattleID & battleID, const CStack * stack, 
 		<< " unitspells=" << s.unitSpellActions
 		<< " passive=" << s.passiveActions;
 	if(settings.selection == Settings::Selection::PROGRESSIVE_WIDENING)
-		out << " pwk=" << s.widenK;
+	{
+		out << " pwk=" << s.widenK
+			<< " pwtried=" << s.widenTried
+			<< " pwkeep=" << s.widenKept
+			<< " ties=" << s.ties
+			<< " pwheldback=" << s.widenKeptHeldBack;
+	}
 	out << "\n";
 }
 
