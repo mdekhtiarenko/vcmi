@@ -2530,7 +2530,7 @@ std::vector<MCTSActionRank> CMCTSBattleAI::rankActions(const HypotheticBattle & 
 		return a.aims.empty() || a.aims.front().first < 0 ? nullptr : state.battleGetUnitByID(a.aims.front().first);
 	};
 
-	// damage ends blind, paralysis and petrification, so an attack on such a unit is kept but not tried first
+	// damage ends blind, paralysis and petrification, so an attack on such a unit is not tried first
 	std::map<uint32_t, bool> disabledTargets;
 	auto disabled = [&](uint32_t targetId)
 	{
@@ -2559,7 +2559,7 @@ std::vector<MCTSActionRank> CMCTSBattleAI::rankActions(const HypotheticBattle & 
 				bestMove[legal[i].targetId] = i;
 		}
 
-	// one cast of every hero spell: the one the quick estimate scores above 0; else, for what the estimate can't score,
+	// one cast of every hero spell in the BASE tier: the one the quick estimate scores above 0; else, for what the estimate can't score,
 	// Dispel on a unit whose effects hurt our side, a rising spell on a corpse, the most valuable unit, the first cast
 	auto castKey = [&](const MCTSAction & a)
 	{
@@ -2593,17 +2593,15 @@ std::vector<MCTSActionRank> CMCTSBattleAI::rankActions(const HypotheticBattle & 
 		switch(a.kind)
 		{
 		case Kind::ATTACK:
+			// the best attacks come first in the order, but are not kept: a widening node opens them through k(n)
 			if(bestAttack.at(a.targetId) == i)
-			{
-				r.alwaysKeep = true;
 				r.tier = a.rolloutValue > 0 && !disabled(a.targetId) ? MCTSTier::BEST : MCTSTier::BASE;
-			}
 			else
 				r.tier = MCTSTier::ATTACK;
 			break;
 		case Kind::HERO_SPELL:
-			r.alwaysKeep = keptCast.at(a.spell.getNum()) == i;
-			r.tier = a.spellScore > 0 ? MCTSTier::BEST : r.alwaysKeep ? MCTSTier::BASE : MCTSTier::SPELL;
+			// not kept: whether the hero casts at all is to be a choice of its own
+			r.tier = a.spellScore > 0 ? MCTSTier::BEST : keptCast.at(a.spell.getNum()) == i ? MCTSTier::BASE : MCTSTier::SPELL;
 			break;
 		case Kind::MOVE:
 			r.tier = bestMove.contains(a.targetId) && bestMove.at(a.targetId) == i ? MCTSTier::BASE : MCTSTier::MOVE;

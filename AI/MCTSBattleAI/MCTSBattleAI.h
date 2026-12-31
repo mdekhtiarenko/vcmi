@@ -183,7 +183,7 @@ struct MCTSEnemyHero
 enum class MCTSTier : uint8_t
 {
 	BEST, ///< the best attack on each enemy that can act, when its attack value is positive; the hero casts the quick estimate scores above 0
-	BASE, ///< the rest of the always-keep set, and one move towards each enemy the unit can't attack
+	BASE, ///< the always-keep set; the best attack on each disabled enemy or for no value; one cast of every hero spell; one move towards each enemy the unit can't attack
 	ATTACK, ///< every other attack
 	SPELL, ///< every other hero cast
 	MOVE ///< every other move
@@ -196,8 +196,8 @@ struct MCTSActionRank
 	/// share of the search the quick estimates give the action; the priors of a list sum to 1, an always-keep action
 	/// has at least 0.03 / (their number), an attack on a blind, paralysed or petrified unit less than one on an active unit
 	double prior = 0;
-	/// in the set no pruning may drop: defend, wait, the best attack on each enemy, the unit's own spells and heals, one
-	/// cast of every hero spell
+	/// in the set no pruning may drop: defend, wait and the unit's own actions (its spells, heals, catapult shots).
+	/// Attacks and hero casts are not in it: progressive widening opens them through k(n), best attacks first
 	bool alwaysKeep = false;
 	int rank = 0; ///< position in the order by tier, then prior (higher first), then position in the list; 0 is first
 };
