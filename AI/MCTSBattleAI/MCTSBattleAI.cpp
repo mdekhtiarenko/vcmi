@@ -377,7 +377,8 @@ double ucb1(double mean, int available, int visits, double c)
 
 /// The position in legalIndex of the tried legal child with the highest UCB1 score, -1 when no legal action has a child.
 /// The availability of a child is its own Node::available, or with `perAction` the node's Node::actionAvailable.
-int bestByUcb1(const std::vector<Node> & tree, int node, const std::vector<int> & legalIndex, bool ourTurn, double c, bool perAction)
+/// With `bias` (one weight per position in legalIndex), the score gains bias / (1 + visits) (progressive bias).
+int bestByUcb1(const std::vector<Node> & tree, int node, const std::vector<int> & legalIndex, bool ourTurn, double c, bool perAction, const std::vector<double> * bias = nullptr)
 {
 	const Node & n = tree[node];
 	int best = -1;
@@ -392,7 +393,9 @@ int bestByUcb1(const std::vector<Node> & tree, int node, const std::vector<int> 
 		if(!ourTurn)
 			mean = 1.0 - mean;
 		const int available = perAction ? n.actionAvailable[legalIndex[k]] : child.available;
-		const double score = ucb1(mean, available, child.visits, c);
+		double score = ucb1(mean, available, child.visits, c);
+		if(bias)
+			score += bias->at(k) / (1.0 + child.visits);
 		if(score > bestScore)
 		{
 			bestScore = score;
@@ -409,9 +412,17 @@ struct ChildChoice
 	bool expand = false;
 };
 
+/// Progressive widening: how many children, besides the always-keep ones, a node visited `visits` times may have
+int widenLimit(const CMCTSBattleAI::Settings & settings, int visits)
+{
+	const double k = std::ceil(settings.widenC * std::pow(visits + 1.0, settings.widenAlpha));
+	return static_cast<int>(std::clamp(k, 1.0, 1e9));
+}
+
 /// The child a descent takes from `node`, whose legal actions in this state are legalIndex (indices in Node::actions);
-/// `ourTurn` when the searching side acts in the node
-ChildChoice chooseChild(const std::vector<Node> & tree, int node, const std::vector<int> & legalIndex, bool ourTurn, const CMCTSBattleAI::Settings & settings)
+/// `ourTurn` when the searching side acts in the node. `ranks` has the rankActions result of every legal action, by
+/// position in legalIndex; only PROGRESSIVE_WIDENING reads it.
+ChildChoice chooseChild(const std::vector<Node> & tree, int node, const std::vector<int> & legalIndex, const std::vector<MCTSActionRank> & ranks, bool ourTurn, const CMCTSBattleAI::Settings & settings)
 {
 	switch(settings.selection)
 	{
@@ -421,6 +432,38 @@ ChildChoice chooseChild(const std::vector<Node> & tree, int node, const std::vec
 				return {static_cast<int>(k), true};
 		// with the number of descents in which a child was available in place of the parent's visits (single-observer ISMCTS)
 		return {bestByUcb1(tree, node, legalIndex, ourTurn, settings.exploration, false), false};
+	case CMCTSBattleAI::Settings::Selection::PROGRESSIVE_WIDENING:
+	{
+		const Node & n = tree[node];
+		if(ranks.size() != legalIndex.size())
+			throw std::logic_error("progressive widening needs the rank of every legal action");
+		auto keptBesides = [&](size_t p) { return settings.widenKeep && ranks[p].alwaysKeep; };
+		// without widenKeep the always-keep actions come first and count in k like the others
+		auto orderKey = [&](size_t p) { return std::make_pair(!settings.widenKeep && !ranks[p].alwaysKeep, ranks[p].rank); };
+
+		// the tree is open-loop: a child whose action can't be made in this state takes no place in k
+		int counted = 0;
+		for(size_t p = 0; p < legalIndex.size(); ++p)
+			if(n.children[legalIndex[p]] >= 0 && !keptBesides(p))
+				counted++;
+		const bool widen = counted < widenLimit(settings, n.visits);
+
+		int next = -1;
+		for(size_t p = 0; p < legalIndex.size(); ++p)
+			if(n.children[legalIndex[p]] < 0 && (widen || keptBesides(p)) && (next < 0 || orderKey(p) < orderKey(static_cast<size_t>(next))))
+				next = static_cast<int>(p);
+		if(next >= 0)
+			return {next, true};
+
+		if(settings.widenBias > 0)
+		{
+			std::vector<double> bias(ranks.size());
+			for(size_t p = 0; p < ranks.size(); ++p)
+				bias[p] = settings.widenBias * ranks[p].prior;
+			return {bestByUcb1(tree, node, legalIndex, ourTurn, settings.exploration, true, &bias), false};
+		}
+		return {bestByUcb1(tree, node, legalIndex, ourTurn, settings.exploration, true), false};
+	}
 	}
 	throw std::logic_error("unknown MCTS selection strategy");
 }
@@ -999,9 +1042,16 @@ CMCTSBattleAI::Settings CMCTSBattleAI::Settings::fromEnvironment()
 	const std::string actionSet = envOr("VCMI_MCTS_ACTIONS", "all");
 	s.actionSet = actionSet == "reduced" ? Settings::ActionSet::REDUCED : actionSet == "units" ? Settings::ActionSet::UNITS : Settings::ActionSet::ALL;
 	const std::string selection = envOr("VCMI_MCTS_SELECT", "expandall");
-	if(selection != "expandall")
+	if(selection == "expandall")
+		s.selection = Settings::Selection::EXPAND_ALL;
+	else if(selection == "pw")
+		s.selection = Settings::Selection::PROGRESSIVE_WIDENING;
+	else
 		throw std::runtime_error("VCMI_MCTS_SELECT: unknown strategy '" + selection + "'");
-	s.selection = Settings::Selection::EXPAND_ALL;
+	s.widenC = std::stod(envOr("VCMI_MCTS_PW_C", "2"));
+	s.widenAlpha = std::stod(envOr("VCMI_MCTS_PW_ALPHA", "0.5"));
+	s.widenKeep = envOr("VCMI_MCTS_PW_KEEP", "1") != "0";
+	s.widenBias = std::stod(envOr("VCMI_MCTS_PW_BIAS", "0"));
 	return s;
 }
 
@@ -2735,6 +2785,12 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 		return stateValue(hb.battleIsFinished(), side, own, enemy);
 	};
 
+	// progressive widening ranks the legal actions of every node it passes; the root's state and actions stay the same
+	const bool widening = settings.selection == Settings::Selection::PROGRESSIVE_WIDENING;
+	std::vector<MCTSActionRank> rootRanks;
+	if(widening)
+		rootRanks = rankActions(*root, tree[0].actions, cache);
+
 	std::mt19937_64 chanceRng;
 	MCTSChance chance;
 	// the model rolls damage, luck, death blow and morale as the server does
@@ -2811,7 +2867,10 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 				}
 			}
 
-			const ChildChoice choice = chooseChild(tree, node, legalIndex, active->unitSide() == side, settings);
+			std::vector<MCTSActionRank> innerRanks;
+			if(widening && node != 0)
+				innerRanks = rankActions(*hb, legal, cache);
+			const ChildChoice choice = chooseChild(tree, node, legalIndex, node == 0 ? rootRanks : innerRanks, active->unitSide() == side, settings);
 			assert(choice.legal >= 0);
 			if(choice.expand)
 			{
@@ -2908,6 +2967,11 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 	stats.chosenTotal2 = chosenNode < 0 ? 0 : tree[chosenNode].total2;
 	if(!settings.statsFile.empty())
 		stats.chosenRank = rankActions(*root, tree[0].actions, cache).at(bestIndex).rank;
+	if(widening)
+		stats.widenK = widenLimit(settings, tree[0].visits);
+	stats.rootVisits.reserve(tree[0].children.size());
+	for(const int child : tree[0].children)
+		stats.rootVisits.push_back(child < 0 ? 0 : tree[child].visits);
 
 	// prediction of the model for the chosen action, compared with the server by the duel harness
 	// (with random damage this is one draw; the duel harness can ask for many draws to compare distributions)
@@ -2964,7 +3028,10 @@ void CMCTSBattleAI::writeStats(const BattleID & battleID, const CStack * stack, 
 		<< " attacks=" << s.attackActions
 		<< " moves=" << s.moveActions
 		<< " unitspells=" << s.unitSpellActions
-		<< " passive=" << s.passiveActions << "\n";
+		<< " passive=" << s.passiveActions;
+	if(settings.selection == Settings::Selection::PROGRESSIVE_WIDENING)
+		out << " pwk=" << s.widenK;
+	out << "\n";
 }
 
 void CMCTSBattleAI::activeStack(const BattleID & battleID, const CStack * stack)

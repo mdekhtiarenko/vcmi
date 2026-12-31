@@ -46,7 +46,15 @@
  *   VCMI_MCTS_PREDICT_SAMPLES  how many model outcomes of the chosen action to sample for the
  *                     model-vs-server comparison of the duel harness (default 0: none)
  *   VCMI_MCTS_SELECT  how a node picks the child a descent takes: "expandall" (default): the first legal action
- *                     without a child, in list order, and UCB1 over the legal children once every legal action has one
+ *                     without a child, in list order, and UCB1 over the legal children once every legal action has one;
+ *                     "pw": progressive widening, a node visited n times may have k(n) = max(1, ceil(C * (n + 1)^ALPHA))
+ *                     children of the actions legal in the descent's state; the next is the first legal action without
+ *                     a child in rankActions order, else UCB1 with per-action availability over the legal children
+ *   VCMI_MCTS_PW_C    "pw": C of k(n) (default 2)
+ *   VCMI_MCTS_PW_ALPHA  "pw": ALPHA of k(n) (default 0.5; 0: a fixed k = ceil(C))
+ *   VCMI_MCTS_PW_KEEP  "pw": 1 (default): the always-keep actions of rankActions are allowed besides the k(n) others;
+ *                     0: they count in k(n) and come first in the order
+ *   VCMI_MCTS_PW_BIAS  "pw": weight w of progressive bias, w * prior / (1 + visits) added to UCB1 (default 0: off)
  *
  * License: GNU General Public License v2.0 or later
  */
@@ -225,8 +233,13 @@ public:
 		/// How a node picks the child a descent takes (VCMI_MCTS_SELECT)
 		enum class Selection : uint8_t
 		{
-			EXPAND_ALL ///< the first legal action without a child, in list order; UCB1 once every legal action has one
+			EXPAND_ALL, ///< the first legal action without a child, in list order; UCB1 once every legal action has one
+			PROGRESSIVE_WIDENING ///< k(n) children in rankActions order, then UCB1 with per-action availability
 		} selection = Selection::EXPAND_ALL;
+		double widenC = 2; ///< PROGRESSIVE_WIDENING: k(n) = max(1, ceil(widenC * (n + 1)^widenAlpha))
+		double widenAlpha = 0.5;
+		bool widenKeep = true; ///< PROGRESSIVE_WIDENING: always-keep actions are allowed besides the k(n) others
+		double widenBias = 0; ///< PROGRESSIVE_WIDENING: weight of the progressive bias term; 0 is off
 
 		static Settings fromEnvironment();
 	};
@@ -254,6 +267,8 @@ public:
 		int moveActions = 0; ///< moves among the root's actions
 		int unitSpellActions = 0; ///< the unit's own spells and first aid heals among the root's actions
 		int passiveActions = 0; ///< defend and wait among the root's actions
+		int widenK = 0; ///< PROGRESSIVE_WIDENING: k(n) of the root for its visit count at the end
+		std::vector<int> rootVisits; ///< visits of every root action, in the order of the root's actions; 0: untried
 	};
 
 	CMCTSBattleAI();
