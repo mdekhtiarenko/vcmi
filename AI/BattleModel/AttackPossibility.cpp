@@ -32,6 +32,49 @@ uint64_t averageDmg(const DamageRange & range)
 	return (range.min + range.max) / 2;
 }
 
+DamageMemo::UnitKey DamageMemo::keyOf(const battle::Unit * unit)
+{
+	return {unit->unitId(), unit->getCount(), unit->getFirstHPleft(), unit->getTreeVersion(), unit->getPosition().toInt()};
+}
+
+DamageEstimation DamageMemo::estimate(const CBattleInfoCallback & state, const BattleAttackInfo & attackInfo, DamageEstimation * retaliation)
+{
+	const Key key{
+		keyOf(attackInfo.attacker),
+		keyOf(attackInfo.defender),
+		attackInfo.attackerPos.toInt(),
+		attackInfo.defenderPos.toInt(),
+		attackInfo.chargeDistance,
+		attackInfo.shooting,
+		attackInfo.luckyStrike,
+		attackInfo.unluckyStrike,
+		attackInfo.deathBlow,
+		attackInfo.doubleDamage,
+		retaliation != nullptr};
+
+	auto found = results.find(key);
+	if(found == results.end())
+	{
+		counts.misses++;
+		Result computed;
+		computed.damage = state.battleEstimateDamage(attackInfo, retaliation ? &computed.retaliation : nullptr);
+		found = results.emplace(key, computed).first;
+	}
+	else
+	{
+		counts.hits++;
+	}
+
+	if(retaliation)
+		*retaliation = found->second.retaliation;
+	return found->second.damage;
+}
+
+static DamageEstimation estimateDamage(const CBattleInfoCallback & state, const BattleAttackInfo & attackInfo, DamageEstimation * retaliation, DamageMemo * memo)
+{
+	return memo ? memo->estimate(state, attackInfo, retaliation) : state.battleEstimateDamage(attackInfo, retaliation);
+}
+
 void DamageCache::cacheDamage(const battle::Unit * attacker, const battle::Unit * defender, std::shared_ptr<CBattleInfoCallback> hb)
 {
 	auto damage = averageDmg(hb->battleEstimateDamage(attacker, defender, 0).damage);
@@ -294,7 +337,8 @@ int64_t AttackPossibility::evaluateBlockedShootersDmg(
 	const BattleAttackInfo & attackInfo,
 	BattleHex hex,
 	DamageCache & damageCache,
-	std::shared_ptr<CBattleInfoCallback> state)
+	std::shared_ptr<CBattleInfoCallback> state,
+	DamageMemo * memo)
 {
 	int64_t res = 0;
 
@@ -324,8 +368,8 @@ int64_t AttackPossibility::evaluateBlockedShootersDmg(
 		BattleAttackInfo meleeAttackInfo(st, attacker, 0, false);
 		meleeAttackInfo.defenderPos = hex;
 
-		auto rangeDmg = state->battleEstimateDamage(rangeAttackInfo);
-		auto meleeDmg = state->battleEstimateDamage(meleeAttackInfo);
+		auto rangeDmg = estimateDamage(*state, rangeAttackInfo, nullptr, memo);
+		auto meleeDmg = estimateDamage(*state, meleeAttackInfo, nullptr, memo);
 		// blocking a shooter denies a fraction of its combat value, scored on the same scale as a kill
 		const int64_t shooterValue = damageCache.getOriginalValue(st) * CombatValue::stackScale(*st);
 		const int64_t rangeDamage = averageDmg(rangeDmg.damage);
@@ -341,7 +385,8 @@ AttackPossibility AttackPossibility::evaluate(
 	const BattleAttackInfo & attackInfo,
 	BattleHex hex,
 	DamageCache & damageCache,
-	std::shared_ptr<CBattleInfoCallback> state)
+	std::shared_ptr<CBattleInfoCallback> state,
+	DamageMemo * memo)
 {
 	auto attacker = attackInfo.attacker;
 	auto defender = attackInfo.defender;
@@ -445,7 +490,7 @@ AttackPossibility AttackPossibility::evaluate(
 				float attackerDamageReduce;
 
 				DamageEstimation retaliation;
-				auto attackDmg = state->battleEstimateDamage(ap.attack, &retaliation);
+				auto attackDmg = estimateDamage(*state, ap.attack, &retaliation, memo);
 
 				damageDealt = averageDmg(attackDmg.damage);
 				vstd::amin(damageDealt, defenderState->getAvailableHealth());
@@ -534,7 +579,7 @@ AttackPossibility AttackPossibility::evaluate(
 	}
 
 	// check how much damage we gain from blocking enemy shooters on this hex
-	bestAp.shootersBlockedDmg = evaluateBlockedShootersDmg(attackInfo, hex, damageCache, state);
+	bestAp.shootersBlockedDmg = evaluateBlockedShootersDmg(attackInfo, hex, damageCache, state, memo);
 
 #if BATTLE_TRACE_LEVEL>=1
 	logAi->trace("BattleAI best AP: %s -> %s at %d from %d, affects %d units: d:%lld a:%lld c:%lld s:%lld",

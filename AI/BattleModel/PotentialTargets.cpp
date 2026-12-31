@@ -50,6 +50,11 @@ PotentialTargets::PotentialTargets(
 		}
 	}
 
+	// the state does not change while the attacks are evaluated, so the memo cannot go stale
+	std::optional<DamageMemo> memo;
+	if(damageCache.memoDamage)
+		memo.emplace(damageCache.memoCounts);
+
 	auto aliveUnits = state->battleGetUnitsIf([=](const battle::Unit * unit)
 	{
 		return unit->isValidTarget() && !unit->isInvincible() && unit->unitId() != attackerInfo->unitId();
@@ -65,7 +70,7 @@ PotentialTargets::PotentialTargets(
 			int distance = hex.isValid() ? reachability.distances[hex.toInt()] : 0;
 			auto bai = BattleAttackInfo(attackerInfo, defender, distance, shooting);
 
-			return AttackPossibility::evaluate(bai, hex, damageCache, state);
+			return AttackPossibility::evaluate(bai, hex, damageCache, state, memo ? &*memo : nullptr);
 		};
 
 		if(isBerserk)
