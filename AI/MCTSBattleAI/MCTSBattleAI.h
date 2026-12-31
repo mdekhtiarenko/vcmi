@@ -48,12 +48,14 @@
  *   VCMI_MCTS_SELECT  how a node picks the child a descent takes: "expandall" (default): the first legal action
  *                     without a child, in list order, and UCB1 over the legal children once every legal action has one;
  *                     "pw": progressive widening, a node visited n times may have k(n) = max(1, ceil(C * (n + 1)^ALPHA))
- *                     children of the actions legal in the descent's state; the next is the first legal action without
- *                     a child in widenOrder, else UCB1 with per-action availability over the legal children
+ *                     children of the actions legal in the descent's state besides the always-keep ones (defend, wait,
+ *                     the unit's own spells, heals and catapult shots), which take no place in k; the next is the first
+ *                     legal action without a child in widenOrder, else UCB1 with per-action availability over the
+ *                     legal children
  *   VCMI_MCTS_PW_C    "pw": C of k(n), above 0 (default 1)
  *   VCMI_MCTS_PW_ALPHA  "pw": ALPHA of k(n), from 0 to 1 (default 0.5; 0: a fixed k = ceil(C))
- *   VCMI_MCTS_PW_KEEP  "pw": where the always-keep actions of rankActions are allowed besides the k(n) others: "root"
- *                     (default) at the root only, "1" at every node, "0" nowhere; where not, they count in k(n)
+ *   VCMI_MCTS_PW_KEEP  "pw": where the always-keep actions of rankActions are open besides the k(n) others: "1"
+ *                     (default) at every node, "root" at the root only, "0" nowhere; where not, they count in k(n)
  *   VCMI_MCTS_PW_BIAS  "pw": weight w of progressive bias, w * prior / (1 + visits) added to UCB1 (default 0: off).
  *                     A top attack has a prior of about 0.3-0.45, a move about 0.002; with VCMI_MCTS_C = 0.1, w of
  *                     about 0.05-0.2 is of the size of the reward gaps
@@ -246,9 +248,9 @@ public:
 		enum class WidenKeep : uint8_t
 		{
 			NONE, ///< nowhere: they count in k(n)
-			ROOT, ///< at the root; below it they count in k(n), so a node starts UCB1 after a few children
+			ROOT, ///< at the root; below it they count in k(n)
 			EVERY_NODE ///< at every node: each gets its child before UCB1 starts at the node
-		} widenKeep = WidenKeep::ROOT;
+		} widenKeep = WidenKeep::EVERY_NODE;
 		double widenBias = 0; ///< PROGRESSIVE_WIDENING: weight of the progressive bias term; 0 is off
 
 		static Settings fromEnvironment();
@@ -280,9 +282,6 @@ public:
 		int widenK = 0; ///< PROGRESSIVE_WIDENING: k(n) of the root for its visit count at the end
 		int widenTried = 0; ///< PROGRESSIVE_WIDENING: root actions with a child at the end
 		int widenKept = 0; ///< PROGRESSIVE_WIDENING: always-keep actions of the root
-		/// PROGRESSIVE_WIDENING: descent steps that held an untried always-keep action to k(n) because a variant of it
-		/// (another hex of the attack, another target of the cast) had a child, summed over the held actions
-		int widenKeptHeldBack = 0;
 		int ties = 0; ///< root actions with the visit count of the chosen one, the chosen included
 		/// visits of every root action, in the order of the root's actions; 0: untried. Filled under every selection
 		std::vector<int> rootVisits;

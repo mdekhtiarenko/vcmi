@@ -431,7 +431,6 @@ struct ChildChoice
 {
 	int legal = -1;
 	bool expand = false;
-	int keptHeldBack = 0; ///< PROGRESSIVE_WIDENING: untried always-keep actions held to k(n) because a variant of each was tried
 };
 
 /// Progressive widening: how many children, besides the always-keep ones, a node visited `visits` times may have
@@ -439,19 +438,6 @@ int widenLimit(const CMCTSBattleAI::Settings & settings, int visits)
 {
 	const double k = std::ceil(settings.widenC * std::pow(visits + 1.0, settings.widenAlpha));
 	return static_cast<int>(std::clamp(k, 1.0, 1e9));
-}
-
-/// Whether two actions of a node are variants of one always-keep choice: attacks of a unit on one target, or casts of
-/// one hero spell
-bool sameKeptChoice(const MCTSAction & a, const MCTSAction & b)
-{
-	if(a.kind != b.kind)
-		return false;
-	if(a.kind == MCTSAction::Kind::ATTACK)
-		return a.unitId == b.unitId && a.targetId == b.targetId;
-	if(a.kind == MCTSAction::Kind::HERO_SPELL)
-		return a.spell == b.spell && a.guessedHero.has_value() == b.guessedHero.has_value();
-	return false;
 }
 
 /// The child a descent takes from `node`, whose legal actions in this state are legalIndex (indices in Node::actions);
@@ -475,52 +461,31 @@ ChildChoice chooseChild(const std::vector<Node> & tree, int node, const std::vec
 			throw std::logic_error("progressive widening needs the rank of every legal action");
 		auto tried = [&](size_t p) { return n.children[legalIndex.at(p)] >= 0; };
 
+		// where widenKeep allows it, the always-keep actions (defend, wait, the unit's own spells, heals and catapult
+		// shots) are open besides the k(n) others and take no place in k; with keepHere each gets its child before
+		// UCB1 starts at the node
+		const bool keepHere = settings.widenKeep == WidenKeep::EVERY_NODE || (settings.widenKeep == WidenKeep::ROOT && node == 0);
+		auto besidesK = [&](size_t p) { return keepHere && ranks[p].alwaysKeep; };
+
 		// the tree is open-loop: a child whose action can't be made in this state takes no place in k
 		int counted = 0;
 		for(size_t p = 0; p < legalIndex.size(); ++p)
-			if(tried(p))
+			if(tried(p) && !besidesK(p))
 				counted++;
-
-		// where widenKeep allows it, each always-keep choice has one place besides k(n), held by any of its variants
-		// with a child: below the root the replays give a kept attack another best hex, or a kept cast another target,
-		// from descent to descent, and each new variant would otherwise be added beyond k(n)
-		const bool keepHere = settings.widenKeep == WidenKeep::EVERY_NODE || (settings.widenKeep == WidenKeep::ROOT && node == 0);
-		std::vector<bool> besidesK(legalIndex.size(), false);
-		int keptHeldBack = 0;
-		if(keepHere)
-		{
-			for(size_t p = 0; p < legalIndex.size(); ++p)
-			{
-				if(!ranks[p].alwaysKeep)
-					continue;
-				bool variantTried = false;
-				for(size_t q = 0; q < legalIndex.size() && !variantTried; ++q)
-					variantTried = tried(q) && (q == p || sameKeptChoice(n.actions.at(legalIndex[p]), n.actions.at(legalIndex[q])));
-				if(variantTried)
-				{
-					counted--;
-					if(!tried(p))
-						keptHeldBack++;
-				}
-				else
-					besidesK[p] = true;
-			}
-		}
 		const bool widen = counted < widenLimit(settings, n.visits);
 
-		// with keepHere every always-keep action gets its child before UCB1 starts at the node
 		for(const size_t p : CMCTSBattleAI::widenOrder(ranks))
-			if(!tried(p) && (widen || besidesK[p]))
-				return {static_cast<int>(p), true, keptHeldBack};
+			if(!tried(p) && (widen || besidesK(p)))
+				return {static_cast<int>(p), true};
 
 		if(settings.widenBias > 0)
 		{
 			std::vector<double> bias(ranks.size());
 			for(size_t p = 0; p < ranks.size(); ++p)
 				bias[p] = settings.widenBias * ranks[p].prior;
-			return {bestByUcb1(tree, node, legalIndex, ourTurn, settings.exploration, true, &bias), false, keptHeldBack};
+			return {bestByUcb1(tree, node, legalIndex, ourTurn, settings.exploration, true, &bias), false};
 		}
-		return {bestByUcb1(tree, node, legalIndex, ourTurn, settings.exploration, true), false, keptHeldBack};
+		return {bestByUcb1(tree, node, legalIndex, ourTurn, settings.exploration, true), false};
 	}
 	}
 	throw std::logic_error("unknown MCTS selection strategy");
@@ -1112,7 +1077,7 @@ CMCTSBattleAI::Settings CMCTSBattleAI::Settings::fromEnvironment()
 	s.widenAlpha = envNumber("VCMI_MCTS_PW_ALPHA", 0.5);
 	if(!(s.widenAlpha >= 0 && s.widenAlpha <= 1))
 		throw std::runtime_error("VCMI_MCTS_PW_ALPHA: must be from 0 to 1");
-	const std::string keep = envOr("VCMI_MCTS_PW_KEEP", "root");
+	const std::string keep = envOr("VCMI_MCTS_PW_KEEP", "1");
 	if(keep == "0")
 		s.widenKeep = Settings::WidenKeep::NONE;
 	else if(keep == "root")
@@ -3017,8 +2982,7 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 				innerRanks = rankActions(*hb, legal, cache);
 			const ChildChoice choice = chooseChild(tree, node, legalIndex, node == 0 ? rootRanks : innerRanks, active->unitSide() == side, settings);
 			assert(choice.legal >= 0);
-			stats.widenKeptHeldBack += choice.keptHeldBack;
-			if(choice.expand)
+					if(choice.expand)
 			{
 				const MCTSAction action = legal[choice.legal];
 				const int depth = tree[node].depth + 1;
@@ -3185,8 +3149,7 @@ void CMCTSBattleAI::writeStats(const BattleID & battleID, const CStack * stack, 
 		out << " pwk=" << s.widenK
 			<< " pwtried=" << s.widenTried
 			<< " pwkeep=" << s.widenKept
-			<< " ties=" << s.ties
-			<< " pwheldback=" << s.widenKeptHeldBack;
+			<< " ties=" << s.ties;
 	}
 	out << "\n";
 }
