@@ -208,6 +208,7 @@ struct Node
 	int visits = 0;
 	int available = 0; // descents through the parent in which this node's action could be made
 	double total = 0;
+	double total2 = 0; // sum of the squared rewards
 	int depth = 0;
 };
 
@@ -343,6 +344,7 @@ std::vector<Node> subtree(const std::vector<Node> & nodes, int top, const std::v
 				result[0].children[i] = static_cast<int>(result.size());
 				result[0].visits += nodes[old.children[j]].visits;
 				result[0].total += nodes[old.children[j]].total;
+				result[0].total2 += nodes[old.children[j]].total2;
 				result.push_back(nodes[old.children[j]]);
 				result.back().parent = 0;
 				break;
@@ -2624,7 +2626,30 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 		searchTree->enemyStart = enemyStart;
 		searchTree->seen.clear();
 	};
-	stats.heroSpellActions = static_cast<int>(std::ranges::count_if(tree[0].actions, [](const MCTSAction & a) { return a.kind == MCTSAction::Kind::HERO_SPELL; }));
+	for(const auto & a : tree[0].actions)
+	{
+		switch(a.kind)
+		{
+		case MCTSAction::Kind::ATTACK:
+		case MCTSAction::Kind::CATAPULT:
+			stats.attackActions++;
+			break;
+		case MCTSAction::Kind::MOVE:
+			stats.moveActions++;
+			break;
+		case MCTSAction::Kind::HERO_SPELL:
+			stats.heroSpellActions++;
+			break;
+		case MCTSAction::Kind::CREATURE_SPELL:
+		case MCTSAction::Kind::HEAL:
+			stats.unitSpellActions++;
+			break;
+		case MCTSAction::Kind::DEFEND:
+		case MCTSAction::Kind::WAIT:
+			stats.passiveActions++;
+			break;
+		}
+	}
 
 	// rollout spells: each side's spells ranked by the quick estimate once, at the start of the decision, as if the
 	// side could cast now (the round limit is checked again in the rollout); a cast's target side is kept with it
@@ -2853,6 +2878,7 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 		{
 			tree[n].visits++;
 			tree[n].total += reward;
+			tree[n].total2 += reward * reward;
 		}
 
 		stats.iterations++;
@@ -2879,6 +2905,9 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 	stats.chosen = tree[0].actions[bestIndex].toString();
 	stats.chosenVisits = std::max(0, bestVisits);
 	stats.chosenMean = chosenNode < 0 ? 0 : tree[chosenNode].total / std::max(1, tree[chosenNode].visits);
+	stats.chosenTotal2 = chosenNode < 0 ? 0 : tree[chosenNode].total2;
+	if(!settings.statsFile.empty())
+		stats.chosenRank = rankActions(*root, tree[0].actions, cache).at(bestIndex).rank;
 
 	// prediction of the model for the chosen action, compared with the server by the duel harness
 	// (with random damage this is one draw; the duel harness can ask for many draws to compare distributions)
@@ -2926,7 +2955,16 @@ void CMCTSBattleAI::writeStats(const BattleID & battleID, const CStack * stack, 
 		<< " timeout=" << (s.timedOut ? 1 : 0)
 		<< " expanded=" << s.expanded
 		<< " branching=" << (s.expanded ? static_cast<double>(s.expandedActions) / s.expanded : 0.0)
-		<< " herospells=" << s.heroSpellActions << "\n";
+		<< " herospells=" << s.heroSpellActions;
+	// enough digits for the variance sumsq / visits - mean^2 of a child whose rewards differ little
+	const auto precision = out.precision(12);
+	out << " sumsq=" << s.chosenTotal2;
+	out.precision(precision);
+	out << " rank=" << s.chosenRank
+		<< " attacks=" << s.attackActions
+		<< " moves=" << s.moveActions
+		<< " unitspells=" << s.unitSpellActions
+		<< " passive=" << s.passiveActions << "\n";
 }
 
 void CMCTSBattleAI::activeStack(const BattleID & battleID, const CStack * stack)
