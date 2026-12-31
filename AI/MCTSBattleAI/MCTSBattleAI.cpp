@@ -3081,6 +3081,20 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 	for(const int child : tree[0].children)
 		stats.rootVisits.push_back(child < 0 ? 0 : tree[child].visits);
 	stats.ties = static_cast<int>(std::ranges::count(stats.rootVisits, bestVisits));
+	for(int node = 0;;)
+	{
+		int next = -1;
+		for(size_t i = 0; i < tree[node].children.size(); ++i)
+		{
+			const int child = tree[node].children[i];
+			if(child >= 0 && (next < 0 || tree[child].visits > tree[next].visits))
+				next = child;
+		}
+		if(next < 0)
+			break;
+		stats.principalLine.push_back(tree[next].action);
+		node = next;
+	}
 	if(widening)
 	{
 		stats.widenK = widenLimit(settings, tree[0].visits);

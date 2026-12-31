@@ -285,6 +285,9 @@ public:
 		int ties = 0; ///< root actions with the visit count of the chosen one, the chosen included
 		/// visits of every root action, in the order of the root's actions; 0: untried. Filled under every selection
 		std::vector<int> rootVisits;
+		/// the most visited child's action at each node from the root down, while the node has a child (the first of
+		/// equals in the node's order); with tree reuse, the line along which the next decision keeps the most visits
+		std::vector<MCTSAction> principalLine;
 	};
 
 	CMCTSBattleAI();
