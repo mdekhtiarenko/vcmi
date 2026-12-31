@@ -481,9 +481,9 @@ ChildChoice chooseChild(const std::vector<Node> & tree, int node, const std::vec
 			if(tried(p))
 				counted++;
 
-		// where widenKeep allows it, each always-keep choice has one place besides k(n), held by the first of its
-		// variants tried: below the root the replays give a kept attack another best hex, or a kept cast another
-		// target, from descent to descent, and each new variant would otherwise be added beyond k(n)
+		// where widenKeep allows it, each always-keep choice has one place besides k(n), held by any of its variants
+		// with a child: below the root the replays give a kept attack another best hex, or a kept cast another target,
+		// from descent to descent, and each new variant would otherwise be added beyond k(n)
 		const bool keepHere = settings.widenKeep == WidenKeep::EVERY_NODE || (settings.widenKeep == WidenKeep::ROOT && node == 0);
 		std::vector<bool> besidesK(legalIndex.size(), false);
 		int keptHeldBack = 0;
