@@ -49,12 +49,14 @@
  *                     without a child, in list order, and UCB1 over the legal children once every legal action has one;
  *                     "pw": progressive widening, a node visited n times may have k(n) = max(1, ceil(C * (n + 1)^ALPHA))
  *                     children of the actions legal in the descent's state; the next is the first legal action without
- *                     a child in rankActions order, else UCB1 with per-action availability over the legal children
- *   VCMI_MCTS_PW_C    "pw": C of k(n) (default 2)
- *   VCMI_MCTS_PW_ALPHA  "pw": ALPHA of k(n) (default 0.5; 0: a fixed k = ceil(C))
- *   VCMI_MCTS_PW_KEEP  "pw": 1 (default): the always-keep actions of rankActions are allowed besides the k(n) others;
- *                     0: they count in k(n) and come first in the order
- *   VCMI_MCTS_PW_BIAS  "pw": weight w of progressive bias, w * prior / (1 + visits) added to UCB1 (default 0: off)
+ *                     a child in widenOrder, else UCB1 with per-action availability over the legal children
+ *   VCMI_MCTS_PW_C    "pw": C of k(n), above 0 (default 1)
+ *   VCMI_MCTS_PW_ALPHA  "pw": ALPHA of k(n), from 0 to 1 (default 0.5; 0: a fixed k = ceil(C))
+ *   VCMI_MCTS_PW_KEEP  "pw": where the always-keep actions of rankActions are allowed besides the k(n) others: "root"
+ *                     (default) at the root only, "1" at every node, "0" nowhere; where not, they count in k(n)
+ *   VCMI_MCTS_PW_BIAS  "pw": weight w of progressive bias, w * prior / (1 + visits) added to UCB1 (default 0: off).
+ *                     A top attack has a prior of about 0.3-0.45, a move about 0.002; with VCMI_MCTS_C = 0.1, w of
+ *                     about 0.05-0.2 is of the size of the reward gaps
  *
  * License: GNU General Public License v2.0 or later
  */
@@ -177,7 +179,7 @@ struct MCTSEnemyHero
 	static int32_t massLevel(const SpellID & id);
 };
 
-/// Where CMCTSBattleAI::rankActions puts an action in the order a node widens over; a lower tier comes first
+/// Where CMCTSBattleAI::rankActions puts an action in its rank order; a lower tier comes first
 enum class MCTSTier : uint8_t
 {
 	BEST, ///< the best attack on each enemy that can act, when its attack value is positive; the hero casts the quick estimate scores above 0
@@ -236,11 +238,17 @@ public:
 		enum class Selection : uint8_t
 		{
 			EXPAND_ALL, ///< the first legal action without a child, in list order; UCB1 once every legal action has one
-			PROGRESSIVE_WIDENING ///< k(n) children in rankActions order, then UCB1 with per-action availability
+			PROGRESSIVE_WIDENING ///< k(n) children in widenOrder, then UCB1 with per-action availability
 		} selection = Selection::EXPAND_ALL;
-		double widenC = 2; ///< PROGRESSIVE_WIDENING: k(n) = max(1, ceil(widenC * (n + 1)^widenAlpha))
+		double widenC = 1; ///< PROGRESSIVE_WIDENING: k(n) = max(1, ceil(widenC * (n + 1)^widenAlpha))
 		double widenAlpha = 0.5;
-		bool widenKeep = true; ///< PROGRESSIVE_WIDENING: always-keep actions are allowed besides the k(n) others
+		/// PROGRESSIVE_WIDENING: where the always-keep actions of rankActions are allowed besides the k(n) others
+		enum class WidenKeep : uint8_t
+		{
+			NONE, ///< nowhere: they count in k(n)
+			ROOT, ///< at the root; below it they count in k(n), so a node starts UCB1 after a few children
+			EVERY_NODE ///< at every node: each gets its child before UCB1 starts at the node
+		} widenKeep = WidenKeep::ROOT;
 		double widenBias = 0; ///< PROGRESSIVE_WIDENING: weight of the progressive bias term; 0 is off
 
 		static Settings fromEnvironment();
@@ -326,6 +334,9 @@ public:
 	/// Tier, prior and always-keep flag of every action of `legal`, the actions of one unit whose turn it is in `state`.
 	/// The prior is a softmax of the quick estimates within groups of actions of one kind, each group with a fixed share
 	static std::vector<MCTSActionRank> rankActions(const HypotheticBattle & state, const std::vector<MCTSAction> & legal, const DamageCache & cache);
+	/// Positions in `ranks` in the order progressive widening adds children: the always-keep actions by rank, the other
+	/// BEST and BASE actions by rank, then the ATTACK, SPELL and MOVE tiers in turns, each tier by rank
+	static std::vector<size_t> widenOrder(const std::vector<MCTSActionRank> & ranks);
 	/// The spells a master genie may cast at `subject`, in the order of scripts/battleAction/randomSpell.lua
 	static std::vector<const CSpell *> genieSpells(const CBattleInfoCallback & battle, const battle::Unit * caster, const battle::Unit * subject);
 	/// Applies an action of the active unit and passes the turn to the next unit (starting a new round if needed).
