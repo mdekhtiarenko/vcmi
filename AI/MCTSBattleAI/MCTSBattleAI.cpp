@@ -685,7 +685,9 @@ bool strike(HypotheticBattle & hb, uint32_t attackerId, uint32_t defenderId, Bat
 std::vector<Bonus> bonusesUntilAfterAttackSequence(const battle::Unit & unit)
 {
 	std::vector<Bonus> result;
-	for(const auto & bonus : *unit.getAllBonuses(Bonus::untilAfterAttackSequence))
+	// the list of a model unit is built per call: keep it alive for the whole loop (a range-for over *list would free it first)
+	const auto bonuses = unit.getAllBonuses(Bonus::untilAfterAttackSequence);
+	for(const auto & bonus : *bonuses)
 		result.push_back(*bonus);
 	return result;
 }
@@ -1450,7 +1452,8 @@ SpellID rollWeightedSpell(const battle::Unit & unit, std::mt19937_64 & rng)
 {
 	std::vector<SpellID> spells;
 	std::vector<int> weights;
-	for(const auto & b : *unit.getBonusesOfType(BonusType::SPELLCASTER))
+	const auto casterBonuses = unit.getBonusesOfType(BonusType::SPELLCASTER);
+	for(const auto & b : *casterBonuses)
 	{
 		if(b->parameters && b->parameters->toNumber() > 0 && b->subtype.as<SpellID>().hasValue())
 		{
@@ -1680,7 +1683,8 @@ std::vector<MCTSAction> CMCTSBattleAI::generateCreatureSpellActions(std::shared_
 	// UnitSpellAction: every SPELLCASTER spell without a weight; of the weighted ones (a faerie dragon) only the one the
 	// battle window rolls for the turn
 	std::vector<SpellID> spellIds;
-	for(const auto & b : *caster->getBonusesOfType(BonusType::SPELLCASTER))
+	const auto casterBonuses = caster->getBonusesOfType(BonusType::SPELLCASTER);
+	for(const auto & b : *casterBonuses)
 		if(!b->parameters && b->subtype.as<SpellID>().hasValue() && !vstd::contains(spellIds, b->subtype.as<SpellID>()))
 			spellIds.push_back(b->subtype.as<SpellID>());
 	if(rng)
@@ -1766,7 +1770,8 @@ std::vector<const CSpell *> CMCTSBattleAI::genieSpells(const CBattleInfoCallback
 	};
 
 	std::set<SpellID> active;
-	for(const auto & b : *subject->getBonuses(Selector::sourceTypeSel(BonusSource::SPELL_EFFECT)))
+	const auto spellEffects = subject->getBonuses(Selector::sourceTypeSel(BonusSource::SPELL_EFFECT));
+	for(const auto & b : *spellEffects)
 		active.insert(b->sid.as<SpellWithMasteryID>().getSpellID());
 
 	const spells::Target target = {battle::Destination(subject)};
