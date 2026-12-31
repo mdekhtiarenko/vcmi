@@ -456,9 +456,9 @@ TEST_F(MCTSRankActionsTest, WideningKeepsTheRootWithinKOfN)
 		EXPECT_EQ(strict.rootVisits[order[position]] > 0, static_cast<std::ptrdiff_t>(position) < tried) << actions[order[position]].toString();
 }
 
-/// widenOrder: the always-keep actions by rank, the other BEST and BASE actions by rank (the best attacks first), then
-/// the ATTACK, SPELL and MOVE tiers in turns, each by rank
-TEST(MCTSWidenOrderTest, KeptFirstThenTheOtherTiersTakeTurns)
+/// widenOrder: the BEST actions outside the always-keep set by rank (the best attacks first), then the always-keep and
+/// BASE actions by rank, then the ATTACK, SPELL and MOVE tiers in turns, each by rank
+TEST(MCTSWidenOrderTest, BestAttacksFirstThenKeptThenTheOtherTiersTakeTurns)
 {
 	auto make = [](MCTSTier tier, bool keep, int rank)
 	{
@@ -478,7 +478,7 @@ TEST(MCTSWidenOrderTest, KeptFirstThenTheOtherTiersTakeTurns)
 		make(MCTSTier::MOVE, false, 6),
 		make(MCTSTier::ATTACK, false, 5),
 	};
-	const std::vector<size_t> expected{5, 1, 3, 2, 6, 4, 0, 7};
+	const std::vector<size_t> expected{1, 3, 5, 2, 6, 4, 0, 7};
 	EXPECT_EQ(CMCTSBattleAI::widenOrder(ranks), expected);
 }
 
