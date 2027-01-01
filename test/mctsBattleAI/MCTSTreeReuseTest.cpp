@@ -136,6 +136,8 @@ TEST_F(MCTSTreeReuseTest, NextDecisionGoesOnFromTheBranchThatHappened)
 	decide();
 	ASSERT_EQ(ai->decisions.size(), 2);
 	EXPECT_GT(ai->decisions[1].reusedVisits, 0);
+	// the kept node is below the griffins' chosen action, not the old root
+	EXPECT_LE(ai->decisions[1].reusedVisits, ai->decisions[0].chosenVisits);
 	// the budget of the decision comes on top of what was kept
 	EXPECT_EQ(ai->decisions[1].iterations, 3000);
 }
