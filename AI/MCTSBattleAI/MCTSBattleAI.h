@@ -270,7 +270,9 @@ public:
 		int64_t expandedActions = 0; // actions of those nodes together (mean branching = expandedActions / expanded)
 		int heroSpellActions = 0; // hero casts among the root's actions
 		double chosenTotal2 = 0; ///< sum of the squared rewards of the chosen root child, for its standard deviation
-		int chosenRank = 0; ///< rank rankActions gives the chosen root action; computed only with a stats file
+		/// only with a stats file: the chosen root action's position in widenOrder under PROGRESSIVE_WIDENING, else the
+		/// rank rankActions gives it
+		int chosenRank = 0;
 		int attackActions = 0; ///< attacks, shots and catapult shots among the root's actions
 		int moveActions = 0; ///< moves among the root's actions
 		int unitSpellActions = 0; ///< the unit's own spells and first aid heals among the root's actions

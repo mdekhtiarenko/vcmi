@@ -3067,7 +3067,15 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 	stats.chosenVisits = std::max(0, bestVisits);
 	stats.chosenMean = chosenNode < 0 ? 0 : tree[chosenNode].total / std::max(1, tree[chosenNode].visits);
 	stats.chosenTotal2 = chosenNode < 0 ? 0 : tree[chosenNode].total2;
-	if(!settings.statsFile.empty())
+	if(!settings.statsFile.empty() && widening)
+	{
+		const auto order = widenOrder(rootRanks);
+		const auto position = std::ranges::find(order, static_cast<size_t>(bestIndex));
+		if(position == order.end())
+			throw std::logic_error("MCTS: the chosen root action is not in widenOrder");
+		stats.chosenRank = static_cast<int>(position - order.begin());
+	}
+	else if(!settings.statsFile.empty())
 		stats.chosenRank = rankActions(*root, tree[0].actions, cache).at(bestIndex).rank;
 	stats.rootVisits.reserve(tree[0].children.size());
 	for(const int child : tree[0].children)
