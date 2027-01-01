@@ -45,6 +45,17 @@
  *                     new tree for every decision
  *   VCMI_MCTS_PREDICT_SAMPLES  how many model outcomes of the chosen action to sample for the
  *                     model-vs-server comparison of the duel harness (default 0: none)
+ *   VCMI_MCTS_SELECT  how a node picks the child a descent takes: "expandall" (default): the first legal action
+ *                     without a child, in list order, and UCB1 over the legal children once every legal action has one;
+ *                     "pw": progressive widening, a node visited n times may have k(n) = max(1, ceil(C * (n + 1)^ALPHA))
+ *                     children of the actions legal in the descent's state besides the always-keep ones (defend, wait,
+ *                     the unit's own spells, heals and catapult shots), which take no place in k; the next is the first
+ *                     legal action without a child in widenOrder, else UCB1 with per-action availability over the
+ *                     legal children; the VCMI_MCTS_PW_* variables are read and checked only with "pw"
+ *   VCMI_MCTS_PW_C    "pw": C of k(n), above 0 (default 1)
+ *   VCMI_MCTS_PW_ALPHA  "pw": ALPHA of k(n), from 0 to 1 (default 0.5; 0: a fixed k = ceil(C))
+ *   VCMI_MCTS_PW_KEEP  "pw": where the always-keep actions of rankActions are open besides the k(n) others: "1"
+ *                     (default) at every node, "root" at the root only, "0" nowhere; where not, they count in k(n)
  *
  * License: GNU General Public License v2.0 or later
  */
@@ -167,6 +178,29 @@ struct MCTSEnemyHero
 	static int32_t massLevel(const SpellID & id);
 };
 
+/// Where CMCTSBattleAI::rankActions puts an action in its rank order; a lower tier comes first
+enum class MCTSTier : uint8_t
+{
+	BEST, ///< the best attack on each enemy that can act, when its attack value is positive; the hero casts the quick estimate scores above 0
+	BASE, ///< the always-keep set; the best attack on each disabled enemy or for no value; one cast of every hero spell; one move towards each enemy the unit can't attack
+	ATTACK, ///< every other attack
+	SPELL, ///< every other hero cast
+	MOVE ///< every other move
+};
+
+/// How CMCTSBattleAI::rankActions ranks one action of a list
+struct MCTSActionRank
+{
+	MCTSTier tier = MCTSTier::MOVE;
+	/// share of the search the quick estimates give the action; the priors of a list sum to 1, an always-keep action
+	/// has at least 0.03 / (their number), an attack on a blind, paralysed or petrified unit less than one on an active unit
+	double prior = 0;
+	/// in the set no pruning may drop: defend, wait and the unit's own actions (its spells, heals, catapult shots).
+	/// Attacks and hero casts are not in it: progressive widening opens them through k(n), best attacks first
+	bool alwaysKeep = false;
+	int rank = 0; ///< position in the order by tier, then prior (higher first), then position in the list; 0 is first
+};
+
 /// Predicted state of every unit after an action, used to compare the search model with the server
 struct MCTSPrediction
 {
@@ -199,6 +233,21 @@ public:
 		enum class RolloutSpells : uint8_t { OFF, PLAN, EVAL } rolloutSpells = RolloutSpells::PLAN;
 		bool reuseTree = true;
 		enum class ActionSet : uint8_t { REDUCED, UNITS, ALL } actionSet = ActionSet::ALL;
+		/// How a node picks the child a descent takes (VCMI_MCTS_SELECT)
+		enum class Selection : uint8_t
+		{
+			EXPAND_ALL, ///< the first legal action without a child, in list order; UCB1 once every legal action has one
+			PROGRESSIVE_WIDENING ///< k(n) children in widenOrder, then UCB1 with per-action availability
+		} selection = Selection::EXPAND_ALL;
+		double widenC = 1; ///< PROGRESSIVE_WIDENING: k(n) = max(1, ceil(widenC * (n + 1)^widenAlpha))
+		double widenAlpha = 0.5;
+		/// PROGRESSIVE_WIDENING: where the always-keep actions of rankActions are allowed besides the k(n) others
+		enum class WidenKeep : uint8_t
+		{
+			NONE, ///< nowhere: they count in k(n)
+			ROOT, ///< at the root; below it they count in k(n)
+			EVERY_NODE ///< at every node: each gets its child before UCB1 starts at the node
+		} widenKeep = WidenKeep::EVERY_NODE;
 
 		static Settings fromEnvironment();
 	};
@@ -220,6 +269,23 @@ public:
 		int expanded = 0; // nodes whose actions were listed
 		int64_t expandedActions = 0; // actions of those nodes together (mean branching = expandedActions / expanded)
 		int heroSpellActions = 0; // hero casts among the root's actions
+		double chosenTotal2 = 0; ///< sum of the squared rewards of the chosen root child, for its standard deviation
+		/// only with a stats file: the chosen root action's position in widenOrder under PROGRESSIVE_WIDENING, else the
+		/// rank rankActions gives it
+		int chosenRank = 0;
+		int attackActions = 0; ///< attacks, shots and catapult shots among the root's actions
+		int moveActions = 0; ///< moves among the root's actions
+		int unitSpellActions = 0; ///< the unit's own spells and first aid heals among the root's actions
+		int passiveActions = 0; ///< defend and wait among the root's actions
+		int widenK = 0; ///< PROGRESSIVE_WIDENING: k(n) of the root for its visit count at the end
+		int widenTried = 0; ///< PROGRESSIVE_WIDENING: root actions with a child at the end
+		int widenKept = 0; ///< PROGRESSIVE_WIDENING: always-keep actions of the root
+		int ties = 0; ///< root actions with the visit count of the chosen one, the chosen included
+		/// visits of every root action, in the order of the root's actions; 0: untried. Filled under every selection
+		std::vector<int> rootVisits;
+		/// the most visited child's action at each node from the root down, while the node has a child (the first of
+		/// equals in the node's order); with tree reuse, the line along which the next decision keeps the most visits
+		std::vector<MCTSAction> principalLine;
 	};
 
 	CMCTSBattleAI();
@@ -272,6 +338,16 @@ public:
 	/// spells), with the same knowledge of the enemy hero as generateSpellActions; casts on hexes that touch the same
 	/// units count once, except for spells that place an obstacle
 	static std::vector<MCTSAction> generateAllHeroSpellActions(std::shared_ptr<HypotheticBattle> hb, const battle::Unit * unit, const MCTSEnemyHero * enemyHero = nullptr);
+	/// Tier, prior and always-keep flag of every action of `legal`, the actions of one unit whose turn it is in `state`.
+	/// The prior is a softmax of the quick estimates within groups of actions of one kind, each group with a fixed share
+	static std::vector<MCTSActionRank> rankActions(const HypotheticBattle & state, const std::vector<MCTSAction> & legal, const DamageCache & cache);
+	/// Positions in `ranks` in the order progressive widening adds children: the BEST and BASE tiers by rank (the best
+	/// attacks first, the always-keep actions among BASE), then the ATTACK, SPELL and MOVE tiers in turns, each by rank
+	static std::vector<size_t> widenOrder(const std::vector<MCTSActionRank> & ranks);
+	/// Progressive widening at a node visited `visits` times, with `children` its child per action (-1: none), legalIndex
+	/// its actions legal in the descent's state and `ranks` their ranks: the position in legalIndex of the action to add a
+	/// child for, -1 when UCB1 picks among the children; `atRoot` matters under WidenKeep::ROOT
+	static int widenStep(const std::vector<int> & children, const std::vector<int> & legalIndex, const std::vector<MCTSActionRank> & ranks, int visits, bool atRoot, const Settings & settings);
 	/// The spells a master genie may cast at `subject`, in the order of scripts/battleAction/randomSpell.lua
 	static std::vector<const CSpell *> genieSpells(const CBattleInfoCallback & battle, const battle::Unit * caster, const battle::Unit * subject);
 	/// Applies an action of the active unit and passes the turn to the next unit (starting a new round if needed).

@@ -2,7 +2,7 @@
  * MCTSTreeReuseTest.cpp, part of VCMI engine (coursework experiment, not for upstream)
  *
  * MCTSBattleAI keeps its tree between decisions of a battle (VCMI_MCTS_REUSE): the next decision follows the actions
- * seen since from the old root and goes on from the node they lead to.
+ * seen since from the old root and goes on from the node they lead to, under "expandall" and "pw".
  *
  * License: GNU General Public License v2.0 or later
  */
@@ -52,7 +52,7 @@ public:
 	const CStack * pikemenSouth = nullptr;
 
 	/// Our griffins against two units of pikemen, too far apart to fight in the first round; the griffins act first
-	void setUpBattle(bool reuse)
+	void setUpBattle(bool reuse, CMCTSBattleAI::Settings::Selection selection = CMCTSBattleAI::Settings::Selection::EXPAND_ALL)
 	{
 		startGame();
 		gameHandler->randomizer->setSeed(1);
@@ -67,6 +67,7 @@ public:
 		settings.maxMs = 60000;
 		settings.rolloutRounds = 1;
 		settings.reuseTree = reuse;
+		settings.selection = selection;
 		// the old reduced set keeps the tree narrow enough that 3000 iterations reach the enemy's replies; with every
 		// action (VCMI_MCTS_ACTIONS all) the griffins alone have dozens of moves and the replies are rarely expanded
 		settings.actionSet = CMCTSBattleAI::Settings::ActionSet::REDUCED;
@@ -108,6 +109,21 @@ public:
 		decide();
 		defendUntilGriffin();
 	}
+
+	/// The enemy units that act before the griffins' next turn play the last decision's principal line, the replies the
+	/// search tried most, so that its branch has visits to keep. A scripted reply such as defend may be tried only a few
+	/// times, and the next unit's reply under it may have no child.
+	void followLineUntilGriffin()
+	{
+		const auto & line = ai->decisions.back().principalLine;
+		for(size_t step = 1; step <= 4 && battle()->battleActiveUnit()->unitId() != griffin->unitId(); ++step)
+		{
+			ASSERT_LT(step, line.size());
+			const CStack * pikemen = battle()->battleGetStackByID(battle()->battleActiveUnit()->unitId());
+			ASSERT_EQ(line[step].unitId, pikemen->unitId()) << line[step].toString();
+			play(ai->toBattleAction(BattleID(0), pikemen, line[step]));
+		}
+	}
 };
 
 TEST_F(MCTSTreeReuseTest, NextDecisionGoesOnFromTheBranchThatHappened)
@@ -122,6 +138,25 @@ TEST_F(MCTSTreeReuseTest, NextDecisionGoesOnFromTheBranchThatHappened)
 	EXPECT_GT(ai->decisions[1].reusedVisits, 0);
 	// the budget of the decision comes on top of what was kept
 	EXPECT_EQ(ai->decisions[1].iterations, 3000);
+}
+
+/// Under "pw" the kept root's visits count in k(n): the root of the next decision starts with them
+TEST_F(MCTSTreeReuseTest, WideningGoesOnFromTheBranchThatHappened)
+{
+	setUpBattle(true, CMCTSBattleAI::Settings::Selection::PROGRESSIVE_WIDENING);
+	decide();
+	followLineUntilGriffin();
+	ASSERT_EQ(ai->decisions.size(), 1);
+	EXPECT_EQ(ai->decisions[0].reusedVisits, 0);
+
+	decide();
+	ASSERT_EQ(ai->decisions.size(), 2);
+	const auto & second = ai->decisions[1];
+	EXPECT_GT(second.reusedVisits, 0);
+	EXPECT_EQ(second.iterations, 3000);
+	const CMCTSBattleAI::Settings defaults;
+	const double visits = second.reusedVisits + second.iterations;
+	EXPECT_EQ(second.widenK, static_cast<int>(std::ceil(defaults.widenC * std::pow(visits + 1.0, defaults.widenAlpha))));
 }
 
 TEST_F(MCTSTreeReuseTest, ActionOutsideTheTreeStartsAnEmptyTree)

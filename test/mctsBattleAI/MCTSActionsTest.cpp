@@ -16,7 +16,6 @@
 #include "AI/MCTSBattleAI/MCTSBattleAI.h"
 #include "AI/BattleModel/StackWithBonuses.h"
 #include "AI/BattleModel/AttackPossibility.h"
-#include "lib/callback/AIFactory.h"
 #include "lib/callback/CBattleGameInterface.h"
 #include "lib/callback/CBattleCallback.h"
 #include "lib/callback/IClient.h"
@@ -85,36 +84,17 @@ public:
 	std::shared_ptr<CBattleGameInterface> ai;
 	CMCTSBattleAI * mcts = nullptr;
 
-	/// VCMI_MCTS_ACTIONS as it was before the test, put back afterwards so that later tests in the same run see it
-	std::optional<std::string> savedActions;
-
-	void SetUp() override
-	{
-		BattleTestFixture::SetUp();
-		if(const char * value = std::getenv("VCMI_MCTS_ACTIONS"))
-			savedActions = value;
-		setenv("VCMI_MCTS_ACTIONS", "all", 1);
-	}
-
-	void TearDown() override
-	{
-		if(savedActions)
-			setenv("VCMI_MCTS_ACTIONS", savedActions->c_str(), 1);
-		else
-			unsetenv("VCMI_MCTS_ACTIONS");
-		BattleTestFixture::TearDown();
-	}
-
-	/// The AI of the attacker, started on the battle as the game starts it, and the first round begun
+	/// The AI of the attacker with the default settings (every action, VCMI_MCTS_ACTIONS "all"), whatever VCMI_MCTS_*
+	/// variables the shell has, started on the battle as the game starts it, and the first round begun
 	void startAI()
 	{
 		callback = std::make_shared<CBattleCallback>(battle()->sideToPlayer(BattleSide::ATTACKER), &client);
 		callback->onBattleStarted(battle());
-		ai = AIFactory::createBattleAI("MCTSBattleAI");
+		auto created = std::make_shared<CMCTSBattleAI>(CMCTSBattleAI::Settings());
+		mcts = created.get();
+		ai = created;
 		ai->initBattleInterface(gameHandler, callback);
 		ai->battleStart(BattleID(0), attackerSideHero, defenderSideHero, int3(4, 4, 0), attackerSideHero, defenderSideHero, BattleSide::ATTACKER, false);
-		mcts = dynamic_cast<CMCTSBattleAI *>(ai.get());
-		ASSERT_NE(mcts, nullptr);
 		gameHandler->activities->addActivity(std::make_shared<BattleActivity>(gameHandler.get(), battle()));
 		beginCombat();
 	}

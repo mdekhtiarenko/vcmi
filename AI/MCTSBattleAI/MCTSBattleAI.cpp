@@ -55,6 +55,27 @@ std::string envOr(const char * name, const std::string & fallback)
 	return value && *value ? std::string(value) : fallback;
 }
 
+/// The number in an environment variable, `fallback` when it is unset or empty; throws when the value is not a number
+double envNumber(const char * name, double fallback)
+{
+	const std::string text = envOr(name, "");
+	if(text.empty())
+		return fallback;
+	size_t used = 0;
+	double value = 0;
+	try
+	{
+		value = std::stod(text, &used);
+	}
+	catch(const std::logic_error &)
+	{
+		used = 0;
+	}
+	if(used != text.size())
+		throw std::runtime_error(std::string(name) + ": not a number '" + text + "'");
+	return value;
+}
+
 /// The search's chance generator as the generator a spell asks the server callback for
 class ChanceGenerator final : public vstd::RNG
 {
@@ -202,11 +223,13 @@ struct Node
 	// make the same actions end in different states), so who acts here and what it may do depends on the descent
 	std::vector<MCTSAction> actions;
 	std::vector<int> children; // children[i] was reached by actions[i], -1 while untried
+	std::vector<int> actionAvailable; // actionAvailable[i]: descents through this node in which actions[i] could be made, tried or not
 	BattleSide mover = BattleSide::NONE; // the side of the first unit seen acting in this node
 	bool terminal = false;
 	int visits = 0;
 	int available = 0; // descents through the parent in which this node's action could be made
 	double total = 0;
+	double total2 = 0; // sum of the squared rewards
 	int depth = 0;
 };
 
@@ -324,21 +347,30 @@ std::vector<Node> subtree(const std::vector<Node> & nodes, int top, const std::v
 	result[0].actions = rootActions;
 	result[0].mover = nodes[top].mover;
 	result[0].children.assign(rootActions.size(), -1);
+	result[0].actionAvailable.assign(rootActions.size(), 0);
 
+	// a root action keeps the availability count of the same action of `top`, tried or not; an inner node keeps its own
+	// counts with the rest of the node
 	std::vector<std::pair<int, int>> copied; // (index in nodes, index in result)
 	const Node & old = nodes[top];
 	for(size_t i = 0; i < rootActions.size(); ++i)
 		for(size_t j = 0; j < old.actions.size(); ++j)
-			if(old.children[j] >= 0 && sameEdge(rootActions[i], old.actions[j]))
+		{
+			if(!sameEdge(rootActions[i], old.actions[j]))
+				continue;
+			result[0].actionAvailable[i] = old.actionAvailable[j];
+			if(old.children[j] >= 0)
 			{
 				copied.emplace_back(old.children[j], static_cast<int>(result.size()));
 				result[0].children[i] = static_cast<int>(result.size());
 				result[0].visits += nodes[old.children[j]].visits;
 				result[0].total += nodes[old.children[j]].total;
+				result[0].total2 += nodes[old.children[j]].total2;
 				result.push_back(nodes[old.children[j]]);
 				result.back().parent = 0;
 				break;
 			}
+		}
 
 	for(size_t k = 0; k < copied.size(); ++k)
 	{
@@ -356,6 +388,77 @@ std::vector<Node> subtree(const std::vector<Node> & nodes, int top, const std::v
 		}
 	}
 	return result;
+}
+
+/// UCB1 score of a child: its mean reward for the side that picks, plus the exploration term
+double ucb1(double mean, int available, int visits, double c)
+{
+	return mean + c * std::sqrt(std::log(std::max(1, available)) / std::max(1, visits));
+}
+
+/// The position in legalIndex of the tried legal child with the highest UCB1 score, -1 when no legal action has a child.
+/// The availability of a child is its own Node::available, or with `perAction` the node's Node::actionAvailable.
+int bestByUcb1(const std::vector<Node> & tree, int node, const std::vector<int> & legalIndex, bool ourTurn, double c, bool perAction)
+{
+	const Node & n = tree[node];
+	int best = -1;
+	double bestScore = -1;
+	for(size_t k = 0; k < legalIndex.size(); ++k)
+	{
+		const int childIndex = n.children[legalIndex[k]];
+		if(childIndex < 0)
+			continue;
+		const Node & child = tree[childIndex];
+		double mean = child.total / std::max(1, child.visits);
+		if(!ourTurn)
+			mean = 1.0 - mean;
+		const int available = perAction ? n.actionAvailable[legalIndex[k]] : child.available;
+		const double score = ucb1(mean, available, child.visits, c);
+		if(score > bestScore)
+		{
+			bestScore = score;
+			best = static_cast<int>(k);
+		}
+	}
+	return best;
+}
+
+/// The step a descent takes from a node: the position of the action in the legal list, and whether it adds a child
+struct ChildChoice
+{
+	int legal = -1;
+	bool expand = false;
+};
+
+/// Progressive widening: how many children, besides the always-keep ones, a node visited `visits` times may have
+int widenLimit(const CMCTSBattleAI::Settings & settings, int visits)
+{
+	const double k = std::ceil(settings.widenC * std::pow(visits + 1.0, settings.widenAlpha));
+	return static_cast<int>(std::clamp(k, 1.0, 1e9));
+}
+
+/// The child a descent takes from `node`, whose legal actions in this state are legalIndex (indices in Node::actions);
+/// `ourTurn` when the searching side acts in the node. `ranks` has the rankActions result of every legal action, by
+/// position in legalIndex; only PROGRESSIVE_WIDENING reads it.
+ChildChoice chooseChild(const std::vector<Node> & tree, int node, const std::vector<int> & legalIndex, const std::vector<MCTSActionRank> & ranks, bool ourTurn, const CMCTSBattleAI::Settings & settings)
+{
+	switch(settings.selection)
+	{
+	case CMCTSBattleAI::Settings::Selection::EXPAND_ALL:
+		for(size_t k = 0; k < legalIndex.size(); ++k)
+			if(tree[node].children[legalIndex[k]] < 0)
+				return {static_cast<int>(k), true};
+		// with the number of descents in which a child was available in place of the parent's visits (single-observer ISMCTS)
+		return {bestByUcb1(tree, node, legalIndex, ourTurn, settings.exploration, false), false};
+	case CMCTSBattleAI::Settings::Selection::PROGRESSIVE_WIDENING:
+	{
+		const int expand = CMCTSBattleAI::widenStep(tree[node].children, legalIndex, ranks, tree[node].visits, node == 0, settings);
+		if(expand >= 0)
+			return {expand, true};
+		return {bestByUcb1(tree, node, legalIndex, ourTurn, settings.exploration, true), false};
+	}
+	}
+	throw std::logic_error("unknown MCTS selection strategy");
 }
 
 /// The server's AutomaticActions::chooseBadMoraleAction: a unit with negative morale may lose its turn
@@ -933,6 +1036,31 @@ CMCTSBattleAI::Settings CMCTSBattleAI::Settings::fromEnvironment()
 	s.rolloutSpells = rolloutSpells == "0" ? Settings::RolloutSpells::OFF : rolloutSpells == "eval" ? Settings::RolloutSpells::EVAL : Settings::RolloutSpells::PLAN;
 	const std::string actionSet = envOr("VCMI_MCTS_ACTIONS", "all");
 	s.actionSet = actionSet == "reduced" ? Settings::ActionSet::REDUCED : actionSet == "units" ? Settings::ActionSet::UNITS : Settings::ActionSet::ALL;
+	const std::string selection = envOr("VCMI_MCTS_SELECT", "expandall");
+	if(selection == "expandall")
+		s.selection = Settings::Selection::EXPAND_ALL;
+	else if(selection == "pw")
+		s.selection = Settings::Selection::PROGRESSIVE_WIDENING;
+	else
+		throw std::runtime_error("VCMI_MCTS_SELECT: unknown strategy '" + selection + "'");
+	if(s.selection == Settings::Selection::PROGRESSIVE_WIDENING)
+	{
+		s.widenC = envNumber("VCMI_MCTS_PW_C", 1);
+		if(!(s.widenC > 0 && std::isfinite(s.widenC)))
+			throw std::runtime_error("VCMI_MCTS_PW_C: must be above 0");
+		s.widenAlpha = envNumber("VCMI_MCTS_PW_ALPHA", 0.5);
+		if(!(s.widenAlpha >= 0 && s.widenAlpha <= 1))
+			throw std::runtime_error("VCMI_MCTS_PW_ALPHA: must be from 0 to 1");
+		const std::string keep = envOr("VCMI_MCTS_PW_KEEP", "1");
+		if(keep == "0")
+			s.widenKeep = Settings::WidenKeep::NONE;
+		else if(keep == "root")
+			s.widenKeep = Settings::WidenKeep::ROOT;
+		else if(keep == "1")
+			s.widenKeep = Settings::WidenKeep::EVERY_NODE;
+		else
+			throw std::runtime_error("VCMI_MCTS_PW_KEEP: unknown value '" + keep + "' (0, root or 1)");
+	}
 	return s;
 }
 
@@ -2310,6 +2438,290 @@ std::vector<MCTSAction> CMCTSBattleAI::treeActions(const BattleID & battleID, co
 	return treeActionsOf(hb, stack, cache, &spellRoll);
 }
 
+namespace
+{
+/// Whether a unit carries an effect of a positive spell, or with `positive` false of a negative one
+bool hasSpellEffect(const battle::Unit & u, bool positive)
+{
+	for(const auto & b : *u.getBonuses(Selector::sourceTypeSel(BonusSource::SPELL_EFFECT)))
+	{
+		const SpellID id = b->sid.as<SpellWithMasteryID>().getSpellID();
+		const CSpell * spell = id.hasValue() ? id.toSpell() : nullptr;
+		if(spell && (positive ? spell->isPositive() : spell->isNegative()))
+			return true;
+	}
+	return false;
+}
+}
+
+std::vector<MCTSActionRank> CMCTSBattleAI::rankActions(const HypotheticBattle & state, const std::vector<MCTSAction> & legal, const DamageCache & cache)
+{
+	using Kind = MCTSAction::Kind;
+	std::vector<MCTSActionRank> ranks(legal.size());
+	if(legal.empty())
+		return ranks;
+	const auto * unit = state.battleGetUnitByID(legal.front().unitId);
+	if(!unit)
+		throw std::logic_error("rankActions: the acting unit is not in the battle");
+	const BattleSide unitSide = unit->unitSide();
+	const BattleSide enemySide = unitSide == BattleSide::ATTACKER ? BattleSide::DEFENDER : BattleSide::ATTACKER;
+	// a change of V army value moves the reward by about V / (both armies' value)
+	const double scale = std::max(1e-9, armyValue(state, unitSide, cache) + armyValue(state, enemySide, cache));
+
+	auto aimUnit = [&](const MCTSAction & a) -> const battle::Unit *
+	{
+		return a.aims.empty() || a.aims.front().first < 0 ? nullptr : state.battleGetUnitByID(a.aims.front().first);
+	};
+
+	// damage ends blind, paralysis and petrification, so an attack on such a unit is not tried first
+	std::map<uint32_t, bool> disabledTargets;
+	auto disabled = [&](uint32_t targetId)
+	{
+		const auto it = disabledTargets.find(targetId);
+		if(it != disabledTargets.end())
+			return it->second;
+		const auto * target = state.battleGetUnitByID(targetId);
+		return disabledTargets[targetId] = target && target->hasBonusOfType(BonusType::NOT_ACTIVE);
+	};
+
+	// the best attack on each enemy, and for each enemy no attack reaches the move that ends nearest to it
+	std::map<uint32_t, size_t> bestAttack;
+	std::map<uint32_t, size_t> bestMove;
+	for(size_t i = 0; i < legal.size(); ++i)
+		if(legal[i].kind == Kind::ATTACK)
+		{
+			const auto it = bestAttack.find(legal[i].targetId);
+			if(it == bestAttack.end() || legal[i].rolloutValue > legal[it->second].rolloutValue)
+				bestAttack[legal[i].targetId] = i;
+		}
+	for(size_t i = 0; i < legal.size(); ++i)
+		if(legal[i].kind == Kind::MOVE && !bestAttack.contains(legal[i].targetId))
+		{
+			const auto it = bestMove.find(legal[i].targetId);
+			if(it == bestMove.end() || legal[i].rolloutValue > legal[it->second].rolloutValue)
+				bestMove[legal[i].targetId] = i;
+		}
+
+	// one cast of every hero spell in the BASE tier: the one the quick estimate scores above 0; else, for what the estimate can't score,
+	// Dispel on a unit whose effects hurt our side, a rising spell on a corpse, the most valuable unit, the first cast
+	auto castKey = [&](const MCTSAction & a)
+	{
+		const auto * u = aimUnit(a);
+		bool helps = true;
+		if(a.spell == SpellID::DISPEL || a.spell == SpellID::DISPEL_HELPFUL_SPELLS)
+			helps = u && hasSpellEffect(*u, u->unitSide() != unitSide);
+		const bool corpse = u && !u->alive();
+		double value = 0;
+		if(a.spellScore > 0)
+			value = a.spellScore;
+		else if(corpse)
+			value = static_cast<double>(u->unitType()->getAIValue()) * u->unitBaseAmount();
+		else if(u)
+			value = cache.getOriginalValue(u) * static_cast<double>(u->getAvailableHealth()) / std::max<uint32_t>(1, u->getMaxHealth());
+		return std::make_tuple(a.spellScore > 0, helps, corpse, value);
+	};
+	std::map<int32_t, size_t> keptCast; // spell -> index in legal
+	for(size_t i = 0; i < legal.size(); ++i)
+		if(legal[i].kind == Kind::HERO_SPELL)
+		{
+			const auto it = keptCast.find(legal[i].spell.getNum());
+			if(it == keptCast.end() || castKey(legal[i]) > castKey(legal[it->second]))
+				keptCast[legal[i].spell.getNum()] = i;
+		}
+
+	for(size_t i = 0; i < legal.size(); ++i)
+	{
+		const MCTSAction & a = legal[i];
+		MCTSActionRank & r = ranks[i];
+		switch(a.kind)
+		{
+		case Kind::ATTACK:
+			// the best attacks come first in the order, but are not kept: a widening node opens them through k(n)
+			if(bestAttack.at(a.targetId) == i)
+				r.tier = a.rolloutValue > 0 && !disabled(a.targetId) ? MCTSTier::BEST : MCTSTier::BASE;
+			else
+				r.tier = MCTSTier::ATTACK;
+			break;
+		case Kind::HERO_SPELL:
+			// not kept: whether the hero casts at all is to be a choice of its own
+			r.tier = a.spellScore > 0 ? MCTSTier::BEST : keptCast.at(a.spell.getNum()) == i ? MCTSTier::BASE : MCTSTier::SPELL;
+			break;
+		case Kind::MOVE:
+			r.tier = bestMove.contains(a.targetId) && bestMove.at(a.targetId) == i ? MCTSTier::BASE : MCTSTier::MOVE;
+			break;
+		default: // defend, wait, the unit's own spells, heals, catapult shots
+			r.alwaysKeep = true;
+			r.tier = MCTSTier::BASE;
+			break;
+		}
+	}
+
+	// the prior: a fixed share per group of actions of one kind, shared within the group by a softmax of a score;
+	// shares and temperatures are starting values (scores in reward units, moves in hexes)
+	struct Group
+	{
+		double share;
+		double temperature;
+		std::vector<std::pair<size_t, double>> members; // (index in legal, score)
+	};
+	// a shooter's moves count away from the enemy, and matter less
+	const bool shooter = unit->canShoot();
+	Group attacks{0.45, 0.01, {}};
+	Group bestCasts{0.25, 0.01, {}};
+	Group otherCasts{0.02, 1, {}};
+	Group defends{0.06, 1, {}};
+	Group waits{0.08, 1, {}};
+	Group moves{shooter ? 0.05 : 0.14, 2, {}};
+	Group unitSpells{0.10, 1, {}};
+	for(size_t i = 0; i < legal.size(); ++i)
+	{
+		const MCTSAction & a = legal[i];
+		switch(a.kind)
+		{
+		case Kind::ATTACK:
+			// an attack on a disabled unit below every attack on an active one: its value is often the highest
+			attacks.members.emplace_back(i, a.rolloutValue / scale - (disabled(a.targetId) ? 1 : 0));
+			break;
+		case Kind::HERO_SPELL:
+			if(a.spellScore > 0)
+				bestCasts.members.emplace_back(i, a.spellScore / scale);
+			else
+				otherCasts.members.emplace_back(i, 0);
+			break;
+		case Kind::MOVE:
+			moves.members.emplace_back(i, shooter ? -a.rolloutValue : a.rolloutValue);
+			break;
+		case Kind::DEFEND:
+			defends.members.emplace_back(i, 0);
+			break;
+		case Kind::WAIT:
+			waits.members.emplace_back(i, 0);
+			break;
+		default:
+			unitSpells.members.emplace_back(i, 0);
+			break;
+		}
+	}
+	const std::array<const Group *, 7> groups{&attacks, &bestCasts, &otherCasts, &defends, &waits, &moves, &unitSpells};
+	double totalShare = 0;
+	for(const auto * g : groups)
+		if(!g->members.empty())
+			totalShare += g->share;
+	for(const auto * g : groups)
+	{
+		if(g->members.empty())
+			continue;
+		double top = g->members.front().second;
+		for(const auto & member : g->members)
+			top = std::max(top, member.second);
+		double sum = 0;
+		for(const auto & member : g->members)
+			sum += std::exp((member.second - top) / g->temperature);
+		for(const auto & [index, score] : g->members)
+			ranks[index].prior = g->share / totalShare * std::exp((score - top) / g->temperature) / sum;
+	}
+
+	// every always-keep action gets at least keptFloor / (their number), so that a prior-led search does not starve the
+	// actions no pruning may drop; the mass comes from the other priors in proportion, and a kept prior that this
+	// scaling would take below the floor is set to the floor as well
+	const double keptFloor = 0.03;
+	const auto keptCount = std::ranges::count_if(ranks, [](const MCTSActionRank & r) { return r.alwaysKeep; });
+	if(keptCount > 0)
+	{
+		const double minPrior = keptFloor / static_cast<double>(keptCount);
+		std::vector<bool> atFloor(ranks.size(), false);
+		while(true)
+		{
+			double floorMass = 0;
+			double freeMass = 0;
+			for(size_t i = 0; i < ranks.size(); ++i)
+			{
+				if(atFloor[i])
+					floorMass += minPrior;
+				else
+					freeMass += ranks[i].prior;
+			}
+			if(freeMass <= 0)
+				throw std::logic_error("rankActions: no prior left besides the floor of the always-keep actions");
+			const double factor = (1 - floorMass) / freeMass;
+			bool raised = false;
+			for(size_t i = 0; i < ranks.size(); ++i)
+			{
+				if(!atFloor[i] && ranks[i].alwaysKeep && ranks[i].prior * factor < minPrior)
+				{
+					atFloor[i] = true;
+					raised = true;
+				}
+			}
+			if(raised)
+				continue;
+			for(size_t i = 0; i < ranks.size(); ++i)
+				ranks[i].prior = atFloor[i] ? minPrior : ranks[i].prior * factor;
+			break;
+		}
+	}
+
+	std::vector<size_t> order(legal.size());
+	std::iota(order.begin(), order.end(), 0);
+	std::ranges::stable_sort(order, [&ranks](size_t x, size_t y)
+	{
+		return ranks[x].tier != ranks[y].tier ? ranks[x].tier < ranks[y].tier : ranks[x].prior > ranks[y].prior;
+	});
+	for(size_t position = 0; position < order.size(); ++position)
+		ranks[order[position]].rank = static_cast<int>(position);
+	return ranks;
+}
+
+std::vector<size_t> CMCTSBattleAI::widenOrder(const std::vector<MCTSActionRank> & ranks)
+{
+	std::vector<size_t> byRank(ranks.size());
+	std::iota(byRank.begin(), byRank.end(), 0);
+	std::ranges::sort(byRank, [&ranks](size_t x, size_t y) { return ranks[x].rank < ranks[y].rank; });
+
+	// (group, turn, tier, rank): group 0 the BEST and BASE tiers by rank, so the best attacks lead and a new node, the
+	// enemy's too, is not first judged by its Defend and Wait (always-keep actions are BASE); group 1 the ATTACK, SPELL
+	// and MOVE tiers, which take turns so that the k(n) places a small budget gives are not all second hexes of the same
+	// attacks
+	std::array<int, 5> passed{}; // actions of each tier already given a turn
+	std::vector<std::tuple<int, int, int, int>> key(ranks.size());
+	for(const size_t p : byRank)
+	{
+		const MCTSActionRank & r = ranks[p];
+		const auto tier = static_cast<size_t>(r.tier);
+		if(r.tier <= MCTSTier::BASE)
+			key[p] = {0, 0, 0, r.rank};
+		else
+			key[p] = {1, passed.at(tier)++, static_cast<int>(tier), r.rank};
+	}
+	std::ranges::sort(byRank, [&key](size_t x, size_t y) { return key[x] < key[y]; });
+	return byRank;
+}
+
+int CMCTSBattleAI::widenStep(const std::vector<int> & children, const std::vector<int> & legalIndex, const std::vector<MCTSActionRank> & ranks, int visits, bool atRoot, const Settings & settings)
+{
+	if(ranks.size() != legalIndex.size())
+		throw std::logic_error("progressive widening needs the rank of every legal action");
+	auto tried = [&](size_t p) { return children.at(legalIndex.at(p)) >= 0; };
+
+	// where widenKeep allows it, the always-keep actions (defend, wait, the unit's own spells, heals and catapult shots)
+	// are open besides the k(n) others and take no place in k; with keepHere each gets its child before UCB1 starts at
+	// the node
+	const bool keepHere = settings.widenKeep == Settings::WidenKeep::EVERY_NODE || (settings.widenKeep == Settings::WidenKeep::ROOT && atRoot);
+	auto besidesK = [&](size_t p) { return keepHere && ranks[p].alwaysKeep; };
+
+	// the tree is open-loop: a child whose action can't be made in this state takes no place in k
+	int counted = 0;
+	for(size_t p = 0; p < legalIndex.size(); ++p)
+		if(tried(p) && !besidesK(p))
+			counted++;
+	const bool widen = counted < widenLimit(settings, visits);
+
+	for(const size_t p : widenOrder(ranks))
+		if(!tried(p) && (widen || besidesK(p)))
+			return static_cast<int>(p);
+	return -1;
+}
+
 MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack, DecisionStats & stats)
 {
 	const auto started = std::chrono::steady_clock::now();
@@ -2362,6 +2774,7 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 		tree[0].actionsKnown = true;
 		tree[0].mover = stack->unitSide();
 		tree[0].children.assign(tree[0].actions.size(), -1);
+		tree[0].actionAvailable.assign(tree[0].actions.size(), 0);
 	}
 	auto keepTree = [&]()
 	{
@@ -2375,7 +2788,30 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 		searchTree->enemyStart = enemyStart;
 		searchTree->seen.clear();
 	};
-	stats.heroSpellActions = static_cast<int>(std::ranges::count_if(tree[0].actions, [](const MCTSAction & a) { return a.kind == MCTSAction::Kind::HERO_SPELL; }));
+	for(const auto & a : tree[0].actions)
+	{
+		switch(a.kind)
+		{
+		case MCTSAction::Kind::ATTACK:
+		case MCTSAction::Kind::CATAPULT:
+			stats.attackActions++;
+			break;
+		case MCTSAction::Kind::MOVE:
+			stats.moveActions++;
+			break;
+		case MCTSAction::Kind::HERO_SPELL:
+			stats.heroSpellActions++;
+			break;
+		case MCTSAction::Kind::CREATURE_SPELL:
+		case MCTSAction::Kind::HEAL:
+			stats.unitSpellActions++;
+			break;
+		case MCTSAction::Kind::DEFEND:
+		case MCTSAction::Kind::WAIT:
+			stats.passiveActions++;
+			break;
+		}
+	}
 
 	// rollout spells: each side's spells ranked by the quick estimate once, at the start of the decision, as if the
 	// side could cast now (the round limit is checked again in the rollout); a cast's target side is kept with it
@@ -2461,7 +2897,12 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 		return stateValue(hb.battleIsFinished(), side, own, enemy);
 	};
 
-	const double C = settings.exploration;
+	// progressive widening ranks the legal actions of every node it passes; the root's state and actions stay the same
+	const bool widening = settings.selection == Settings::Selection::PROGRESSIVE_WIDENING;
+	std::vector<MCTSActionRank> rootRanks;
+	if(widening)
+		rootRanks = rankActions(*root, tree[0].actions, cache);
+
 	std::mt19937_64 chanceRng;
 	MCTSChance chance;
 	// the model rolls damage, luck, death blow and morale as the server does
@@ -2516,33 +2957,37 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 				{
 					n.actions.push_back(a);
 					n.children.push_back(-1);
+					n.actionAvailable.push_back(0);
 					found = static_cast<int>(n.actions.size()) - 1;
 				}
 				legalIndex.push_back(found);
 			}
 
 			{
-				const Node & n = tree[node];
+				Node & n = tree[node];
 				const auto tried = std::count_if(n.children.begin(), n.children.end(), [](int c) { return c >= 0; });
 				const auto triedLegal = std::count_if(legalIndex.begin(), legalIndex.end(), [&](int i) { return n.children[i] >= 0; });
 				stats.descentSteps++;
 				if(tried > triedLegal)
 					stats.skippedSteps++; // a stored action can't be made in this state: the old descent could have made it
-				// every child that could be taken now was available once more
+				// every action that could be made now was available once more
 				for(int i : legalIndex)
+				{
+					n.actionAvailable[i]++;
 					if(n.children[i] >= 0)
 						tree[n.children[i]].available++;
+				}
 			}
 
-			// first untried legal action, in the order the state gives them
-			int untried = -1;
-			for(size_t k = 0; k < legalIndex.size() && untried < 0; ++k)
-				if(tree[node].children[legalIndex[k]] < 0)
-					untried = static_cast<int>(k);
-
-			if(untried >= 0)
+			std::vector<MCTSActionRank> innerRanks;
+			if(widening && node != 0)
+				innerRanks = rankActions(*hb, legal, cache);
+			const ChildChoice choice = chooseChild(tree, node, legalIndex, node == 0 ? rootRanks : innerRanks, active->unitSide() == side, settings);
+			if(choice.legal < 0)
+				throw std::logic_error("MCTS: no child to take");
+			if(choice.expand)
 			{
-				const MCTSAction action = legal[untried];
+				const MCTSAction action = legal[choice.legal];
 				const int depth = tree[node].depth + 1;
 				applyAction(hb, action, cache, chance);
 				Node child;
@@ -2552,35 +2997,15 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 				child.available = 1;
 				tree.push_back(child);
 				const int childIndex = static_cast<int>(tree.size()) - 1;
-				tree[node].children[legalIndex[untried]] = childIndex;
+				tree[node].children[legalIndex[choice.legal]] = childIndex;
 				node = childIndex;
 				stats.maxDepth = std::max(stats.maxDepth, depth);
 				break;
 			}
 
-			// UCB1 over the legal children, with the number of descents in which a child was available in place of the
-			// parent's visits (single-observer ISMCTS); rewards seen from the side of the unit that acts now
-			int best = -1;
-			int bestLegal = -1;
-			double bestScore = -1;
-			for(size_t k = 0; k < legalIndex.size(); ++k)
-			{
-				const int childIndex = tree[node].children[legalIndex[k]];
-				const Node & c = tree[childIndex];
-				double mean = c.total / std::max(1, c.visits);
-				if(active->unitSide() != side)
-					mean = 1.0 - mean;
-				const double score = mean + C * std::sqrt(std::log(std::max(1, c.available)) / std::max(1, c.visits));
-				if(score > bestScore)
-				{
-					bestScore = score;
-					best = childIndex;
-					bestLegal = static_cast<int>(k);
-				}
-			}
 			// the action as this state gives it, so details such as the attack distance fit the state
-			applyAction(hb, legal[bestLegal], cache, chance);
-			node = best;
+			applyAction(hb, legal[choice.legal], cache, chance);
+			node = tree[node].children[legalIndex[choice.legal]];
 		}
 
 		// rollout: both sides play on with the rollout policy for the rest of this round and rolloutRounds full rounds
@@ -2625,6 +3050,7 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 		{
 			tree[n].visits++;
 			tree[n].total += reward;
+			tree[n].total2 += reward * reward;
 		}
 
 		stats.iterations++;
@@ -2651,6 +3077,41 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 	stats.chosen = tree[0].actions[bestIndex].toString();
 	stats.chosenVisits = std::max(0, bestVisits);
 	stats.chosenMean = chosenNode < 0 ? 0 : tree[chosenNode].total / std::max(1, tree[chosenNode].visits);
+	stats.chosenTotal2 = chosenNode < 0 ? 0 : tree[chosenNode].total2;
+	if(!settings.statsFile.empty() && widening)
+	{
+		const auto order = widenOrder(rootRanks);
+		const auto position = std::ranges::find(order, static_cast<size_t>(bestIndex));
+		if(position == order.end())
+			throw std::logic_error("MCTS: the chosen root action is not in widenOrder");
+		stats.chosenRank = static_cast<int>(position - order.begin());
+	}
+	else if(!settings.statsFile.empty())
+		stats.chosenRank = rankActions(*root, tree[0].actions, cache).at(bestIndex).rank;
+	stats.rootVisits.reserve(tree[0].children.size());
+	for(const int child : tree[0].children)
+		stats.rootVisits.push_back(child < 0 ? 0 : tree[child].visits);
+	stats.ties = static_cast<int>(std::ranges::count(stats.rootVisits, bestVisits));
+	for(int node = 0;;)
+	{
+		int next = -1;
+		for(size_t i = 0; i < tree[node].children.size(); ++i)
+		{
+			const int child = tree[node].children[i];
+			if(child >= 0 && (next < 0 || tree[child].visits > tree[next].visits))
+				next = child;
+		}
+		if(next < 0)
+			break;
+		stats.principalLine.push_back(tree[next].action);
+		node = next;
+	}
+	if(widening)
+	{
+		stats.widenK = widenLimit(settings, tree[0].visits);
+		stats.widenTried = static_cast<int>(std::ranges::count_if(tree[0].children, [](int child) { return child >= 0; }));
+		stats.widenKept = static_cast<int>(std::ranges::count_if(rootRanks, [](const MCTSActionRank & r) { return r.alwaysKeep; }));
+	}
 
 	// prediction of the model for the chosen action, compared with the server by the duel harness
 	// (with random damage this is one draw; the duel harness can ask for many draws to compare distributions)
@@ -2698,7 +3159,24 @@ void CMCTSBattleAI::writeStats(const BattleID & battleID, const CStack * stack, 
 		<< " timeout=" << (s.timedOut ? 1 : 0)
 		<< " expanded=" << s.expanded
 		<< " branching=" << (s.expanded ? static_cast<double>(s.expandedActions) / s.expanded : 0.0)
-		<< " herospells=" << s.heroSpellActions << "\n";
+		<< " herospells=" << s.heroSpellActions;
+	// enough digits for the variance sumsq / visits - mean^2 of a child whose rewards differ little
+	const auto precision = out.precision(12);
+	out << " sumsq=" << s.chosenTotal2;
+	out.precision(precision);
+	out << " rank=" << s.chosenRank
+		<< " attacks=" << s.attackActions
+		<< " moves=" << s.moveActions
+		<< " unitspells=" << s.unitSpellActions
+		<< " passive=" << s.passiveActions;
+	if(settings.selection == Settings::Selection::PROGRESSIVE_WIDENING)
+	{
+		out << " pwk=" << s.widenK
+			<< " pwtried=" << s.widenTried
+			<< " pwkeep=" << s.widenKept
+			<< " ties=" << s.ties;
+	}
+	out << "\n";
 }
 
 void CMCTSBattleAI::activeStack(const BattleID & battleID, const CStack * stack)

@@ -263,6 +263,7 @@ if(ENABLE_MCTS_AI)
 		mctsBattleAI/MCTSTreeReuseTest.cpp
 		mctsBattleAI/MCTSActionsTest.cpp
 		mctsBattleAI/MCTSBonusListLifetimeTest.cpp
+		mctsBattleAI/MCTSRankActionsTest.cpp
 	)
 endif()
 
