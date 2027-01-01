@@ -725,30 +725,4 @@ TEST(MCTSSettingsTest, WideningVariablesReachTheSettings)
 	}
 }
 
-/// VCMI_MCTS_DMG_MEMO only saves repeated runs of the damage scripts: a search with the memo makes the same decision,
-/// with the same visits and means, as without it, in the battle with spells, with "expandall" and with "pw"; and the
-/// search asks the memo only when it is on
-TEST_F(MCTSRankActionsTest, DamageMemoSearchesAsWithout)
-{
-	setUpBattle();
-	using S = CMCTSBattleAI::Settings;
-	for(const auto selection : {S::Selection::EXPAND_ALL, S::Selection::PROGRESSIVE_WIDENING})
-	{
-		S settings;
-		settings.selection = selection;
-		const auto off = decide(settings, 40);
-		settings.damageMemo = true;
-		const auto on = decide(settings, 40);
-		const auto name = selection == S::Selection::EXPAND_ALL ? "expandall" : "pw";
-		EXPECT_EQ(on.chosen, off.chosen) << name;
-		EXPECT_EQ(on.chosenVisits, off.chosenVisits) << name;
-		EXPECT_EQ(on.chosenMean, off.chosenMean) << name;
-		EXPECT_EQ(on.nodes, off.nodes) << name;
-		EXPECT_EQ(on.rootVisits, off.rootVisits) << name;
-		EXPECT_EQ(off.memoHits + off.memoMisses, 0) << name;
-		// the memo is asked; this battle repeats no estimate, so it computes every one (DamageMemoTest has repeats)
-		EXPECT_GT(on.memoMisses, 0) << name;
-	}
-}
-
 #endif

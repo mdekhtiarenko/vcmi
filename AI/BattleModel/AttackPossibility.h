@@ -26,8 +26,9 @@ struct DamageMemoCounts
 
 /// Damage estimates made against one battle state that does not change while the memo lives, so that an estimate
 /// asked for again returns the stored result instead of running the damage scripts again.
-/// The memo must not outlive that state: the key holds the units' ids, and their count, health, bonus version and
-/// position only as a guard.
+/// The memo must not outlive that state. The key holds the units' ids with their count, health, bonus version and
+/// position, but it does not see every change of the state (retaliations or shots left, destroyed walls, bonuses of
+/// the whole battle), so those fields are no guard: use one memo for one PotentialTargets construction only.
 class DamageMemo
 {
 public:

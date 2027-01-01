@@ -1061,7 +1061,10 @@ CMCTSBattleAI::Settings CMCTSBattleAI::Settings::fromEnvironment()
 		else
 			throw std::runtime_error("VCMI_MCTS_PW_KEEP: unknown value '" + keep + "' (0, root or 1)");
 	}
-	s.damageMemo = envOr("VCMI_MCTS_DMG_MEMO", "0") != "0";
+	const std::string damageMemo = envOr("VCMI_MCTS_DMG_MEMO", "0");
+	if(damageMemo != "0" && damageMemo != "1")
+		throw std::runtime_error("VCMI_MCTS_DMG_MEMO: unknown value '" + damageMemo + "' (0 or 1)");
+	s.damageMemo = damageMemo == "1";
 	return s;
 }
 

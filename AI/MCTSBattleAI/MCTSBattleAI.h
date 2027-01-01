@@ -56,8 +56,9 @@
  *   VCMI_MCTS_PW_ALPHA  "pw": ALPHA of k(n), from 0 to 1 (default 0.5; 0: a fixed k = ceil(C))
  *   VCMI_MCTS_PW_KEEP  "pw": where the always-keep actions of rankActions are open besides the k(n) others: "1"
  *                     (default) at every node, "root" at the root only, "0" nowhere; where not, they count in k(n)
- *   VCMI_MCTS_DMG_MEMO  1: listing a unit's attacks computes each distinct damage estimate once and reuses it, with
- *                     the same results; 0 (default): every estimate is computed
+ *   VCMI_MCTS_DMG_MEMO  "1": listing a unit's attacks computes each distinct damage estimate once and reuses it, with
+ *                     the same estimates, so the same decisions while the iteration budget ends the search (with the
+ *                     time cap, a faster search may run more iterations); "0" (default): every estimate is computed
  *
  * License: GNU General Public License v2.0 or later
  */
