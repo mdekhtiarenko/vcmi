@@ -24,6 +24,7 @@
 #include "lib/CStack.h"
 #include "lib/bonuses/Bonus.h"
 #include "lib/bonuses/BonusParameters.h"
+#include "lib/constants/EntityIdentifiers.h"
 #include "server/CGameHandler.h"
 
 namespace test
@@ -94,6 +95,42 @@ TEST_F(ModelBonusListLifetimeTest, EventReactionsOfAModelUnitWithATemporaryBonus
 	pending.clear();
 	hb->collectEventTriggers(pending, BattleEventType::BEFORE_ATTACK, modelUnit, nullptr);
 	EXPECT_TRUE(pending.empty());
+}
+
+TEST_F(ModelBonusListLifetimeTest, ScriptedEventTriggersOfAModelUnitAreWalked)
+{
+	ASSERT_NO_FATAL_FAILURE(setUpBattle());
+	const auto hb = mcts->modelBattle(BattleID(0));
+	const uint32_t id = ourUnit->unitId();
+
+	// a script trigger without a script: the loop over the unit's BATTLE_EVENT_TRIGGER bonuses reads it and skips it.
+	// (the test setup loads no battle scripts, so a real script id would be skipped the same way)
+	auto trigger = std::make_shared<Bonus>(BonusDuration::PERMANENT, BonusType::BATTLE_EVENT_TRIGGER, BonusSource::OTHER, 1, BonusSourceID());
+	trigger->subtype = BonusCustomSubtype(ScriptID::NONE.getNum());
+	hb->addUnitBonus(id, {*trigger});
+	ASSERT_TRUE(hb->battleGetUnitByID(id)->hasBonusOfType(BonusType::BATTLE_EVENT_TRIGGER));
+
+	std::vector<HypotheticBattle::EventTrigger> pending;
+	hb->collectEventTriggers(pending, BattleEventType::AFTER_ATTACKED, hb->battleGetUnitByID(id), hb->battleGetUnitByID(enemyUnit->unitId()));
+
+	EXPECT_TRUE(pending.empty());
+}
+
+TEST_F(ModelBonusListLifetimeTest, BindingIsBrokenWhenTheBinderIsNotAdjacent)
+{
+	ASSERT_NO_FATAL_FAILURE(setUpBattle());
+	const auto hb = mcts->modelBattle(BattleID(0));
+	const uint32_t id = ourUnit->unitId();
+
+	// the units stand far apart, so the binder is not adjacent: removeBrokenBindings walks the unit's binding bonuses
+	auto binding = std::make_shared<Bonus>(BonusDuration::PERMANENT, BonusType::BIND_EFFECT, BonusSource::OTHER, 1, BonusSourceID());
+	binding->parameters = std::make_shared<BonusParameters>(static_cast<int32_t>(enemyUnit->unitId()));
+	hb->addUnitBonus(id, {*binding});
+	ASSERT_TRUE(hb->battleGetUnitByID(id)->hasBonusOfType(BonusType::BIND_EFFECT));
+
+	hb->removeBrokenBindings();
+
+	EXPECT_FALSE(hb->battleGetUnitByID(id)->hasBonusOfType(BonusType::BIND_EFFECT));
 }
 
 }
