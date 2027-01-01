@@ -350,9 +350,9 @@ TEST_F(MCTSRankActionsTest, ExpandAllTriesEveryRootActionOnceInListOrder)
 	EXPECT_EQ(decision.chosen, actions.front().toString());
 }
 
-/// An always-keep action listed behind its rank: "pw" tries it within rank + 1 iterations, because the always-keep
-/// actions come first in widenOrder, by rank, and are open besides k(n); "expandall" with as many iterations tries only
-/// the actions listed before it
+/// An always-keep action listed behind its rank: "pw" tries it within rank + 1 iterations, because the actions before
+/// it in widenOrder are exactly those ranked before it, and an always-keep action is open besides k(n); "expandall" with
+/// as many iterations tries only the actions listed before it
 TEST_F(MCTSRankActionsTest, WideningTriesAKeptActionThatExpandAllDoesNotReach)
 {
 	setUpBattle();

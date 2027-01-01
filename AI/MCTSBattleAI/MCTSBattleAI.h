@@ -343,8 +343,8 @@ public:
 	/// Tier, prior and always-keep flag of every action of `legal`, the actions of one unit whose turn it is in `state`.
 	/// The prior is a softmax of the quick estimates within groups of actions of one kind, each group with a fixed share
 	static std::vector<MCTSActionRank> rankActions(const HypotheticBattle & state, const std::vector<MCTSAction> & legal, const DamageCache & cache);
-	/// Positions in `ranks` in the order progressive widening adds children: the always-keep actions by rank, the other
-	/// BEST and BASE actions by rank, then the ATTACK, SPELL and MOVE tiers in turns, each tier by rank
+	/// Positions in `ranks` in the order progressive widening adds children: the BEST and BASE tiers by rank (the best
+	/// attacks first, the always-keep actions among BASE), then the ATTACK, SPELL and MOVE tiers in turns, each by rank
 	static std::vector<size_t> widenOrder(const std::vector<MCTSActionRank> & ranks);
 	/// The spells a master genie may cast at `subject`, in the order of scripts/battleAction/randomSpell.lua
 	static std::vector<const CSpell *> genieSpells(const CBattleInfoCallback & battle, const battle::Unit * caster, const battle::Unit * subject);
