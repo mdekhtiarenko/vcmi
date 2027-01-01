@@ -685,7 +685,7 @@ bool strike(HypotheticBattle & hb, uint32_t attackerId, uint32_t defenderId, Bat
 std::vector<Bonus> bonusesUntilAfterAttackSequence(const battle::Unit & unit)
 {
 	std::vector<Bonus> result;
-	// the list of a model unit is built per call: keep it alive for the whole loop (a range-for over *list would free it first)
+	// the list is built per call and its temporary pointer dies before the loop: keep the pointer in a local
 	const auto bonuses = unit.getAllBonuses(Bonus::untilAfterAttackSequence);
 	for(const auto & bonus : *bonuses)
 		result.push_back(*bonus);
@@ -1452,6 +1452,7 @@ SpellID rollWeightedSpell(const battle::Unit & unit, std::mt19937_64 & rng)
 {
 	std::vector<SpellID> spells;
 	std::vector<int> weights;
+	// keep the list pointer alive for the loop (see bonusesUntilAfterAttackSequence)
 	const auto casterBonuses = unit.getBonusesOfType(BonusType::SPELLCASTER);
 	for(const auto & b : *casterBonuses)
 	{
@@ -1683,6 +1684,7 @@ std::vector<MCTSAction> CMCTSBattleAI::generateCreatureSpellActions(std::shared_
 	// UnitSpellAction: every SPELLCASTER spell without a weight; of the weighted ones (a faerie dragon) only the one the
 	// battle window rolls for the turn
 	std::vector<SpellID> spellIds;
+	// keep the list pointer alive for the loop (see bonusesUntilAfterAttackSequence)
 	const auto casterBonuses = caster->getBonusesOfType(BonusType::SPELLCASTER);
 	for(const auto & b : *casterBonuses)
 		if(!b->parameters && b->subtype.as<SpellID>().hasValue() && !vstd::contains(spellIds, b->subtype.as<SpellID>()))
@@ -1770,6 +1772,7 @@ std::vector<const CSpell *> CMCTSBattleAI::genieSpells(const CBattleInfoCallback
 	};
 
 	std::set<SpellID> active;
+	// keep the list pointer alive for the loop (see bonusesUntilAfterAttackSequence)
 	const auto spellEffects = subject->getBonuses(Selector::sourceTypeSel(BonusSource::SPELL_EFFECT));
 	for(const auto & b : *spellEffects)
 		active.insert(b->sid.as<SpellWithMasteryID>().getSpellID());
