@@ -482,6 +482,100 @@ TEST(MCTSWidenOrderTest, BestAttacksFirstThenKeptThenTheOtherTiersTakeTurns)
 	EXPECT_EQ(CMCTSBattleAI::widenOrder(ranks), expected);
 }
 
+namespace
+{
+/// Six legal actions in widenOrder: two best attacks, defend and wait (always kept), another attack, a move
+std::vector<MCTSActionRank> widenStepRanks()
+{
+	auto make = [](MCTSTier tier, bool keep, int rank)
+	{
+		MCTSActionRank r;
+		r.tier = tier;
+		r.alwaysKeep = keep;
+		r.rank = rank;
+		return r;
+	};
+	return {
+		make(MCTSTier::BEST, false, 0),
+		make(MCTSTier::BEST, false, 1),
+		make(MCTSTier::BASE, true, 2),
+		make(MCTSTier::BASE, true, 3),
+		make(MCTSTier::ATTACK, false, 4),
+		make(MCTSTier::MOVE, false, 5),
+	};
+}
+
+CMCTSBattleAI::Settings widenStepSettings(CMCTSBattleAI::Settings::WidenKeep keep)
+{
+	CMCTSBattleAI::Settings s;
+	s.selection = CMCTSBattleAI::Settings::Selection::PROGRESSIVE_WIDENING;
+	s.widenC = 1;
+	s.widenAlpha = 0.5;
+	s.widenKeep = keep;
+	return s;
+}
+}
+
+/// widenStep at a node with every action legal, k(n) = ceil(sqrt(n + 1)): the always-keep actions open besides the
+/// k(n) others where VCMI_MCTS_PW_KEEP allows it (1: every node, root: the root only, 0: nowhere) and count in k
+/// elsewhere; others open in widenOrder while fewer than k(n) of them have a child; then UCB1 (-1)
+TEST(MCTSWidenStepTest, KeptActionsAndKOfNOthersOpenInWidenOrder)
+{
+	using WidenKeep = CMCTSBattleAI::Settings::WidenKeep;
+	struct Case
+	{
+		std::string name;
+		WidenKeep keep;
+		bool atRoot;
+		int visits;
+		std::set<int> tried;
+		int expected;
+	};
+	const std::vector<Case> cases{
+		{"new node: the best attack", WidenKeep::EVERY_NODE, false, 0, {}, 0},
+		{"k(0) = 1 is taken: defend besides k", WidenKeep::EVERY_NODE, false, 0, {0}, 2},
+		{"KEEP 1 below the root, k(1) = 2 taken: defend besides k", WidenKeep::EVERY_NODE, false, 1, {0, 1}, 2},
+		{"KEEP root below the root: defend counts in k", WidenKeep::ROOT, false, 1, {0, 1}, -1},
+		{"KEEP root at the root: defend besides k", WidenKeep::ROOT, true, 1, {0, 1}, 2},
+		{"KEEP 0 below the root: defend counts in k", WidenKeep::NONE, false, 1, {0, 1}, -1},
+		{"KEEP 0 at the root: defend counts in k", WidenKeep::NONE, true, 1, {0, 1}, -1},
+		{"KEEP 0, k(4) = 3: defend is next in widenOrder", WidenKeep::NONE, false, 4, {0, 1}, 2},
+		{"KEEP root below the root, k(4) = 3 taken with defend", WidenKeep::ROOT, false, 4, {0, 1, 2}, -1},
+		{"KEEP 1, k(3) = 2 taken by the others, kept ones tried", WidenKeep::EVERY_NODE, false, 3, {0, 1, 2, 3}, -1},
+		{"KEEP 1, k(4) = 3: the next other in widenOrder", WidenKeep::EVERY_NODE, false, 4, {0, 1, 2, 3}, 4},
+		{"k(100) = 11 above the list: the last untried", WidenKeep::EVERY_NODE, false, 100, {0, 1, 2, 3, 4}, 5},
+		{"k(100) = 11 above the list, every action tried", WidenKeep::EVERY_NODE, false, 100, {0, 1, 2, 3, 4, 5}, -1},
+	};
+	const auto ranks = widenStepRanks();
+	const std::vector<int> legalIndex{0, 1, 2, 3, 4, 5};
+	for(const auto & c : cases)
+	{
+		std::vector<int> children(ranks.size(), -1);
+		for(const int p : c.tried)
+			children.at(p) = 1 + p;
+		EXPECT_EQ(CMCTSBattleAI::widenStep(children, legalIndex, ranks, c.visits, c.atRoot, widenStepSettings(c.keep)), c.expected) << c.name;
+	}
+}
+
+/// widenStep: a child whose action is not legal in this descent's state takes no place in k(n)
+TEST(MCTSWidenStepTest, AChildNotLegalNowTakesNoPlaceInK)
+{
+	using WidenKeep = CMCTSBattleAI::Settings::WidenKeep;
+	const auto ranks = widenStepRanks();
+	// the node's action 0 has a child but is not legal now; its legal actions are 1-6, the first of them tried
+	const std::vector<int> children{1, 2, -1, -1, -1, -1, -1};
+	const std::vector<int> legalIndex{1, 2, 3, 4, 5, 6};
+	const auto settings = widenStepSettings(WidenKeep::NONE);
+	// k(1) = 2 with one legal child: the second best attack opens
+	EXPECT_EQ(CMCTSBattleAI::widenStep(children, legalIndex, ranks, 1, false, settings), 1);
+	// the same node with action 0 legal again and first in widenOrder: two children fill k(1)
+	auto withStale = ranks;
+	withStale.insert(withStale.begin(), ranks.front());
+	for(size_t p = 1; p < withStale.size(); ++p)
+		withStale[p].rank++;
+	EXPECT_EQ(CMCTSBattleAI::widenStep(children, {0, 1, 2, 3, 4, 5, 6}, withStale, 1, false, settings), -1);
+}
+
 /// With every enemy in reach "pw" still tries a move at a small budget, because the other hexes of the attacks and the
 /// moves take turns in widenOrder after the best attacks
 TEST_F(MCTSRankActionsTest, WideningTriesAMoveWhenEveryEnemyIsInReach)

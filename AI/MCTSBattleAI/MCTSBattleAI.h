@@ -342,6 +342,10 @@ public:
 	/// Positions in `ranks` in the order progressive widening adds children: the BEST and BASE tiers by rank (the best
 	/// attacks first, the always-keep actions among BASE), then the ATTACK, SPELL and MOVE tiers in turns, each by rank
 	static std::vector<size_t> widenOrder(const std::vector<MCTSActionRank> & ranks);
+	/// Progressive widening at a node visited `visits` times, with `children` its child per action (-1: none), legalIndex
+	/// its actions legal in the descent's state and `ranks` their ranks: the position in legalIndex of the action to add a
+	/// child for, -1 when UCB1 picks among the children; `atRoot` matters under WidenKeep::ROOT
+	static int widenStep(const std::vector<int> & children, const std::vector<int> & legalIndex, const std::vector<MCTSActionRank> & ranks, int visits, bool atRoot, const Settings & settings);
 	/// The spells a master genie may cast at `subject`, in the order of scripts/battleAction/randomSpell.lua
 	static std::vector<const CSpell *> genieSpells(const CBattleInfoCallback & battle, const battle::Unit * caster, const battle::Unit * subject);
 	/// Applies an action of the active unit and passes the turn to the next unit (starting a new round if needed).

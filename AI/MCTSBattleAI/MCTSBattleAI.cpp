@@ -452,28 +452,9 @@ ChildChoice chooseChild(const std::vector<Node> & tree, int node, const std::vec
 		return {bestByUcb1(tree, node, legalIndex, ourTurn, settings.exploration, false), false};
 	case CMCTSBattleAI::Settings::Selection::PROGRESSIVE_WIDENING:
 	{
-		using WidenKeep = CMCTSBattleAI::Settings::WidenKeep;
-		const Node & n = tree[node];
-		if(ranks.size() != legalIndex.size())
-			throw std::logic_error("progressive widening needs the rank of every legal action");
-		auto tried = [&](size_t p) { return n.children[legalIndex.at(p)] >= 0; };
-
-		// where widenKeep allows it, the always-keep actions (defend, wait, the unit's own spells, heals and catapult
-		// shots) are open besides the k(n) others and take no place in k; with keepHere each gets its child before
-		// UCB1 starts at the node
-		const bool keepHere = settings.widenKeep == WidenKeep::EVERY_NODE || (settings.widenKeep == WidenKeep::ROOT && node == 0);
-		auto besidesK = [&](size_t p) { return keepHere && ranks[p].alwaysKeep; };
-
-		// the tree is open-loop: a child whose action can't be made in this state takes no place in k
-		int counted = 0;
-		for(size_t p = 0; p < legalIndex.size(); ++p)
-			if(tried(p) && !besidesK(p))
-				counted++;
-		const bool widen = counted < widenLimit(settings, n.visits);
-
-		for(const size_t p : CMCTSBattleAI::widenOrder(ranks))
-			if(!tried(p) && (widen || besidesK(p)))
-				return {static_cast<int>(p), true};
+		const int expand = CMCTSBattleAI::widenStep(tree[node].children, legalIndex, ranks, tree[node].visits, node == 0, settings);
+		if(expand >= 0)
+			return {expand, true};
 		return {bestByUcb1(tree, node, legalIndex, ourTurn, settings.exploration, true), false};
 	}
 	}
@@ -2703,6 +2684,31 @@ std::vector<size_t> CMCTSBattleAI::widenOrder(const std::vector<MCTSActionRank> 
 	}
 	std::ranges::sort(byRank, [&key](size_t x, size_t y) { return key[x] < key[y]; });
 	return byRank;
+}
+
+int CMCTSBattleAI::widenStep(const std::vector<int> & children, const std::vector<int> & legalIndex, const std::vector<MCTSActionRank> & ranks, int visits, bool atRoot, const Settings & settings)
+{
+	if(ranks.size() != legalIndex.size())
+		throw std::logic_error("progressive widening needs the rank of every legal action");
+	auto tried = [&](size_t p) { return children.at(legalIndex.at(p)) >= 0; };
+
+	// where widenKeep allows it, the always-keep actions (defend, wait, the unit's own spells, heals and catapult shots)
+	// are open besides the k(n) others and take no place in k; with keepHere each gets its child before UCB1 starts at
+	// the node
+	const bool keepHere = settings.widenKeep == Settings::WidenKeep::EVERY_NODE || (settings.widenKeep == Settings::WidenKeep::ROOT && atRoot);
+	auto besidesK = [&](size_t p) { return keepHere && ranks[p].alwaysKeep; };
+
+	// the tree is open-loop: a child whose action can't be made in this state takes no place in k
+	int counted = 0;
+	for(size_t p = 0; p < legalIndex.size(); ++p)
+		if(tried(p) && !besidesK(p))
+			counted++;
+	const bool widen = counted < widenLimit(settings, visits);
+
+	for(const size_t p : widenOrder(ranks))
+		if(!tried(p) && (widen || besidesK(p)))
+			return static_cast<int>(p);
+	return -1;
 }
 
 MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack, DecisionStats & stats)
