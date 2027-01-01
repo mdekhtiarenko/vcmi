@@ -4,8 +4,8 @@
  * MCTSBattleAI::rankActions, the tier order and prior that the search's selection strategies widen over, the
  * "expandall" selection: every root action is tried once, in list order, before any is tried again, and the "pw"
  * selection: a node gets k(n) children in widenOrder besides the always-keep actions (defend, wait, the unit's own
- * spells), which take no place in k. Also the settings the "pw" variables give, and that a stats file changes no
- * decision.
+ * spells), which take no place in k. Also the settings the "pw" variables give, that a stats file changes no
+ * decision, and the hero's own node of NO_CAST and the casts (VCMI_MCTS_HERO_LEVEL).
  *
  * License: GNU General Public License v2.0 or later
  */
@@ -29,6 +29,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <numeric>
 #include <sstream>
 
 namespace
@@ -671,11 +672,457 @@ TEST_F(MCTSRankActionsTest, StatsFileChangesNoDecision)
 	std::filesystem::remove(path);
 }
 
+namespace
+{
+std::vector<std::string> names(const std::vector<MCTSAction> & actions)
+{
+	std::vector<std::string> result;
+	for(const auto & a : actions)
+		result.push_back(a.toString());
+	return result;
+}
+}
+
+/// With the hero level, a unit whose hero can cast gets the hero's node: NO_CAST of the unit, then the casts the flat
+/// list has, in the same order, and no action of the unit. NO_CAST is kept and first in widenOrder, the casts are not kept
+TEST_F(MCTSRankActionsTest, HeroLevelListsNoCastAndTheCasts)
+{
+	setUpBattle();
+	startAI(CMCTSBattleAI::Settings());
+	const auto flat = ai->treeActions(BattleID(0), griffin);
+	std::vector<MCTSAction> flatCasts;
+	std::ranges::copy_if(flat, std::back_inserter(flatCasts), [](const MCTSAction & a) { return a.kind == MCTSAction::Kind::HERO_SPELL; });
+	ASSERT_FALSE(flatCasts.empty());
+	ASSERT_GT(flat.size(), flatCasts.size());
+	EXPECT_TRUE(std::ranges::none_of(flat, [](const MCTSAction & a) { return a.kind == MCTSAction::Kind::NO_CAST; }));
+
+	CMCTSBattleAI::Settings level;
+	level.heroLevel = true;
+	startAI(level);
+	const auto hero = ai->treeActions(BattleID(0), griffin);
+	ASSERT_EQ(hero.size(), flatCasts.size() + 1);
+	EXPECT_EQ(hero.front().kind, MCTSAction::Kind::NO_CAST);
+	EXPECT_EQ(hero.front().unitId, griffin->unitId());
+	EXPECT_EQ(names(std::vector<MCTSAction>(hero.begin() + 1, hero.end())), names(flatCasts));
+	std::set<SpellID> spells;
+	for(size_t i = 1; i < hero.size(); ++i)
+		spells.insert(hero[i].spell);
+	EXPECT_TRUE(spells.contains(forceField));
+	EXPECT_TRUE(spells.contains(spellByName("slow")));
+
+	const auto ranks = rank(hero);
+	ASSERT_EQ(ranks.size(), hero.size());
+	EXPECT_TRUE(ranks.front().alwaysKeep);
+	EXPECT_EQ(ranks.front().rank, 0);
+	EXPECT_EQ(CMCTSBattleAI::widenOrder(ranks).front(), 0);
+	for(size_t i = 1; i < ranks.size(); ++i)
+		EXPECT_FALSE(ranks[i].alwaysKeep) << hero[i].toString();
+}
+
+/// After the hero's choice the unit's node lists the unit's actions alone: those of the list without hero casts
+TEST_F(MCTSRankActionsTest, HeroLevelUnitNodeHasTheUnitsActionsWithoutCasts)
+{
+	setUpBattle();
+	startAI(noSpells());
+	const auto withoutCasts = ai->treeActions(BattleID(0), griffin);
+
+	CMCTSBattleAI::Settings level;
+	level.heroLevel = true;
+	startAI(level);
+	const auto unit = ai->treeActions(BattleID(0), griffin, true);
+	EXPECT_EQ(names(unit), names(withoutCasts));
+	for(const auto & a : unit)
+	{
+		EXPECT_NE(a.kind, MCTSAction::Kind::HERO_SPELL) << a.toString();
+		EXPECT_NE(a.kind, MCTSAction::Kind::NO_CAST) << a.toString();
+	}
+	EXPECT_TRUE(std::ranges::any_of(unit, [](const MCTSAction & a) { return a.kind == MCTSAction::Kind::ATTACK; }));
+}
+
+/// A hero with no spell to cast gets no node of its own: the list and the decision are those of the level off
+TEST_F(MCTSRankActionsTest, HeroLevelWithoutCastsChangesNothing)
+{
+	setUpAllInReach();
+	startAI(CMCTSBattleAI::Settings());
+	const auto off = ai->treeActions(BattleID(0), griffin);
+	CMCTSBattleAI::Settings level;
+	level.heroLevel = true;
+	startAI(level);
+	EXPECT_EQ(names(ai->treeActions(BattleID(0), griffin)), names(off));
+
+	for(const auto selection : {CMCTSBattleAI::Settings::Selection::EXPAND_ALL, CMCTSBattleAI::Settings::Selection::PROGRESSIVE_WIDENING})
+	{
+		CMCTSBattleAI::Settings settings;
+		settings.selection = selection;
+		const auto without = decide(settings, 30);
+		settings.heroLevel = true;
+		const auto with = decide(settings, 30);
+		EXPECT_FALSE(with.heroNode);
+		EXPECT_FALSE(with.chosenUnderNoCast);
+		EXPECT_EQ(with.unitActions, without.actions);
+		EXPECT_EQ(with.chosen, without.chosen);
+		EXPECT_EQ(with.rootVisits, without.rootVisits);
+		EXPECT_DOUBLE_EQ(with.chosenMean, without.chosenMean);
+		EXPECT_EQ(with.nodes, without.nodes);
+	}
+}
+
+/// With NO_CAST the most visited root action, the decision is the unit's most visited action under it. With k(n) = 1
+/// and nothing kept besides k, every descent takes NO_CAST, then the unit's first action in widenOrder; with one
+/// iteration there is no child under NO_CAST, and the decision is that first action
+TEST_F(MCTSRankActionsTest, HeroLevelSendsTheUnitsActionWhenNoCastWins)
+{
+	setUpBattle();
+	CMCTSBattleAI::Settings level;
+	level.heroLevel = true;
+	startAI(level);
+	const auto unit = ai->treeActions(BattleID(0), griffin, true);
+	const auto first = unit.at(CMCTSBattleAI::widenOrder(rank(unit)).front());
+	ASSERT_EQ(first.kind, MCTSAction::Kind::ATTACK) << first.toString();
+
+	level.selection = CMCTSBattleAI::Settings::Selection::PROGRESSIVE_WIDENING;
+	level.widenKeep = CMCTSBattleAI::Settings::WidenKeep::NONE;
+	level.widenAlpha = 0;
+	level.widenC = 1;
+	const int iterations = 20;
+	const auto decision = decide(level, iterations);
+	ASSERT_FALSE(decision.timedOut);
+	EXPECT_TRUE(decision.heroNode);
+	EXPECT_EQ(decision.unitActions, static_cast<int>(unit.size()));
+	ASSERT_GT(decision.rootVisits.size(), 1);
+	EXPECT_EQ(decision.rootVisits.front(), iterations);
+	EXPECT_EQ(std::accumulate(decision.rootVisits.begin(), decision.rootVisits.end(), 0), iterations);
+	EXPECT_TRUE(decision.chosenUnderNoCast);
+	EXPECT_EQ(decision.chosen, first.toString());
+	// the first descent ends at the NO_CAST child, every other goes on to the unit's action
+	EXPECT_EQ(decision.chosenVisits, iterations - 1);
+	ASSERT_GE(decision.principalLine.size(), 2);
+	EXPECT_EQ(decision.principalLine[0].kind, MCTSAction::Kind::NO_CAST);
+	EXPECT_EQ(decision.principalLine[1].toString(), first.toString());
+
+	const auto once = decide(level, 1);
+	EXPECT_TRUE(once.chosenUnderNoCast);
+	EXPECT_EQ(once.chosen, first.toString());
+	EXPECT_EQ(once.chosenVisits, 0);
+}
+
+/// The decision is never NO_CAST: the most visited root cast when it beats NO_CAST by the margin, else the unit's
+/// action under NO_CAST. In this battle 10 and 200 iterations end with a cast the most visited and below the margin,
+/// and 40 and 80 with NO_CAST the most visited (in a tie with a cast, which NO_CAST, listed first, wins); the branch
+/// that sends a cast is in HeroLevelSendsAClearlyBetterCast
+TEST_F(MCTSRankActionsTest, HeroLevelDecisionIsACastOrTheUnitsAction)
+{
+	setUpBattle();
+	CMCTSBattleAI::Settings level;
+	level.heroLevel = true;
+	startAI(level);
+	const auto hero = ai->treeActions(BattleID(0), griffin);
+	const auto unit = names(ai->treeActions(BattleID(0), griffin, true));
+
+	level.selection = CMCTSBattleAI::Settings::Selection::PROGRESSIVE_WIDENING;
+	std::set<bool> belowMargin;
+	for(const int iterations : {10, 40, 80, 200})
+	{
+		const auto decision = decide(level, iterations);
+		ASSERT_FALSE(decision.timedOut);
+		ASSERT_EQ(decision.rootVisits.size(), hero.size());
+		const auto best = std::ranges::max_element(decision.rootVisits) - decision.rootVisits.begin();
+		EXPECT_NE(decision.chosen, hero.front().toString());
+		EXPECT_EQ(decision.castBelowMargin, best != 0 && decision.chosenUnderNoCast) << iterations;
+		belowMargin.insert(decision.castBelowMargin);
+		if(decision.chosenUnderNoCast)
+			EXPECT_NE(std::ranges::find(unit, decision.chosen), unit.end()) << decision.chosen;
+		else
+			EXPECT_EQ(decision.chosen, hero.at(best).toString());
+	}
+	// both ways to NO_CAST were taken: NO_CAST the most visited, and a cast below the margin
+	EXPECT_EQ(belowMargin.size(), 2);
+}
+
+/// Force Field changes nothing here that the reward sees, so every cast's mean is about NO_CAST's, and the casts
+/// together get more visits than NO_CAST alone: before the margin and the hero's own C, the decision was a Force Field
+/// at 40, 80 and 200 iterations (on hexes 19, 21 and 26). Now it is the griffins' action under NO_CAST
+TEST_F(MCTSRankActionsTest, HeroLevelSendsNoCastOfNoUse)
+{
+	setUpBattle();
+	CMCTSBattleAI::Settings level;
+	level.heroLevel = true;
+	startAI(level);
+	const auto unit = names(ai->treeActions(BattleID(0), griffin, true));
+
+	level.selection = CMCTSBattleAI::Settings::Selection::PROGRESSIVE_WIDENING;
+	for(const int iterations : {40, 80, 200})
+	{
+		const auto decision = decide(level, iterations);
+		ASSERT_FALSE(decision.timedOut);
+		EXPECT_TRUE(decision.heroNode);
+		EXPECT_TRUE(decision.chosenUnderNoCast) << iterations << ": " << decision.chosen;
+		EXPECT_EQ(decision.chosen.find("hero spell"), std::string::npos) << iterations << ": " << decision.chosen;
+		EXPECT_NE(std::ranges::find(unit, decision.chosen), unit.end()) << iterations << ": " << decision.chosen;
+	}
+}
+
+/// A Lightning Bolt on the 25 pikemen kills some of them, which the reward sees: the decision is the bolt, though it
+/// is held to the same margin
+TEST_F(MCTSRankActionsTest, HeroLevelSendsAClearlyBetterCast)
+{
+	setUpBattle();
+	const SpellID bolt = spellByName("lightningBolt");
+	teachSpell(attackerSideHero, bolt);
+	CMCTSBattleAI::Settings level;
+	level.heroLevel = true;
+	level.selection = CMCTSBattleAI::Settings::Selection::PROGRESSIVE_WIDENING;
+	for(const int iterations : {40, 80, 200})
+	{
+		const auto decision = decide(level, iterations);
+		ASSERT_FALSE(decision.timedOut);
+		EXPECT_TRUE(decision.heroNode);
+		EXPECT_FALSE(decision.chosenUnderNoCast) << iterations << ": " << decision.chosen;
+		EXPECT_FALSE(decision.castBelowMargin) << iterations;
+		EXPECT_EQ(decision.chosen, "hero spell core:lightningBolt unit " + std::to_string(pikemen->unitId())) << iterations;
+	}
+}
+
+/// The hero's node widens with VCMI_MCTS_PW_HERO_C in place of VCMI_MCTS_PW_C: k(80) = ceil(0.5 * 9) = 5 casts besides
+/// NO_CAST, which is kept. With the hero's C at 1, k(80) = 9
+TEST_F(MCTSRankActionsTest, HeroNodeWidensWithItsOwnC)
+{
+	setUpBattle();
+	CMCTSBattleAI::Settings level;
+	level.heroLevel = true;
+	level.selection = CMCTSBattleAI::Settings::Selection::PROGRESSIVE_WIDENING;
+	const int iterations = 80;
+	for(const double heroC : {0.5, 1.0})
+	{
+		level.heroWidenC = heroC;
+		const auto decision = decide(level, iterations);
+		ASSERT_FALSE(decision.timedOut);
+		ASSERT_TRUE(decision.heroNode);
+		const int k = static_cast<int>(std::ceil(heroC * std::sqrt(iterations + 1.0)));
+		EXPECT_EQ(decision.widenK, k);
+		EXPECT_EQ(decision.widenKept, 1);
+		EXPECT_EQ(decision.widenTried, k + 1) << heroC;
+		EXPECT_EQ(std::ranges::count_if(decision.rootVisits, [](int v) { return v > 0; }), k + 1);
+	}
+}
+
+/// A rollout that starts right after NO_CAST plays the unit's turn without the hero's planned cast. With k(n) = 1 and
+/// nothing kept besides k, one iteration expands NO_CAST and rolls out from there; with no rollout round after this
+/// one, our only unit has no other turn in which the hero could cast, so the reward is that of rollouts without
+/// spells. The hero's only spell, so the planned cast, is a Lightning Bolt, which kills pikemen: with a round more, in
+/// which the hero casts it, the rewards differ, and so they would with no round more if the first turn cast it
+TEST_F(MCTSRankActionsTest, HeroLevelRolloutAfterNoCastPlaysTheTurnWithoutTheCast)
+{
+	setUpAllInReach();
+	teachSpell(attackerSideHero, spellByName("lightningBolt"));
+	attackerSideHero->mana = 999;
+	auto rootMean = [this](CMCTSBattleAI::Settings::RolloutSpells spells, int rounds)
+	{
+		CMCTSBattleAI::Settings settings;
+		settings.heroLevel = true;
+		settings.selection = CMCTSBattleAI::Settings::Selection::PROGRESSIVE_WIDENING;
+		settings.widenKeep = CMCTSBattleAI::Settings::WidenKeep::NONE;
+		settings.widenAlpha = 0;
+		settings.widenC = 1;
+		settings.heroWidenC = 1;
+		settings.rolloutEpsilon = 0;
+		settings.rolloutSpells = spells;
+		settings.iterations = 1;
+		settings.maxMs = 600000;
+		settings.rolloutRounds = rounds;
+		settings.reuseTree = false;
+		startAI(settings);
+		ai->activeStack(BattleID(0), griffin);
+		const auto & decision = ai->decisions.at(0);
+		EXPECT_TRUE(decision.heroNode);
+		EXPECT_EQ(decision.principalLine.size(), 1);
+		EXPECT_EQ(decision.principalLine.at(0).kind, MCTSAction::Kind::NO_CAST);
+		return decision.rootMean;
+	};
+	EXPECT_DOUBLE_EQ(rootMean(CMCTSBattleAI::Settings::RolloutSpells::PLAN, 0), rootMean(CMCTSBattleAI::Settings::RolloutSpells::OFF, 0));
+	EXPECT_NE(rootMean(CMCTSBattleAI::Settings::RolloutSpells::PLAN, 1), rootMean(CMCTSBattleAI::Settings::RolloutSpells::OFF, 1));
+}
+
+/// Good morale gives the griffins another turn, in which their hero, who has not cast, gets its node again: a descent
+/// lists the next node with heroDecided cleared after every unit action, so the lists are these
+TEST_F(MCTSRankActionsTest, HeroNodeComesBackOnAGoodMoraleTurn)
+{
+	setUpBattle();
+	auto * griffins = battle()->battleGetStackByID(griffin->unitId());
+	const_cast<CStack *>(griffins)->addNewBonus(std::make_shared<Bonus>(BonusDuration::PERMANENT, BonusType::MORALE, BonusSource::OTHER, 3, BonusSourceID()));
+	CMCTSBattleAI::Settings level;
+	level.heroLevel = true;
+	startAI(level);
+
+	auto hb = ai->modelBattle(BattleID(0));
+	const auto unitActions = ai->treeActionsIn(hb, griffin, true);
+	const auto move = std::ranges::find_if(unitActions, [](const MCTSAction & a) { return a.kind == MCTSAction::Kind::MOVE; });
+	ASSERT_NE(move, unitActions.end());
+
+	BattleModel::DamageCache cache;
+	cache.buildDamageCache(hb, BattleSide::ATTACKER);
+	std::mt19937_64 rng(1);
+	MCTSChance chance;
+	chance.rng = &rng;
+	chance.luckMorale = true;
+	chance.goodMoraleChance = {24, 24, 24}; // a sure roll
+	chance.moraleDice = 24;
+	CMCTSBattleAI::applyAction(hb, *move, cache, chance);
+	const auto * active = hb->battleActiveUnit();
+	ASSERT_NE(active, nullptr);
+	ASSERT_EQ(active->unitId(), griffin->unitId()) << "no good morale after " << move->toString();
+	EXPECT_EQ(active->getPosition(), move->from);
+
+	const auto again = ai->treeActionsIn(hb, active);
+	ASSERT_GT(again.size(), 1);
+	EXPECT_EQ(again.front().kind, MCTSAction::Kind::NO_CAST);
+	EXPECT_EQ(again.front().unitId, griffin->unitId());
+	EXPECT_TRUE(std::ranges::all_of(again.begin() + 1, again.end(), [](const MCTSAction & a) { return a.kind == MCTSAction::Kind::HERO_SPELL; }));
+	for(const auto & a : ai->treeActionsIn(hb, active, true))
+	{
+		EXPECT_NE(a.kind, MCTSAction::Kind::HERO_SPELL) << a.toString();
+		EXPECT_NE(a.kind, MCTSAction::Kind::NO_CAST) << a.toString();
+	}
+}
+
+namespace
+{
+/// The stats of a decision that show its search: the chosen action, its visits and mean, the tree's size and depth, the
+/// listings, the descents' steps, k(n), the ties, every root action's visits and the principal line
+std::string identityLine(const CMCTSBattleAI::DecisionStats & d)
+{
+	std::ostringstream out;
+	out.precision(17);
+	out << d.chosen << " v=" << d.chosenVisits << " m=" << d.chosenMean << " n=" << d.nodes << " depth=" << d.maxDepth << " exp=" << d.expanded << "/" << d.expandedActions << " steps=" << d.descentSteps << " skip=" << d.skippedSteps << " k=" << d.widenK << " tried=" << d.widenTried << " ties=" << d.ties << " root=";
+	for(const int v : d.rootVisits)
+		out << v << ",";
+	out << " line=";
+	for(const auto & a : d.principalLine)
+		out << a.toString() << "|";
+	return out.str();
+}
+
+/// The settings the identity checks compare with the hero level off: "expandall", "pw" with each always-keep place,
+/// "pw" with the "reduced" and "units" action sets, and "expandall" with "reduced"
+std::vector<CMCTSBattleAI::Settings> identityVariants()
+{
+	using S = CMCTSBattleAI::Settings;
+	std::vector<S> result;
+	S s;
+	result.push_back(s);
+	s.selection = S::Selection::PROGRESSIVE_WIDENING;
+	result.push_back(s);
+	s.widenKeep = S::WidenKeep::ROOT;
+	result.push_back(s);
+	s.widenKeep = S::WidenKeep::NONE;
+	result.push_back(s);
+	s.widenKeep = S::WidenKeep::EVERY_NODE;
+	s.actionSet = S::ActionSet::REDUCED;
+	result.push_back(s);
+	s.actionSet = S::ActionSet::UNITS;
+	result.push_back(s);
+	S r;
+	r.actionSet = S::ActionSet::REDUCED;
+	result.push_back(r);
+	return result;
+}
+}
+
+namespace
+{
+/// With nothing our hero can cast in the battle `test` has set up, the hero level changes no decision: every stat of
+/// the search is that of the level off, under every identity variant
+void expectSameAsOff(MCTSRankActionsTest & test)
+{
+	CMCTSBattleAI::Settings level;
+	level.heroLevel = true;
+	test.startAI(level);
+	const auto * active = test.battle()->battleGetStackByID(test.battle()->battleActiveUnit()->unitId());
+	const auto actions = test.ai->treeActions(BattleID(0), active);
+	ASSERT_TRUE(std::ranges::none_of(actions, [](const MCTSAction & a) { return a.kind == MCTSAction::Kind::NO_CAST; }));
+	for(auto settings : identityVariants())
+	{
+		const auto off = identityLine(test.decide(settings, 40));
+		settings.heroLevel = true;
+		const auto on = test.decide(settings, 40);
+		EXPECT_FALSE(on.heroNode);
+		EXPECT_EQ(identityLine(on), off);
+	}
+}
+
+/// The lines of the identity variants, the hero level off, in the battle `test` has set up, named `battleName`, against
+/// those of HeroLevelOffIdentity.txt with that name; with VCMI_MCTS_IDENTITY_OUT=<file>, added to that file instead
+void expectSameAsTheParent(MCTSRankActionsTest & test, const std::string & battleName)
+{
+	std::vector<std::string> lines;
+	for(const auto & settings : identityVariants())
+		lines.push_back(battleName + " " + identityLine(test.decide(settings, 40)));
+
+	if(const char * out = std::getenv("VCMI_MCTS_IDENTITY_OUT"))
+	{
+		std::ofstream file(out, std::ios::app);
+		for(const auto & line : lines)
+			file << line << "\n";
+		return;
+	}
+	const auto expectedPath = std::filesystem::path(__FILE__).parent_path() / "HeroLevelOffIdentity.txt";
+	std::ifstream file(expectedPath);
+	ASSERT_TRUE(file.good()) << expectedPath;
+	std::vector<std::string> expected;
+	for(std::string line; std::getline(file, line);)
+		if(line.rfind(battleName + " ", 0) == 0)
+			expected.push_back(line);
+	ASSERT_EQ(lines.size(), expected.size());
+	for(size_t i = 0; i < lines.size(); ++i)
+		EXPECT_EQ(lines[i], expected[i]) << battleName << ", variant " << i;
+}
+}
+
+/// The hero level changes nothing where our hero has spells but no mana for them
+TEST_F(MCTSRankActionsTest, HeroLevelWithNoManaSearchesAsOff)
+{
+	setUpBattle();
+	attackerSideHero->mana = 0;
+	expectSameAsOff(*this);
+}
+
+/// Nor where our hero has no spell and the unit casts its own
+TEST_F(MCTSRankActionsTest, HeroLevelWithNoSpellsSearchesAsOff)
+{
+	setUpOgreMagi();
+	expectSameAsOff(*this);
+}
+
+/// The hero level off searches as develop at 8b0176d did: the identity variants in three
+/// battles, the first one with Slow and Force Field to cast, give every stat as HeroLevelOffIdentity.txt has it, which
+/// a build of develop wrote with the same lines. Disabled, as the doubles may differ with another compiler or library:
+/// run the three with --gtest_also_run_disabled_tests on a build like the one that wrote the file's numbers, or with
+/// VCMI_MCTS_IDENTITY_OUT=<file> (a new file; each adds its lines) on two builds, and compare the files with cmp
+TEST_F(MCTSRankActionsTest, DISABLED_HeroLevelOffSearchesAsTheParentWithSpells)
+{
+	setUpBattle();
+	expectSameAsTheParent(*this, "spells");
+}
+
+TEST_F(MCTSRankActionsTest, DISABLED_HeroLevelOffSearchesAsTheParentWithOgreMagi)
+{
+	setUpOgreMagi();
+	expectSameAsTheParent(*this, "ogre");
+}
+
+TEST_F(MCTSRankActionsTest, DISABLED_HeroLevelOffSearchesAsTheParentAllInReach)
+{
+	setUpAllInReach();
+	expectSameAsTheParent(*this, "reach");
+}
+
 /// VCMI_MCTS_SELECT=pw and the VCMI_MCTS_PW_* variables reach the settings; under "pw" a value that is not a number or
 /// out of range throws, under "expandall" the VCMI_MCTS_PW_* variables are not read
 TEST(MCTSSettingsTest, WideningVariablesReachTheSettings)
 {
 	using Settings = CMCTSBattleAI::Settings;
+	// the hero level needs "pw", so a level switched on outside the test would make "expandall" throw
+	ScopedEnv heroLevel("VCMI_MCTS_HERO_LEVEL", "0");
 	{
 		ScopedEnv strategy("VCMI_MCTS_SELECT", "");
 		ScopedEnv c("VCMI_MCTS_PW_C", "");
@@ -722,6 +1169,88 @@ TEST(MCTSSettingsTest, WideningVariablesReachTheSettings)
 		}
 		ScopedEnv strategy("VCMI_MCTS_SELECT", "");
 		EXPECT_NO_THROW(Settings::fromEnvironment()) << name << "=" << value << " under expandall";
+	}
+}
+
+/// VCMI_MCTS_HERO_LEVEL: unset or 0 is off, 1 is on with VCMI_MCTS_SELECT pw and throws without it, anything else
+/// throws; with the level on, VCMI_MCTS_PW_HERO_C, VCMI_MCTS_HERO_MARGIN and VCMI_MCTS_HERO_MIN_GAIN reach the settings and
+/// out of range throws; with it off they are not read
+TEST(MCTSSettingsTest, HeroLevelVariablesReachTheSettings)
+{
+	using Settings = CMCTSBattleAI::Settings;
+	// none of the variables from outside the test
+	ScopedEnv outerLevel("VCMI_MCTS_HERO_LEVEL", "");
+	ScopedEnv outerSelect("VCMI_MCTS_SELECT", "");
+	ScopedEnv outerHeroC("VCMI_MCTS_PW_HERO_C", "");
+	ScopedEnv outerMargin("VCMI_MCTS_HERO_MARGIN", "");
+	ScopedEnv outerGain("VCMI_MCTS_HERO_MIN_GAIN", "");
+	{
+		ScopedEnv level("VCMI_MCTS_HERO_LEVEL", "");
+		const auto s = Settings::fromEnvironment();
+		EXPECT_FALSE(s.heroLevel);
+		EXPECT_DOUBLE_EQ(s.heroWidenC, 0.5);
+		EXPECT_DOUBLE_EQ(s.heroMargin, 1);
+		EXPECT_DOUBLE_EQ(s.heroMinGain, 0.005);
+	}
+	{
+		ScopedEnv level("VCMI_MCTS_HERO_LEVEL", "0");
+		EXPECT_FALSE(Settings::fromEnvironment().heroLevel);
+	}
+	{
+		ScopedEnv level("VCMI_MCTS_HERO_LEVEL", "1");
+		ScopedEnv select("VCMI_MCTS_SELECT", "pw");
+		EXPECT_TRUE(Settings::fromEnvironment().heroLevel);
+	}
+	for(const std::string selection : {"", "expandall"})
+	{
+		ScopedEnv level("VCMI_MCTS_HERO_LEVEL", "1");
+		ScopedEnv select("VCMI_MCTS_SELECT", selection);
+		EXPECT_THROW(Settings::fromEnvironment(), std::runtime_error) << selection;
+	}
+	for(const std::string value : {"yes", "2", "on"})
+	{
+		ScopedEnv level("VCMI_MCTS_HERO_LEVEL", value);
+		ScopedEnv select("VCMI_MCTS_SELECT", "pw");
+		EXPECT_THROW(Settings::fromEnvironment(), std::runtime_error) << value;
+	}
+	{
+		ScopedEnv level("VCMI_MCTS_HERO_LEVEL", "1");
+		ScopedEnv select("VCMI_MCTS_SELECT", "pw");
+		ScopedEnv heroC("VCMI_MCTS_PW_HERO_C", "0.25");
+		ScopedEnv margin("VCMI_MCTS_HERO_MARGIN", "2");
+		ScopedEnv gain("VCMI_MCTS_HERO_MIN_GAIN", "0");
+		const auto s = Settings::fromEnvironment();
+		EXPECT_DOUBLE_EQ(s.heroWidenC, 0.25);
+		EXPECT_DOUBLE_EQ(s.heroMargin, 2);
+		EXPECT_DOUBLE_EQ(s.heroMinGain, 0);
+	}
+	{
+		// without the level they are not read, as the VCMI_MCTS_PW_* variables are not without "pw"
+		ScopedEnv heroC("VCMI_MCTS_PW_HERO_C", "x");
+		ScopedEnv margin("VCMI_MCTS_HERO_MARGIN", "x");
+		ScopedEnv gain("VCMI_MCTS_HERO_MIN_GAIN", "x");
+		EXPECT_NO_THROW(Settings::fromEnvironment());
+	}
+	for(const std::string value : {"0", "-1", "x"})
+	{
+		ScopedEnv level("VCMI_MCTS_HERO_LEVEL", "1");
+		ScopedEnv select("VCMI_MCTS_SELECT", "pw");
+		ScopedEnv heroC("VCMI_MCTS_PW_HERO_C", value);
+		EXPECT_THROW(Settings::fromEnvironment(), std::runtime_error) << value;
+	}
+	for(const std::string value : {"-0.5", "x"})
+	{
+		ScopedEnv level("VCMI_MCTS_HERO_LEVEL", "1");
+		ScopedEnv select("VCMI_MCTS_SELECT", "pw");
+		ScopedEnv margin("VCMI_MCTS_HERO_MARGIN", value);
+		EXPECT_THROW(Settings::fromEnvironment(), std::runtime_error) << value;
+	}
+	for(const std::string value : {"-0.01", "1", "x"})
+	{
+		ScopedEnv level("VCMI_MCTS_HERO_LEVEL", "1");
+		ScopedEnv select("VCMI_MCTS_SELECT", "pw");
+		ScopedEnv gain("VCMI_MCTS_HERO_MIN_GAIN", value);
+		EXPECT_THROW(Settings::fromEnvironment(), std::runtime_error) << value;
 	}
 }
 

@@ -2,7 +2,8 @@
  * MCTSTreeReuseTest.cpp, part of VCMI engine (coursework experiment, not for upstream)
  *
  * MCTSBattleAI keeps its tree between decisions of a battle (VCMI_MCTS_REUSE): the next decision follows the actions
- * seen since from the old root and goes on from the node they lead to, under "expandall" and "pw".
+ * seen since from the old root and goes on from the node they lead to, under "expandall" and "pw", and through the
+ * NO_CAST edges of the hero level (VCMI_MCTS_HERO_LEVEL).
  *
  * License: GNU General Public License v2.0 or later
  */
@@ -54,14 +55,6 @@ public:
 	/// Our griffins against two units of pikemen, too far apart to fight in the first round; the griffins act first
 	void setUpBattle(bool reuse, CMCTSBattleAI::Settings::Selection selection = CMCTSBattleAI::Settings::Selection::EXPAND_ALL)
 	{
-		startGame();
-		gameHandler->randomizer->setSeed(1);
-		startBattle();
-		battle()->stacks.clear();
-		griffin = addStack(BattleSide::ATTACKER, creatureByName("core:griffin"), BattleHex(1, 5), 8);
-		pikemenNorth = addStack(BattleSide::DEFENDER, creatureByName("core:pikeman"), BattleHex(15, 3), 25);
-		pikemenSouth = addStack(BattleSide::DEFENDER, creatureByName("core:pikeman"), BattleHex(15, 8), 25);
-
 		CMCTSBattleAI::Settings settings;
 		settings.iterations = 3000;
 		settings.maxMs = 60000;
@@ -71,6 +64,25 @@ public:
 		// the old reduced set keeps the tree narrow enough that 3000 iterations reach the enemy's replies; with every
 		// action (VCMI_MCTS_ACTIONS all) the griffins alone have dozens of moves and the replies are rarely expanded
 		settings.actionSet = CMCTSBattleAI::Settings::ActionSet::REDUCED;
+		setUpBattle(settings, nullptr);
+	}
+
+	/// The same battle with these settings; with `spell`, our hero knows that spell and has the mana for it
+	void setUpBattle(const CMCTSBattleAI::Settings & settings, const char * spell)
+	{
+		startGame();
+		gameHandler->randomizer->setSeed(1);
+		startBattle();
+		battle()->stacks.clear();
+		griffin = addStack(BattleSide::ATTACKER, creatureByName("core:griffin"), BattleHex(1, 5), 8);
+		pikemenNorth = addStack(BattleSide::DEFENDER, creatureByName("core:pikeman"), BattleHex(15, 3), 25);
+		pikemenSouth = addStack(BattleSide::DEFENDER, creatureByName("core:pikeman"), BattleHex(15, 8), 25);
+		if(spell)
+		{
+			teachSpell(attackerSideHero, spellByName(spell));
+			attackerSideHero->mana = 999;
+		}
+
 		callback = std::make_shared<CBattleCallback>(battle()->sideToPlayer(BattleSide::ATTACKER), &client);
 		callback->onBattleStarted(battle());
 		ai = std::make_shared<CMCTSBattleAI>(settings);
@@ -157,6 +169,125 @@ TEST_F(MCTSTreeReuseTest, WideningGoesOnFromTheBranchThatHappened)
 	const CMCTSBattleAI::Settings defaults;
 	const double visits = second.reusedVisits + second.iterations;
 	EXPECT_EQ(second.widenK, static_cast<int>(std::ceil(defaults.widenC * std::pow(visits + 1.0, defaults.widenAlpha))));
+}
+
+/// With the hero level the griffins' action is under the NO_CAST edge of the root, which no seen action shows: the next
+/// decision follows the seen actions through it. With k(n) = 1 and nothing kept besides k, the tree is one line:
+/// NO_CAST, the griffins' action, the replies, and the hero's node of the griffins' next turn. The next decision starts
+/// at the node of the line the replies lead to
+TEST_F(MCTSTreeReuseTest, HeroLevelGoesOnThroughNoCast)
+{
+	CMCTSBattleAI::Settings settings;
+	settings.iterations = 60;
+	settings.maxMs = 60000;
+	settings.rolloutRounds = 1;
+	settings.reuseTree = true;
+	settings.actionSet = CMCTSBattleAI::Settings::ActionSet::REDUCED;
+	settings.selection = CMCTSBattleAI::Settings::Selection::PROGRESSIVE_WIDENING;
+	settings.widenKeep = CMCTSBattleAI::Settings::WidenKeep::NONE;
+	settings.widenAlpha = 0;
+	settings.widenC = 1;
+	settings.heroLevel = true;
+	setUpBattle(settings, "slow");
+
+	decide();
+	ASSERT_EQ(ai->decisions.size(), 1);
+	const auto first = ai->decisions[0];
+	EXPECT_TRUE(first.heroNode);
+	EXPECT_TRUE(first.chosenUnderNoCast);
+	ASSERT_GE(first.principalLine.size(), 2);
+	ASSERT_EQ(first.principalLine[0].kind, MCTSAction::Kind::NO_CAST);
+	EXPECT_EQ(first.principalLine[1].toString(), first.chosen);
+
+	ASSERT_EQ(first.principalVisits.size(), first.principalLine.size());
+
+	// the enemy units play the replies of the line, which follow the griffins' action
+	size_t reached = 1;
+	for(size_t step = 2; step < 6 && battle()->battleActiveUnit()->unitId() != griffin->unitId(); ++step)
+	{
+		ASSERT_LT(step, first.principalLine.size());
+		const CStack * pikemen = battle()->battleGetStackByID(battle()->battleActiveUnit()->unitId());
+		ASSERT_EQ(first.principalLine[step].unitId, pikemen->unitId()) << first.principalLine[step].toString();
+		play(ai->toBattleAction(BattleID(0), pikemen, first.principalLine[step]));
+		reached = step;
+	}
+	ASSERT_GE(reached, 2);
+
+	decide();
+	ASSERT_EQ(ai->decisions.size(), 2);
+	EXPECT_TRUE(ai->decisions[1].heroNode);
+	EXPECT_GT(ai->decisions[1].reusedVisits, 0);
+	EXPECT_EQ(ai->decisions[1].reusedNodeVisits, first.principalVisits[reached]);
+	EXPECT_LE(ai->decisions[1].reusedVisits, ai->decisions[1].reusedNodeVisits);
+}
+
+/// A hero cast keeps the griffins' turn, and the next decision, the griffins' action after the cast, goes on from the
+/// cast's node with the visits of its children; the hero has cast in this round, so it has no node there. A Lightning Bolt on the
+/// pikemen is clearly better than not casting, so the first decision is the cast
+TEST_F(MCTSTreeReuseTest, HeroLevelGoesOnThroughACast)
+{
+	CMCTSBattleAI::Settings settings;
+	settings.iterations = 60;
+	settings.maxMs = 60000;
+	settings.rolloutRounds = 1;
+	settings.reuseTree = true;
+	settings.actionSet = CMCTSBattleAI::Settings::ActionSet::REDUCED;
+	settings.selection = CMCTSBattleAI::Settings::Selection::PROGRESSIVE_WIDENING;
+	settings.heroLevel = true;
+	setUpBattle(settings, "lightningBolt");
+
+	decide();
+	ASSERT_EQ(ai->decisions.size(), 1);
+	const auto first = ai->decisions[0];
+	EXPECT_TRUE(first.heroNode);
+	ASSERT_FALSE(first.chosenUnderNoCast) << first.chosen;
+	EXPECT_EQ(first.chosen.rfind("hero spell core:lightningBolt", 0), 0) << first.chosen;
+	EXPECT_GT(first.chosenVisits, 0);
+
+	decide();
+	ASSERT_EQ(ai->decisions.size(), 2);
+	const auto & second = ai->decisions[1];
+	EXPECT_FALSE(second.heroNode);
+	EXPECT_EQ(second.heroSpellActions, 0);
+	EXPECT_EQ(second.chosen.find("hero spell"), std::string::npos) << second.chosen;
+	EXPECT_EQ(second.reusedNodeVisits, first.chosenVisits);
+	// the descent that added the cast's node rolled out from there and has no child under it
+	EXPECT_EQ(second.reusedVisits, first.chosenVisits - 1);
+}
+
+/// Only our hero has a node of its own: once the enemy hero has been seen casting Slow, an enemy unit's list has the
+/// enemy's casts among the unit's actions, as without the hero level, and no NO_CAST
+TEST_F(MCTSTreeReuseTest, EnemyHeroCastsStayInItsUnitsList)
+{
+	CMCTSBattleAI::Settings settings;
+	settings.iterations = 30;
+	settings.maxMs = 60000;
+	settings.rolloutRounds = 1;
+	settings.reuseTree = true;
+	settings.actionSet = CMCTSBattleAI::Settings::ActionSet::REDUCED;
+	settings.selection = CMCTSBattleAI::Settings::Selection::PROGRESSIVE_WIDENING;
+	settings.heroLevel = true;
+	setUpBattle(settings, nullptr);
+	teachSpell(defenderSideHero, SpellID::SLOW);
+	defenderSideHero->mana = 999;
+
+	decide();
+	// the first unit of pikemen: its hero casts Slow on the griffins, then the unit defends
+	const CStack * caster = battle()->battleGetStackByID(battle()->battleActiveUnit()->unitId());
+	ASSERT_EQ(caster->unitSide(), BattleSide::DEFENDER);
+	play(BattleAction::makeHeroSpell(BattleSide::DEFENDER, {battle::Destination(griffin)}, SpellID::SLOW));
+	ASSERT_EQ(battle()->battleActiveUnit()->unitId(), caster->unitId());
+	defendUntilGriffin();
+
+	// the griffins' decision of the next round sees the cast in the battle's log; then an enemy unit acts, whose hero
+	// may cast again in this round
+	decide();
+	const CStack * pikemen = battle()->battleGetStackByID(battle()->battleActiveUnit()->unitId());
+	ASSERT_EQ(pikemen->unitSide(), BattleSide::DEFENDER);
+	const auto actions = ai->treeActions(BattleID(0), pikemen);
+	EXPECT_TRUE(std::ranges::none_of(actions, [](const MCTSAction & a) { return a.kind == MCTSAction::Kind::NO_CAST; }));
+	EXPECT_TRUE(std::ranges::any_of(actions, [](const MCTSAction & a) { return a.kind == MCTSAction::Kind::HERO_SPELL && a.spell == SpellID(SpellID::SLOW); }));
+	EXPECT_TRUE(std::ranges::any_of(actions, [](const MCTSAction & a) { return a.kind == MCTSAction::Kind::DEFEND; }));
 }
 
 TEST_F(MCTSTreeReuseTest, ActionOutsideTheTreeStartsAnEmptyTree)
