@@ -49,13 +49,31 @@
  *                     without a child, in list order, and UCB1 over the legal children once every legal action has one;
  *                     "pw": progressive widening, a node visited n times may have k(n) = max(1, ceil(C * (n + 1)^ALPHA))
  *                     children of the actions legal in the descent's state besides the always-keep ones (defend, wait,
- *                     the unit's own spells, heals and catapult shots), which take no place in k; the next is the first
+ *                     the unit's own spells, heals and catapult shots, NO_CAST), which take no place in k; the next is the first
  *                     legal action without a child in widenOrder, else UCB1 with per-action availability over the
  *                     legal children; the VCMI_MCTS_PW_* variables are read and checked only with "pw"
  *   VCMI_MCTS_PW_C    "pw": C of k(n), above 0 (default 1)
  *   VCMI_MCTS_PW_ALPHA  "pw": ALPHA of k(n), from 0 to 1 (default 0.5; 0: a fixed k = ceil(C))
  *   VCMI_MCTS_PW_KEEP  "pw": where the always-keep actions of rankActions are open besides the k(n) others: "1"
  *                     (default) at every node, "root" at the root only, "0" nowhere; where not, they count in k(n)
+ *   VCMI_MCTS_HERO_LEVEL  "0" (default): a unit's actions and its hero's casts are one list; "1": when our hero can
+ *                     cast in our unit's turn, the node lists NO_CAST and the casts, and the node after either lists
+ *                     the unit's actions without casts. Needs VCMI_MCTS_SELECT "pw" (else the settings throw). The
+ *                     enemy's casts stay in its units' lists, as with "0". The decision sends the most visited cast when
+ *                     it beats NO_CAST by VCMI_MCTS_HERO_MARGIN, else the most visited action of the unit under NO_CAST.
+ *                     NO_CAST is in the always-keep set (kept where VCMI_MCTS_PW_KEEP keeps that set, counted in k(n)
+ *                     elsewhere) and first in widenOrder; with VCMI_MCTS_PW_KEEP "root", the node under the root's
+ *                     NO_CAST counts as the root. The stats' maxdepth counts the hero's nodes too, so with "1" it is
+ *                     not comparable with logs of "0"
+ *   VCMI_MCTS_PW_HERO_C  with VCMI_MCTS_HERO_LEVEL "1": C of k(n) at a node that lists NO_CAST, above 0 (default 0.5:
+ *                     k(200) = 8 casts besides NO_CAST)
+ *   VCMI_MCTS_HERO_MARGIN  with VCMI_MCTS_HERO_LEVEL "1": the most visited cast is sent only when it is clearly better
+ *                     than NO_CAST: the mean reward of the unit's most visited action under the cast, minus that of the
+ *                     unit's action of the highest mean under NO_CAST (each with 2 visits or more, else the child
+ *                     itself), is above this many standard errors of that difference; 0 or above (default 1)
+ *   VCMI_MCTS_HERO_MIN_GAIN  with VCMI_MCTS_HERO_LEVEL "1": and that difference is above this much reward, from 0 to
+ *                     below 1 (default 0.005: a hundredth of an army's value, as the reward is 0.5 + (own share - enemy
+ *                     share) / 2). The reward does not count the mana a cast costs
  *
  * License: GNU General Public License v2.0 or later
  */
@@ -91,7 +109,9 @@ class DamageCache;
 /// One action of a unit or its hero, stored as a description so that it can be replayed on a fresh state
 struct MCTSAction
 {
-	enum class Kind : uint8_t { ATTACK, MOVE, DEFEND, HERO_SPELL, WAIT, HEAL, CATAPULT, CREATURE_SPELL };
+	/// NO_CAST: the hero of unitId's side does not cast in this turn of the unit (VCMI_MCTS_HERO_LEVEL); a tree edge
+	/// only, it changes no state and never goes to the server
+	enum class Kind : uint8_t { ATTACK, MOVE, DEFEND, HERO_SPELL, WAIT, HEAL, CATAPULT, CREATURE_SPELL, NO_CAST };
 
 	Kind kind = Kind::DEFEND;
 	uint32_t unitId = 0;
@@ -181,7 +201,7 @@ struct MCTSEnemyHero
 /// Where CMCTSBattleAI::rankActions puts an action in its rank order; a lower tier comes first
 enum class MCTSTier : uint8_t
 {
-	BEST, ///< the best attack on each enemy that can act, when its attack value is positive; the hero casts the quick estimate scores above 0
+	BEST, ///< the best attack on each enemy that can act, when its attack value is positive; the hero casts the quick estimate scores above 0; NO_CAST
 	BASE, ///< the always-keep set; the best attack on each disabled enemy or for no value; one cast of every hero spell; one move towards each enemy the unit can't attack
 	ATTACK, ///< every other attack
 	SPELL, ///< every other hero cast
@@ -195,8 +215,8 @@ struct MCTSActionRank
 	/// share of the search the quick estimates give the action; the priors of a list sum to 1, an always-keep action
 	/// has at least 0.03 / (their number), an attack on a blind, paralysed or petrified unit less than one on an active unit
 	double prior = 0;
-	/// in the set no pruning may drop: defend, wait and the unit's own actions (its spells, heals, catapult shots).
-	/// Attacks and hero casts are not in it: progressive widening opens them through k(n), best attacks first
+	/// in the set no pruning may drop: defend, wait and the unit's own actions (its spells, heals, catapult shots), and
+	/// NO_CAST. Attacks and hero casts are not in it: progressive widening opens them through k(n), best attacks first
 	bool alwaysKeep = false;
 	int rank = 0; ///< position in the order by tier, then prior (higher first), then position in the list; 0 is first
 };
@@ -248,6 +268,15 @@ public:
 			ROOT, ///< at the root; below it they count in k(n)
 			EVERY_NODE ///< at every node: each gets its child before UCB1 starts at the node
 		} widenKeep = WidenKeep::EVERY_NODE;
+		/// VCMI_MCTS_HERO_LEVEL: whether our hero decides to cast or not (NO_CAST) in a node of its own before the unit acts
+		bool heroLevel = false;
+		/// VCMI_MCTS_PW_HERO_C: C of k(n) at a node that lists NO_CAST, in place of widenC
+		double heroWidenC = 0.5;
+		/// VCMI_MCTS_HERO_MARGIN: the decision sends the hero's most visited cast only when the mean reward of the line under
+		/// it is above that of the best line under NO_CAST by more than this many standard errors of the difference
+		double heroMargin = 1;
+		/// VCMI_MCTS_HERO_MIN_GAIN: and only when that difference is above this much reward
+		double heroMinGain = 0.005;
 
 		static Settings fromEnvironment();
 	};
@@ -266,10 +295,14 @@ public:
 		int chosenVisits = 0;
 		double chosenMean = 0;
 		int reusedVisits = 0; ///< visits of the subtree kept from the previous decision; 0 when the tree started empty
+		/// visits of the kept node the actions seen since the previous decision lead to, of which reusedVisits are those of
+		/// its children that this decision's root has; 0 when they lead to no kept node where this unit acts
+		int reusedNodeVisits = 0;
 		int expanded = 0; // nodes whose actions were listed
 		int64_t expandedActions = 0; // actions of those nodes together (mean branching = expandedActions / expanded)
 		int heroSpellActions = 0; // hero casts among the root's actions
 		double chosenTotal2 = 0; ///< sum of the squared rewards of the chosen root child, for its standard deviation
+		double rootMean = 0; ///< mean reward of the root's visits (with tree reuse, the kept ones too)
 		/// only with a stats file: the chosen root action's position in widenOrder under PROGRESSIVE_WIDENING, else the
 		/// rank rankActions gives it
 		int chosenRank = 0;
@@ -280,12 +313,24 @@ public:
 		int widenK = 0; ///< PROGRESSIVE_WIDENING: k(n) of the root for its visit count at the end
 		int widenTried = 0; ///< PROGRESSIVE_WIDENING: root actions with a child at the end
 		int widenKept = 0; ///< PROGRESSIVE_WIDENING: always-keep actions of the root
-		int ties = 0; ///< root actions with the visit count of the chosen one, the chosen included
+		int ties = 0; ///< actions with the visit count of the chosen one at its node, the chosen included
 		/// visits of every root action, in the order of the root's actions; 0: untried. Filled under every selection
 		std::vector<int> rootVisits;
 		/// the most visited child's action at each node from the root down, while the node has a child (the first of
 		/// equals in the node's order); with tree reuse, the line along which the next decision keeps the most visits
 		std::vector<MCTSAction> principalLine;
+		std::vector<int> principalVisits; ///< visits of the node each action of principalLine leads to
+		bool heroNode = false; ///< VCMI_MCTS_HERO_LEVEL: the root lists NO_CAST and the hero's casts
+		int unitActions = 0; ///< actions of the unit at the decision: the root's, or with heroNode those under NO_CAST
+		/// with heroNode: NO_CAST was the most visited, or the most visited cast was not clearly better than it (heroMargin,
+		/// heroMinGain), and the chosen is the unit's action under NO_CAST
+		bool chosenUnderNoCast = false;
+		/// with heroNode: the most visited root action was a cast that was not clearly better than NO_CAST; the
+		/// principal line then still starts with that cast, though the unit's action under NO_CAST is sent
+		bool castBelowMargin = false;
+		/// visits of the actions of the list the sent action is in: the root's, or with chosenUnderNoCast the unit's
+		/// actions under the root's NO_CAST, in the order of that list (0: no child)
+		std::vector<int> chosenLevelVisits;
 	};
 
 	CMCTSBattleAI();
@@ -342,12 +387,14 @@ public:
 	/// The prior is a softmax of the quick estimates within groups of actions of one kind, each group with a fixed share
 	static std::vector<MCTSActionRank> rankActions(const HypotheticBattle & state, const std::vector<MCTSAction> & legal, const DamageCache & cache);
 	/// Positions in `ranks` in the order progressive widening adds children: the BEST and BASE tiers by rank (the best
-	/// attacks first, the always-keep actions among BASE), then the ATTACK, SPELL and MOVE tiers in turns, each by rank
+	/// attacks and NO_CAST first, then the other BEST and BASE actions, defend and wait among them), then the ATTACK,
+	/// SPELL and MOVE tiers in turns, each by rank
 	static std::vector<size_t> widenOrder(const std::vector<MCTSActionRank> & ranks);
 	/// Progressive widening at a node visited `visits` times, with `children` its child per action (-1: none), legalIndex
 	/// its actions legal in the descent's state and `ranks` their ranks: the position in legalIndex of the action to add a
-	/// child for, -1 when UCB1 picks among the children; `atRoot` matters under WidenKeep::ROOT
-	static int widenStep(const std::vector<int> & children, const std::vector<int> & legalIndex, const std::vector<MCTSActionRank> & ranks, int visits, bool atRoot, const Settings & settings);
+	/// child for, -1 when UCB1 picks among the children; `atRoot` matters under WidenKeep::ROOT (with the hero level, the
+	/// root's NO_CAST child counts as the root), and `heroNode` when the node lists NO_CAST, whose k(n) has its own C
+	static int widenStep(const std::vector<int> & children, const std::vector<int> & legalIndex, const std::vector<MCTSActionRank> & ranks, int visits, bool atRoot, const Settings & settings, bool heroNode = false);
 	/// The spells a master genie may cast at `subject`, in the order of scripts/battleAction/randomSpell.lua
 	static std::vector<const CSpell *> genieSpells(const CBattleInfoCallback & battle, const battle::Unit * caster, const battle::Unit * subject);
 	/// Applies an action of the active unit and passes the turn to the next unit (starting a new round if needed).
@@ -368,8 +415,11 @@ public:
 	/// for tests: the actions the search considers for the active unit, and the model's outcome of one of them drawn
 	/// `samples` times with chance seeds seed, seed+1, ...
 	std::vector<MCTSAction> currentActions(const BattleID & battleID, const CStack * stack) const;
-	/// for tests: the actions the tree tries for the active unit with these settings
-	std::vector<MCTSAction> treeActions(const BattleID & battleID, const CStack * stack) const;
+	/// for tests: the actions the tree tries for the active unit with these settings; with `heroDecided`, those after
+	/// NO_CAST or a hero cast in the unit's turn (VCMI_MCTS_HERO_LEVEL)
+	std::vector<MCTSAction> treeActions(const BattleID & battleID, const CStack * stack, bool heroDecided = false) const;
+	/// for tests: the same for `unit` in a state of the model, such as one after a good morale roll
+	std::vector<MCTSAction> treeActionsIn(std::shared_ptr<HypotheticBattle> state, const battle::Unit * unit, bool heroDecided = false) const;
 	std::vector<MCTSPrediction> sampleOutcomes(const BattleID & battleID, const MCTSAction & action, int samples, uint64_t seed) const;
 	/// damage range of one strike as the search model computes it, from the current battle (for tests)
 	DamageEstimation modelDamageRange(const BattleID & battleID, uint32_t attackerId, uint32_t defenderId, bool ranged) const;
@@ -407,8 +457,10 @@ private:
 	std::unique_ptr<SearchTree> searchTree;
 
 	void refreshEnemyHero(const BattleID & battleID);
-	/// the actions the tree lists for the unit whose turn it is in `state`, as settings.actionSet says
-	std::vector<MCTSAction> treeActionsOf(std::shared_ptr<HypotheticBattle> state, const battle::Unit * unit, DamageCache & cache, std::mt19937_64 * spellRoll) const;
+	/// the actions the tree lists for the unit whose turn it is in `state`, as settings.actionSet says; with
+	/// settings.heroLevel, NO_CAST and the hero's casts while the hero can cast and `heroDecided` is false, else the
+	/// unit's actions alone
+	std::vector<MCTSAction> treeActionsOf(std::shared_ptr<HypotheticBattle> state, const battle::Unit * unit, DamageCache & cache, std::mt19937_64 * spellRoll, bool heroDecided = false) const;
 	MCTSAction search(const BattleID & battleID, const CStack * stack, DecisionStats & stats);
 	void writeStats(const BattleID & battleID, const CStack * stack, const DecisionStats & stats) const;
 };

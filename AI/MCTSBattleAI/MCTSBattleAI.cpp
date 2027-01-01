@@ -312,6 +312,19 @@ bool sameEdge(const MCTSAction & a, const MCTSAction & b)
 		&& a.automaticTarget == b.automaticTarget;
 }
 
+/// The child of `node` whose edge is the seen action, or -1
+int seenChild(const std::vector<Node> & nodes, int node, const SeenAction & s)
+{
+	const Node & n = nodes[node];
+	if(!n.actionsKnown || n.terminal)
+		return -1;
+	for(const bool exactHex : {true, false})
+		for(size_t i = 0; i < n.actions.size(); ++i)
+			if(n.children[i] >= 0 && sameAction(n.actions[i], n.mover, s, exactHex))
+				return n.children[i];
+	return -1;
+}
+
 /// The node the seen actions lead to from the root, or -1 when one of them is not an edge of the tree
 int followSeen(const std::vector<Node> & nodes, const std::vector<SeenAction> & seen)
 {
@@ -323,14 +336,17 @@ int followSeen(const std::vector<Node> & nodes, const std::vector<SeenAction> & 
 		// bad morale has no edge: the model rolls it when the unit's turn comes
 		if(s.type == BattleActionID::BAD_MORALE)
 			continue;
-		const Node & n = nodes[node];
-		if(!n.actionsKnown || n.terminal)
-			return -1;
 		int next = -1;
-		for(const bool exactHex : {true, false})
+		// a unit action seen after the hero did not cast is under the NO_CAST edge of that unit, which no seen action shows
+		if(s.type != BattleActionID::HERO_SPELL && nodes[node].actionsKnown && !nodes[node].terminal)
+		{
+			const Node & n = nodes[node];
 			for(size_t i = 0; i < n.actions.size() && next < 0; ++i)
-				if(n.children[i] >= 0 && sameAction(n.actions[i], n.mover, s, exactHex))
-					next = n.children[i];
+				if(n.children[i] >= 0 && n.actions[i].kind == MCTSAction::Kind::NO_CAST && static_cast<int32_t>(n.actions[i].unitId) == s.unitId)
+					next = seenChild(nodes, n.children[i], s);
+		}
+		if(next < 0)
+			next = seenChild(nodes, node, s);
 		if(next < 0)
 			return -1;
 		node = next;
@@ -430,17 +446,62 @@ struct ChildChoice
 	bool expand = false;
 };
 
-/// Progressive widening: how many children, besides the always-keep ones, a node visited `visits` times may have
-int widenLimit(const CMCTSBattleAI::Settings & settings, int visits)
+/// Progressive widening: how many children, besides the always-keep ones, a node visited `visits` times may have.
+/// `heroNode` when the node lists NO_CAST in this descent: its casts are many and the choice comes once a unit's turn,
+/// so it has a C of its own
+int widenLimit(const CMCTSBattleAI::Settings & settings, int visits, bool heroNode)
 {
-	const double k = std::ceil(settings.widenC * std::pow(visits + 1.0, settings.widenAlpha));
+	const double c = heroNode ? settings.heroWidenC : settings.widenC;
+	const double k = std::ceil(c * std::pow(visits + 1.0, settings.widenAlpha));
 	return static_cast<int>(std::clamp(k, 1.0, 1e9));
 }
 
+/// Whether the cast child of a decision's hero node is clearly better than its NO_CAST child. A child is judged by the
+/// unit's actions under it where they have the visits, not by its own mean: that mean mixes in every unit action tried
+/// under it, and NO_CAST, visited more, has more of them tried. The cast's line is its most visited unit action, the
+/// one that would be played; NO_CAST's is its unit action of the highest mean, so that a doubt goes to not casting. A
+/// line with fewer than two visits, too few for the sample variance of its rewards, gives way to its child itself. The
+/// cast is better when the mean reward of its line is above NO_CAST's by more than `minGain` and by more than `margin`
+/// standard errors of the difference of the two means. When one side has a single visit (UCB1 leaves NO_CAST at one
+/// when the cast is far better), its variance is taken to be the other side's
+bool castBeatsNoCast(const std::vector<Node> & tree, int cast, int noCast, double margin, double minGain)
+{
+	auto mean = [&tree](int node) { return tree[node].total / tree[node].visits; };
+	// the sample variance of a node's rewards, or none with fewer than two visits
+	auto variance = [&tree, &mean](int node) -> std::optional<double>
+	{
+		const Node & n = tree[node];
+		if(n.visits < 2)
+			return std::nullopt;
+		return std::max(0.0, (n.total2 - n.visits * mean(node) * mean(node)) / (n.visits - 1));
+	};
+	int castLine = -1;
+	for(const int child : tree[cast].children)
+		if(child >= 0 && (castLine < 0 || tree[child].visits > tree[castLine].visits))
+			castLine = child;
+	if(castLine < 0 || tree[castLine].visits < 2)
+		castLine = cast;
+	int noCastLine = -1;
+	for(const int child : tree[noCast].children)
+		if(child >= 0 && tree[child].visits >= 2 && (noCastLine < 0 || mean(child) > mean(noCastLine)))
+			noCastLine = child;
+	if(noCastLine < 0)
+		noCastLine = noCast;
+
+	const auto castVariance = variance(castLine);
+	const auto noCastVariance = variance(noCastLine);
+	if(!castVariance && !noCastVariance)
+		return false;
+	const double error = std::sqrt(castVariance.value_or(*noCastVariance) / tree[castLine].visits + noCastVariance.value_or(*castVariance) / tree[noCastLine].visits);
+	const double gain = mean(castLine) - mean(noCastLine);
+	return gain > minGain && gain > margin * error;
+}
+
 /// The child a descent takes from `node`, whose legal actions in this state are legalIndex (indices in Node::actions);
-/// `ourTurn` when the searching side acts in the node. `ranks` has the rankActions result of every legal action, by
-/// position in legalIndex; only PROGRESSIVE_WIDENING reads it.
-ChildChoice chooseChild(const std::vector<Node> & tree, int node, const std::vector<int> & legalIndex, const std::vector<MCTSActionRank> & ranks, bool ourTurn, const CMCTSBattleAI::Settings & settings)
+/// `ourTurn` when the searching side acts in the node; `decisionRoot` when the node lists the actions of the decision:
+/// the root, or the root's NO_CAST child. `ranks` has the rankActions result of every legal action, by position in
+/// legalIndex; only PROGRESSIVE_WIDENING reads it.
+ChildChoice chooseChild(const std::vector<Node> & tree, int node, const std::vector<int> & legalIndex, const std::vector<MCTSActionRank> & ranks, bool ourTurn, bool decisionRoot, const CMCTSBattleAI::Settings & settings)
 {
 	switch(settings.selection)
 	{
@@ -452,7 +513,9 @@ ChildChoice chooseChild(const std::vector<Node> & tree, int node, const std::vec
 		return {bestByUcb1(tree, node, legalIndex, ourTurn, settings.exploration, false), false};
 	case CMCTSBattleAI::Settings::Selection::PROGRESSIVE_WIDENING:
 	{
-		const int expand = CMCTSBattleAI::widenStep(tree[node].children, legalIndex, ranks, tree[node].visits, node == 0, settings);
+		const Node & n = tree[node];
+		const bool heroNode = std::ranges::any_of(legalIndex, [&n](int i) { return n.actions[i].kind == MCTSAction::Kind::NO_CAST; });
+		const int expand = CMCTSBattleAI::widenStep(n.children, legalIndex, ranks, n.visits, decisionRoot, settings, heroNode);
 		if(expand >= 0)
 			return {expand, true};
 		return {bestByUcb1(tree, node, legalIndex, ourTurn, settings.exploration, true), false};
@@ -1010,6 +1073,8 @@ std::string MCTSAction::toString() const
 		return automaticTarget ? "heal most wounded" : "heal " + std::to_string(targetId);
 	case Kind::CATAPULT:
 		return "catapult shot";
+	case Kind::NO_CAST:
+		return "no hero cast";
 	default:
 		return "defend";
 	}
@@ -1060,6 +1125,30 @@ CMCTSBattleAI::Settings CMCTSBattleAI::Settings::fromEnvironment()
 			s.widenKeep = Settings::WidenKeep::EVERY_NODE;
 		else
 			throw std::runtime_error("VCMI_MCTS_PW_KEEP: unknown value '" + keep + "' (0, root or 1)");
+	}
+	const std::string heroLevel = envOr("VCMI_MCTS_HERO_LEVEL", "0");
+	if(heroLevel == "0")
+		s.heroLevel = false;
+	else if(heroLevel == "1")
+		s.heroLevel = true;
+	else
+		throw std::runtime_error("VCMI_MCTS_HERO_LEVEL: unknown value '" + heroLevel + "' (0 or 1)");
+	// without progressive widening the hero's node tries every cast once before its NO_CAST child is tried again, so at
+	// budgets below the number of casts the unit's action under NO_CAST is hardly searched
+	if(s.heroLevel && s.selection != Settings::Selection::PROGRESSIVE_WIDENING)
+		throw std::runtime_error("VCMI_MCTS_HERO_LEVEL: 1 needs VCMI_MCTS_SELECT pw");
+	// the hero level's settings are read only with it, as the PW_ ones only with pw
+	if(s.heroLevel)
+	{
+		s.heroWidenC = envNumber("VCMI_MCTS_PW_HERO_C", 0.5);
+		if(!(s.heroWidenC > 0 && std::isfinite(s.heroWidenC)))
+			throw std::runtime_error("VCMI_MCTS_PW_HERO_C: must be above 0");
+		s.heroMargin = envNumber("VCMI_MCTS_HERO_MARGIN", 1);
+		if(!(s.heroMargin >= 0 && std::isfinite(s.heroMargin)))
+			throw std::runtime_error("VCMI_MCTS_HERO_MARGIN: must be 0 or above");
+		s.heroMinGain = envNumber("VCMI_MCTS_HERO_MIN_GAIN", 0.005);
+		if(!(s.heroMinGain >= 0 && s.heroMinGain < 1))
+			throw std::runtime_error("VCMI_MCTS_HERO_MIN_GAIN: must be from 0 to below 1");
 	}
 	return s;
 }
@@ -2150,6 +2239,8 @@ bool performAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & acti
 		}
 		break;
 	}
+	case MCTSAction::Kind::NO_CAST:
+		throw std::logic_error("NO_CAST is not an action of the battle");
 	}
 
 	// BattleActionProcessor::makeBattleAction: the death reactions of the action (a phoenix's rebirth) run at its end
@@ -2179,6 +2270,9 @@ bool performAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & acti
 
 void CMCTSBattleAI::applyAction(std::shared_ptr<HypotheticBattle> hb, const MCTSAction & action, DamageCache & cache, const MCTSChance & chance)
 {
+	// the hero's choice not to cast: the same unit acts next, in the same state
+	if(action.kind == MCTSAction::Kind::NO_CAST)
+		return;
 	const BattleSide moverSide = hb->battleGetUnitByID(action.unitId)->unitSide();
 	if(action.kind == MCTSAction::Kind::HERO_SPELL)
 	{
@@ -2384,6 +2478,8 @@ BattleAction CMCTSBattleAI::toBattleAction(const BattleID & battleID, const CSta
 		return BattleAction::makeHeal(stack, battle->battleGetUnitByID(action.targetId));
 	case MCTSAction::Kind::CATAPULT:
 		return BattleAction::makeCatapultShot(stack);
+	case MCTSAction::Kind::NO_CAST:
+		throw std::logic_error("NO_CAST has no battle action");
 	default:
 		return BattleAction::makeDefend(stack);
 	}
@@ -2397,9 +2493,38 @@ bool sameCast(const MCTSAction & a, const MCTSAction & b)
 }
 }
 
-std::vector<MCTSAction> CMCTSBattleAI::treeActionsOf(std::shared_ptr<HypotheticBattle> state, const battle::Unit * unit, DamageCache & cache, std::mt19937_64 * spellRoll) const
+std::vector<MCTSAction> CMCTSBattleAI::treeActionsOf(std::shared_ptr<HypotheticBattle> state, const battle::Unit * unit, DamageCache & cache, std::mt19937_64 * spellRoll, bool heroDecided) const
 {
 	const MCTSEnemyHero * enemyHeroView = enemyHero.side != BattleSide::NONE ? &enemyHero : nullptr;
+	// only our hero gets a node of its own for now: the enemy's casts (those seen in this battle) stay in its units' flat
+	// lists, as without the level, until the enemy's node has tests of its own (research/06, step 3)
+	if(settings.heroLevel && settings.heroSpells && unit->unitSide() == side)
+	{
+		// the hero's node: not to cast, or one of the casts the list would have without the level, in the same order
+		if(!heroDecided)
+		{
+			auto casts = generateSpellActions(state, unit, cache, settings.spellCandidates, enemyHeroView);
+			if(settings.actionSet == Settings::ActionSet::ALL)
+			{
+				const auto best = casts;
+				for(auto & cast : generateAllHeroSpellActions(state, unit, enemyHeroView))
+					if(!std::ranges::any_of(best, [&cast](const MCTSAction & b) { return sameCast(b, cast); }))
+						casts.push_back(std::move(cast));
+			}
+			if(!casts.empty())
+			{
+				MCTSAction noCast;
+				noCast.kind = MCTSAction::Kind::NO_CAST;
+				noCast.unitId = unit->unitId();
+				casts.insert(casts.begin(), noCast);
+				return casts;
+			}
+		}
+		if(settings.actionSet == Settings::ActionSet::REDUCED)
+			return generateActions(state, unit, cache);
+		return generateAllActions(state, unit, cache, spellRoll);
+	}
+
 	if(settings.actionSet == Settings::ActionSet::REDUCED)
 	{
 		auto actions = generateActions(state, unit, cache);
@@ -2429,13 +2554,21 @@ std::vector<MCTSAction> CMCTSBattleAI::treeActionsOf(std::shared_ptr<HypotheticB
 	return actions;
 }
 
-std::vector<MCTSAction> CMCTSBattleAI::treeActions(const BattleID & battleID, const CStack * stack) const
+std::vector<MCTSAction> CMCTSBattleAI::treeActionsIn(std::shared_ptr<HypotheticBattle> state, const battle::Unit * unit, bool heroDecided) const
+{
+	DamageCache cache;
+	cache.buildDamageCache(state, side);
+	std::mt19937_64 spellRoll(settings.seed);
+	return treeActionsOf(state, unit, cache, &spellRoll, heroDecided);
+}
+
+std::vector<MCTSAction> CMCTSBattleAI::treeActions(const BattleID & battleID, const CStack * stack, bool heroDecided) const
 {
 	auto hb = std::make_shared<HypotheticBattle>(env.get(), cb->getBattle(battleID));
 	DamageCache cache;
 	cache.buildDamageCache(hb, side);
 	std::mt19937_64 spellRoll(settings.seed);
-	return treeActionsOf(hb, stack, cache, &spellRoll);
+	return treeActionsOf(hb, stack, cache, &spellRoll, heroDecided);
 }
 
 namespace
@@ -2543,11 +2676,16 @@ std::vector<MCTSActionRank> CMCTSBattleAI::rankActions(const HypotheticBattle & 
 				r.tier = MCTSTier::ATTACK;
 			break;
 		case Kind::HERO_SPELL:
-			// not kept: whether the hero casts at all is to be a choice of its own
+			// not kept: with the hero level, whether the hero casts at all is the choice of NO_CAST in the hero's node
 			r.tier = a.spellScore > 0 ? MCTSTier::BEST : keptCast.at(a.spell.getNum()) == i ? MCTSTier::BASE : MCTSTier::SPELL;
 			break;
 		case Kind::MOVE:
 			r.tier = bestMove.contains(a.targetId) && bestMove.at(a.targetId) == i ? MCTSTier::BASE : MCTSTier::MOVE;
+			break;
+		case Kind::NO_CAST:
+			// kept and first in widenOrder: the first descent through the hero's node measures the turn without a cast
+			r.alwaysKeep = true;
+			r.tier = MCTSTier::BEST;
 			break;
 		default: // defend, wait, the unit's own spells, heals, catapult shots
 			r.alwaysKeep = true;
@@ -2573,6 +2711,8 @@ std::vector<MCTSActionRank> CMCTSBattleAI::rankActions(const HypotheticBattle & 
 	Group waits{0.08, 1, {}};
 	Group moves{shooter ? 0.05 : 0.14, 2, {}};
 	Group unitSpells{0.10, 1, {}};
+	// above the share of every cast together, so that NO_CAST ranks first in its tier
+	Group noCast{0.5, 1, {}};
 	for(size_t i = 0; i < legal.size(); ++i)
 	{
 		const MCTSAction & a = legal[i];
@@ -2597,12 +2737,15 @@ std::vector<MCTSActionRank> CMCTSBattleAI::rankActions(const HypotheticBattle & 
 		case Kind::WAIT:
 			waits.members.emplace_back(i, 0);
 			break;
+		case Kind::NO_CAST:
+			noCast.members.emplace_back(i, 0);
+			break;
 		default:
 			unitSpells.members.emplace_back(i, 0);
 			break;
 		}
 	}
-	const std::array<const Group *, 7> groups{&attacks, &bestCasts, &otherCasts, &defends, &waits, &moves, &unitSpells};
+	const std::array<const Group *, 8> groups{&attacks, &bestCasts, &otherCasts, &defends, &waits, &moves, &unitSpells, &noCast};
 	double totalShare = 0;
 	for(const auto * g : groups)
 		if(!g->members.empty())
@@ -2679,9 +2822,9 @@ std::vector<size_t> CMCTSBattleAI::widenOrder(const std::vector<MCTSActionRank> 
 	std::ranges::sort(byRank, [&ranks](size_t x, size_t y) { return ranks[x].rank < ranks[y].rank; });
 
 	// (group, turn, tier, rank): group 0 the BEST and BASE tiers by rank, so the best attacks lead and a new node, the
-	// enemy's too, is not first judged by its Defend and Wait (always-keep actions are BASE); group 1 the ATTACK, SPELL
-	// and MOVE tiers, which take turns so that the k(n) places a small budget gives are not all second hexes of the same
-	// attacks
+	// enemy's too, is not first judged by its Defend and Wait (always-keep actions are BASE; NO_CAST is BEST and ranks
+	// first in its hero's node); group 1 the ATTACK, SPELL and MOVE tiers, which take turns so that the k(n) places a
+	// small budget gives are not all second hexes of the same attacks
 	std::array<int, 5> passed{}; // actions of each tier already given a turn
 	std::vector<std::tuple<int, int, int, int>> key(ranks.size());
 	for(const size_t p : byRank)
@@ -2697,14 +2840,14 @@ std::vector<size_t> CMCTSBattleAI::widenOrder(const std::vector<MCTSActionRank> 
 	return byRank;
 }
 
-int CMCTSBattleAI::widenStep(const std::vector<int> & children, const std::vector<int> & legalIndex, const std::vector<MCTSActionRank> & ranks, int visits, bool atRoot, const Settings & settings)
+int CMCTSBattleAI::widenStep(const std::vector<int> & children, const std::vector<int> & legalIndex, const std::vector<MCTSActionRank> & ranks, int visits, bool atRoot, const Settings & settings, bool heroNode)
 {
 	if(ranks.size() != legalIndex.size())
 		throw std::logic_error("progressive widening needs the rank of every legal action");
 	auto tried = [&](size_t p) { return children.at(legalIndex.at(p)) >= 0; };
 
-	// where widenKeep allows it, the always-keep actions (defend, wait, the unit's own spells, heals and catapult shots)
-	// are open besides the k(n) others and take no place in k; with keepHere each gets its child before UCB1 starts at
+	// where widenKeep allows it, the always-keep actions (defend, wait, the unit's own spells, heals and catapult shots,
+	// and NO_CAST in the hero's node) are open besides the k(n) others and take no place in k; with keepHere each gets its child before UCB1 starts at
 	// the node
 	const bool keepHere = settings.widenKeep == Settings::WidenKeep::EVERY_NODE || (settings.widenKeep == Settings::WidenKeep::ROOT && atRoot);
 	auto besidesK = [&](size_t p) { return keepHere && ranks[p].alwaysKeep; };
@@ -2714,7 +2857,7 @@ int CMCTSBattleAI::widenStep(const std::vector<int> & children, const std::vecto
 	for(size_t p = 0; p < legalIndex.size(); ++p)
 		if(tried(p) && !besidesK(p))
 			counted++;
-	const bool widen = counted < widenLimit(settings, visits);
+	const bool widen = counted < widenLimit(settings, visits, heroNode);
 
 	for(const size_t p : widenOrder(ranks))
 		if(!tried(p) && (widen || besidesK(p)))
@@ -2738,16 +2881,16 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 	// the roll it was listed with
 	const uint64_t decision = decisionCounter++;
 	std::mt19937_64 spellRollRng(iterationSeed(settings.seed, decision, 3000000000ULL));
-	auto actionsOf = [&](std::shared_ptr<HypotheticBattle> state, const battle::Unit * unit)
+	auto actionsOf = [&](std::shared_ptr<HypotheticBattle> state, const battle::Unit * unit, bool heroDecided)
 	{
-		auto actions = treeActionsOf(state, unit, cache, &spellRollRng);
+		auto actions = treeActionsOf(state, unit, cache, &spellRollRng, heroDecided);
 		stats.expanded++;
 		stats.expandedActions += static_cast<int64_t>(actions.size());
 		return actions;
 	};
 
 	// go on from the node of the kept tree the actions seen since the last decision lead to, if it is this unit's turn there
-	auto rootActions = actionsOf(root, stack);
+	auto rootActions = actionsOf(root, stack, false);
 	std::vector<Node> tree;
 	if(settings.reuseTree && searchTree && searchTree->battleID == battleID)
 	{
@@ -2756,7 +2899,10 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 		// a node can hold actions of more than one unit (the tree is open-loop), so it is enough that this unit acted there
 		if(top >= 0 && kept[top].actionsKnown
 			&& std::any_of(kept[top].actions.begin(), kept[top].actions.end(), [&](const MCTSAction & a) { return a.unitId == stack->unitId(); }))
+		{
 			tree = subtree(kept, top, rootActions);
+			stats.reusedNodeVisits = kept[top].visits;
+		}
 		if(!tree.empty() && tree[0].visits > 0)
 		{
 			// the kept rewards are relative to the armies of the decision that started the tree
@@ -2788,30 +2934,44 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 		searchTree->enemyStart = enemyStart;
 		searchTree->seen.clear();
 	};
-	for(const auto & a : tree[0].actions)
-	{
-		switch(a.kind)
+	// with the hero's node at the root, the actions of the unit under NO_CAST: the root's state, so listed once
+	const bool heroNode = std::ranges::any_of(tree[0].actions, [](const MCTSAction & a) { return a.kind == MCTSAction::Kind::NO_CAST; });
+	std::vector<MCTSAction> rootUnitActions;
+	if(heroNode)
+		rootUnitActions = actionsOf(root, stack, true);
+	stats.heroNode = heroNode;
+	stats.unitActions = static_cast<int>(heroNode ? rootUnitActions.size() : tree[0].actions.size());
+	// the unit's node under the root's NO_CAST lists the decision's unit actions, so it counts as the root (ranks kept for
+	// it, and under VCMI_MCTS_PW_KEEP "root" its always-keep actions open besides k); the unit's node under a root cast is
+	// in the state after the cast and widens as any other node below the root
+	auto isRootUnitNode = [&](int node) { return heroNode && tree[node].parent == 0 && tree[node].action.kind == MCTSAction::Kind::NO_CAST; };
+	for(const auto * list : {&tree[0].actions, &rootUnitActions})
+		for(const auto & a : *list)
 		{
-		case MCTSAction::Kind::ATTACK:
-		case MCTSAction::Kind::CATAPULT:
-			stats.attackActions++;
-			break;
-		case MCTSAction::Kind::MOVE:
-			stats.moveActions++;
-			break;
-		case MCTSAction::Kind::HERO_SPELL:
-			stats.heroSpellActions++;
-			break;
-		case MCTSAction::Kind::CREATURE_SPELL:
-		case MCTSAction::Kind::HEAL:
-			stats.unitSpellActions++;
-			break;
-		case MCTSAction::Kind::DEFEND:
-		case MCTSAction::Kind::WAIT:
-			stats.passiveActions++;
-			break;
+			switch(a.kind)
+			{
+			case MCTSAction::Kind::ATTACK:
+			case MCTSAction::Kind::CATAPULT:
+				stats.attackActions++;
+				break;
+			case MCTSAction::Kind::MOVE:
+				stats.moveActions++;
+				break;
+			case MCTSAction::Kind::HERO_SPELL:
+				stats.heroSpellActions++;
+				break;
+			case MCTSAction::Kind::CREATURE_SPELL:
+			case MCTSAction::Kind::HEAL:
+				stats.unitSpellActions++;
+				break;
+			case MCTSAction::Kind::DEFEND:
+			case MCTSAction::Kind::WAIT:
+				stats.passiveActions++;
+				break;
+			case MCTSAction::Kind::NO_CAST:
+				break;
+			}
 		}
-	}
 
 	// rollout spells: each side's spells ranked by the quick estimate once, at the start of the decision, as if the
 	// side could cast now (the round limit is checked again in the rollout); a cast's target side is kept with it
@@ -2900,8 +3060,13 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 	// progressive widening ranks the legal actions of every node it passes; the root's state and actions stay the same
 	const bool widening = settings.selection == Settings::Selection::PROGRESSIVE_WIDENING;
 	std::vector<MCTSActionRank> rootRanks;
+	std::vector<MCTSActionRank> rootUnitRanks;
 	if(widening)
+	{
 		rootRanks = rankActions(*root, tree[0].actions, cache);
+		if(heroNode)
+			rootUnitRanks = rankActions(*root, rootUnitActions, cache);
+	}
 
 	std::mt19937_64 chanceRng;
 	MCTSChance chance;
@@ -2923,6 +3088,8 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 
 		auto hb = std::make_shared<HypotheticBattle>(env.get(), cb->getBattle(battleID));
 		int node = 0;
+		// the last edge of the descent was NO_CAST: the unit acts next in the same state, without its hero's casts
+		bool heroDecided = false;
 
 		// selection and expansion: at every node the replayed state says who acts and what that unit may do; the
 		// descent follows only children whose action is one of those, and adds a child for an action not seen yet
@@ -2934,8 +3101,10 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 			if(!active)
 				break;
 
-			// the root state is the real one, so its actions are known; below it they are asked of the state
-			const std::vector<MCTSAction> legal = node == 0 ? tree[0].actions : actionsOf(hb, active);
+			// the root state is the real one, so its actions are known, and so are those under its NO_CAST; below them
+			// they are asked of the state
+			const bool rootUnitNode = isRootUnitNode(node);
+			const std::vector<MCTSAction> legal = node == 0 ? tree[0].actions : rootUnitNode ? rootUnitActions : actionsOf(hb, active, heroDecided);
 			if(legal.empty())
 				break;
 			if(!tree[node].actionsKnown)
@@ -2980,11 +3149,13 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 			}
 
 			std::vector<MCTSActionRank> innerRanks;
-			if(widening && node != 0)
+			if(widening && node != 0 && !rootUnitNode)
 				innerRanks = rankActions(*hb, legal, cache);
-			const ChildChoice choice = chooseChild(tree, node, legalIndex, node == 0 ? rootRanks : innerRanks, active->unitSide() == side, settings);
+			const auto & ranks = node == 0 ? rootRanks : rootUnitNode ? rootUnitRanks : innerRanks;
+			const ChildChoice choice = chooseChild(tree, node, legalIndex, ranks, active->unitSide() == side, node == 0 || rootUnitNode, settings);
 			if(choice.legal < 0)
 				throw std::logic_error("MCTS: no child to take");
+			heroDecided = legal[choice.legal].kind == MCTSAction::Kind::NO_CAST;
 			if(choice.expand)
 			{
 				const MCTSAction action = legal[choice.legal];
@@ -3017,8 +3188,11 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 			const battle::Unit * active = hb->battleActiveUnit();
 			if(!active)
 				break;
-			// a hero that may cast in this unit's turn casts its best spell first; the unit keeps its turn after it
-			if(settings.heroSpells && settings.rolloutSpells != Settings::RolloutSpells::OFF)
+			// a hero that may cast in this unit's turn casts its best spell first; the unit keeps its turn after it.
+			// After NO_CAST, the unit's turn that starts the rollout goes without
+			const bool castNow = !heroDecided;
+			heroDecided = false;
+			if(castNow && settings.heroSpells && settings.rolloutSpells != Settings::RolloutSpells::OFF)
 			{
 				std::optional<MCTSAction> cast;
 				if(settings.rolloutSpells == Settings::RolloutSpells::PLAN)
@@ -3058,6 +3232,7 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 
 	stats.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
 	stats.nodes = static_cast<int>(tree.size());
+	stats.rootMean = tree[0].total / std::max(1, tree[0].visits);
 
 	// most visited root action; the earliest one wins ties
 	int bestIndex = 0;
@@ -3073,25 +3248,95 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 		}
 	}
 
-	const int chosenNode = tree[0].children[bestIndex];
-	stats.chosen = tree[0].actions[bestIndex].toString();
-	stats.chosenVisits = std::max(0, bestVisits);
-	stats.chosenMean = chosenNode < 0 ? 0 : tree[chosenNode].total / std::max(1, tree[chosenNode].visits);
-	stats.chosenTotal2 = chosenNode < 0 ? 0 : tree[chosenNode].total2;
-	if(!settings.statsFile.empty() && widening)
-	{
-		const auto order = widenOrder(rootRanks);
-		const auto position = std::ranges::find(order, static_cast<size_t>(bestIndex));
-		if(position == order.end())
-			throw std::logic_error("MCTS: the chosen root action is not in widenOrder");
-		stats.chosenRank = static_cast<int>(position - order.begin());
-	}
-	else if(!settings.statsFile.empty())
-		stats.chosenRank = rankActions(*root, tree[0].actions, cache).at(bestIndex).rank;
 	stats.rootVisits.reserve(tree[0].children.size());
 	for(const int child : tree[0].children)
 		stats.rootVisits.push_back(child < 0 ? 0 : tree[child].visits);
-	stats.ties = static_cast<int>(std::ranges::count(stats.rootVisits, bestVisits));
+
+	// the hero's most visited cast is sent only when it is clearly better than not casting: many casts with no effect
+	// share the visits that NO_CAST has alone, so the most visited may be one of them by chance
+	if(heroNode && tree[0].actions[bestIndex].kind == MCTSAction::Kind::HERO_SPELL)
+	{
+		const auto noCast = std::ranges::find_if(tree[0].actions, [](const MCTSAction & a) { return a.kind == MCTSAction::Kind::NO_CAST; });
+		const int noCastNode = tree[0].children[noCast - tree[0].actions.begin()];
+		if(noCastNode >= 0 && tree[0].children[bestIndex] >= 0 && !castBeatsNoCast(tree, tree[0].children[bestIndex], noCastNode, settings.heroMargin, settings.heroMinGain))
+		{
+			bestIndex = static_cast<int>(noCast - tree[0].actions.begin());
+			stats.castBelowMargin = true;
+		}
+	}
+
+	// the action sent, the list it is in, its position there, its node and the visits of that list's actions
+	MCTSAction chosen = tree[0].actions[bestIndex];
+	const std::vector<MCTSAction> * chosenList = &tree[0].actions;
+	size_t chosenIndex = bestIndex;
+	int chosenNode = tree[0].children[bestIndex];
+	std::vector<int> chosenLevelVisits = stats.rootVisits;
+	if(chosen.kind == MCTSAction::Kind::NO_CAST)
+	{
+		// the unit's most visited action under NO_CAST, of those of the root's state; the earliest one wins ties. With no
+		// child under NO_CAST, the action a descent there tries first
+		assert(!rootUnitActions.empty() && "the unit's actions always have defend");
+		if(rootUnitActions.empty())
+		{
+			MCTSAction defend;
+			defend.kind = MCTSAction::Kind::DEFEND;
+			defend.unitId = stack->unitId();
+			rootUnitActions.push_back(defend);
+			rootUnitRanks.clear();
+		}
+		stats.chosenUnderNoCast = true;
+		std::vector<int> unitNodes(rootUnitActions.size(), -1);
+		chosenLevelVisits.assign(rootUnitActions.size(), 0);
+		if(chosenNode >= 0)
+		{
+			const Node & under = tree[chosenNode];
+			for(size_t j = 0; j < rootUnitActions.size(); ++j)
+				for(size_t i = 0; i < under.actions.size(); ++i)
+					if(under.children[i] >= 0 && sameEdge(under.actions[i], rootUnitActions[j]))
+					{
+						unitNodes[j] = under.children[i];
+						chosenLevelVisits[j] = tree[under.children[i]].visits;
+						break;
+					}
+		}
+		chosenIndex = widening && !rootUnitRanks.empty() ? widenOrder(rootUnitRanks).front() : 0;
+		int unitBest = -1;
+		for(size_t j = 0; j < rootUnitActions.size(); ++j)
+			if(unitNodes[j] >= 0 && (unitBest < 0 || chosenLevelVisits[j] > chosenLevelVisits[unitBest]))
+				unitBest = static_cast<int>(j);
+		if(unitBest >= 0)
+			chosenIndex = unitBest;
+		chosen = rootUnitActions[chosenIndex];
+		chosenList = &rootUnitActions;
+		chosenNode = unitNodes[chosenIndex];
+	}
+
+	stats.chosen = chosen.toString();
+	stats.chosenVisits = chosenNode < 0 ? 0 : tree[chosenNode].visits;
+	stats.chosenMean = chosenNode < 0 ? 0 : tree[chosenNode].total / std::max(1, tree[chosenNode].visits);
+	stats.chosenTotal2 = chosenNode < 0 ? 0 : tree[chosenNode].total2;
+	if(!settings.statsFile.empty())
+	{
+		// under progressive widening the chosen action's position in widenOrder, else the rank rankActions gives it
+		const auto & chosenRanks = chosenList == &rootUnitActions ? rootUnitRanks : rootRanks;
+		// only the Defend put in when the unit's list under NO_CAST was empty has no ranks
+		const bool defendFallback = chosenList == &rootUnitActions && chosenRanks.empty();
+		if(widening && !defendFallback)
+		{
+			if(chosenRanks.size() != chosenList->size())
+				throw std::logic_error("MCTS: the chosen list and its ranks differ in size");
+			const auto order = widenOrder(chosenRanks);
+			const auto position = std::ranges::find(order, chosenIndex);
+			if(position == order.end())
+				throw std::logic_error("MCTS: the chosen action is not in widenOrder");
+			stats.chosenRank = static_cast<int>(position - order.begin());
+		}
+		else
+			stats.chosenRank = rankActions(*root, *chosenList, cache).at(chosenIndex).rank;
+	}
+	// with no child under NO_CAST the chosen action was not tried, so it ties with nothing
+	stats.ties = stats.chosenUnderNoCast && chosenNode < 0 ? 0 : static_cast<int>(std::ranges::count(chosenLevelVisits, stats.chosenVisits));
+	stats.chosenLevelVisits = chosenLevelVisits;
 	for(int node = 0;;)
 	{
 		int next = -1;
@@ -3104,11 +3349,12 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 		if(next < 0)
 			break;
 		stats.principalLine.push_back(tree[next].action);
+		stats.principalVisits.push_back(tree[next].visits);
 		node = next;
 	}
 	if(widening)
 	{
-		stats.widenK = widenLimit(settings, tree[0].visits);
+		stats.widenK = widenLimit(settings, tree[0].visits, heroNode);
 		stats.widenTried = static_cast<int>(std::ranges::count_if(tree[0].children, [](int child) { return child >= 0; }));
 		stats.widenKept = static_cast<int>(std::ranges::count_if(rootRanks, [](const MCTSActionRank & r) { return r.alwaysKeep; }));
 	}
@@ -3117,7 +3363,7 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 	// (with random damage this is one draw; the duel harness can ask for many draws to compare distributions)
 	chanceRng.seed(iterationSeed(settings.seed, decision, 1000000000ULL));
 	auto predicted = std::make_shared<HypotheticBattle>(env.get(), cb->getBattle(battleID));
-	applyAction(predicted, tree[0].actions[bestIndex], cache, chance);
+	applyAction(predicted, chosen, cache, chance);
 	lastPrediction = snapshot(*predicted);
 
 	if(settings.predictSamples > 0)
@@ -3127,12 +3373,11 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 		{
 			chanceRng.seed(iterationSeed(settings.seed, decision, 2000000000ULL + k));
 			auto sample = std::make_shared<HypotheticBattle>(env.get(), cb->getBattle(battleID));
-			applyAction(sample, tree[0].actions[bestIndex], cache, chance);
+			applyAction(sample, chosen, cache, chance);
 			lastSamples.push_back(snapshot(*sample));
 		}
 	}
 
-	const MCTSAction chosen = tree[0].actions[bestIndex];
 	keepTree();
 	return chosen;
 }
@@ -3175,6 +3420,13 @@ void CMCTSBattleAI::writeStats(const BattleID & battleID, const CStack * stack, 
 			<< " pwtried=" << s.widenTried
 			<< " pwkeep=" << s.widenKept
 			<< " ties=" << s.ties;
+	}
+	if(settings.heroLevel)
+	{
+		out << " heronode=" << (s.heroNode ? 1 : 0)
+			<< " unitactions=" << s.unitActions
+			<< " undernocast=" << (s.chosenUnderNoCast ? 1 : 0)
+			<< " castbelowmargin=" << (s.castBelowMargin ? 1 : 0);
 	}
 	out << "\n";
 }
