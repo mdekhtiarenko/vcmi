@@ -2700,22 +2700,20 @@ std::vector<size_t> CMCTSBattleAI::widenOrder(const std::vector<MCTSActionRank> 
 	std::iota(byRank.begin(), byRank.end(), 0);
 	std::ranges::sort(byRank, [&ranks](size_t x, size_t y) { return ranks[x].rank < ranks[y].rank; });
 
-	// (group, turn, tier, rank): group 0 the BEST actions outside the always-keep set, 1 the always-keep and BASE
-	// actions, 2 the ATTACK, SPELL and MOVE tiers, which take turns so that the k(n) places a small budget gives are not
-	// all second hexes of the same attacks. Best attacks lead so that a new node, the enemy's too, is not first judged by
-	// its Defend and Wait
+	// (group, turn, tier, rank): group 0 the BEST and BASE tiers by rank, so the best attacks lead and a new node, the
+	// enemy's too, is not first judged by its Defend and Wait (always-keep actions are BASE); group 1 the ATTACK, SPELL
+	// and MOVE tiers, which take turns so that the k(n) places a small budget gives are not all second hexes of the same
+	// attacks
 	std::array<int, 5> passed{}; // actions of each tier already given a turn
 	std::vector<std::tuple<int, int, int, int>> key(ranks.size());
 	for(const size_t p : byRank)
 	{
 		const MCTSActionRank & r = ranks[p];
 		const auto tier = static_cast<size_t>(r.tier);
-		if(!r.alwaysKeep && r.tier == MCTSTier::BEST)
+		if(r.tier <= MCTSTier::BASE)
 			key[p] = {0, 0, 0, r.rank};
-		else if(r.alwaysKeep || r.tier == MCTSTier::BASE)
-			key[p] = {1, 0, 0, r.rank};
 		else
-			key[p] = {2, passed.at(tier)++, static_cast<int>(tier), r.rank};
+			key[p] = {1, passed.at(tier)++, static_cast<int>(tier), r.rank};
 	}
 	std::ranges::sort(byRank, [&key](size_t x, size_t y) { return key[x] < key[y]; });
 	return byRank;
