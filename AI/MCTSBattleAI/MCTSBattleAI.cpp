@@ -398,8 +398,7 @@ double ucb1(double mean, int available, int visits, double c)
 
 /// The position in legalIndex of the tried legal child with the highest UCB1 score, -1 when no legal action has a child.
 /// The availability of a child is its own Node::available, or with `perAction` the node's Node::actionAvailable.
-/// With `bias` (one weight per position in legalIndex), the score gains bias / (1 + visits) (progressive bias).
-int bestByUcb1(const std::vector<Node> & tree, int node, const std::vector<int> & legalIndex, bool ourTurn, double c, bool perAction, const std::vector<double> * bias = nullptr)
+int bestByUcb1(const std::vector<Node> & tree, int node, const std::vector<int> & legalIndex, bool ourTurn, double c, bool perAction)
 {
 	const Node & n = tree[node];
 	int best = -1;
@@ -414,9 +413,7 @@ int bestByUcb1(const std::vector<Node> & tree, int node, const std::vector<int> 
 		if(!ourTurn)
 			mean = 1.0 - mean;
 		const int available = perAction ? n.actionAvailable[legalIndex[k]] : child.available;
-		double score = ucb1(mean, available, child.visits, c);
-		if(bias)
-			score += bias->at(k) / (1.0 + child.visits);
+		const double score = ucb1(mean, available, child.visits, c);
 		if(score > bestScore)
 		{
 			bestScore = score;
@@ -477,14 +474,6 @@ ChildChoice chooseChild(const std::vector<Node> & tree, int node, const std::vec
 		for(const size_t p : CMCTSBattleAI::widenOrder(ranks))
 			if(!tried(p) && (widen || besidesK(p)))
 				return {static_cast<int>(p), true};
-
-		if(settings.widenBias > 0)
-		{
-			std::vector<double> bias(ranks.size());
-			for(size_t p = 0; p < ranks.size(); ++p)
-				bias[p] = settings.widenBias * ranks[p].prior;
-			return {bestByUcb1(tree, node, legalIndex, ourTurn, settings.exploration, true, &bias), false};
-		}
 		return {bestByUcb1(tree, node, legalIndex, ourTurn, settings.exploration, true), false};
 	}
 	}
@@ -1086,9 +1075,6 @@ CMCTSBattleAI::Settings CMCTSBattleAI::Settings::fromEnvironment()
 		s.widenKeep = Settings::WidenKeep::EVERY_NODE;
 	else
 		throw std::runtime_error("VCMI_MCTS_PW_KEEP: unknown value '" + keep + "' (0, root or 1)");
-	s.widenBias = envNumber("VCMI_MCTS_PW_BIAS", 0);
-	if(!(s.widenBias >= 0 && std::isfinite(s.widenBias)))
-		throw std::runtime_error("VCMI_MCTS_PW_BIAS: must be 0 or above");
 	return s;
 }
 

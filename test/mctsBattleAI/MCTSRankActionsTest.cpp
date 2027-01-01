@@ -587,26 +587,22 @@ TEST(MCTSSettingsTest, WideningVariablesReachTheSettings)
 		ScopedEnv c("VCMI_MCTS_PW_C", "");
 		ScopedEnv alpha("VCMI_MCTS_PW_ALPHA", "");
 		ScopedEnv keep("VCMI_MCTS_PW_KEEP", "");
-		ScopedEnv bias("VCMI_MCTS_PW_BIAS", "");
 		const Settings s = Settings::fromEnvironment();
 		EXPECT_EQ(s.selection, Settings::Selection::EXPAND_ALL);
 		EXPECT_EQ(s.widenC, 1.0);
 		EXPECT_EQ(s.widenAlpha, 0.5);
 		EXPECT_EQ(s.widenKeep, Settings::WidenKeep::EVERY_NODE);
-		EXPECT_EQ(s.widenBias, 0.0);
 	}
 	{
 		ScopedEnv strategy("VCMI_MCTS_SELECT", "pw");
 		ScopedEnv c("VCMI_MCTS_PW_C", "1.5");
 		ScopedEnv alpha("VCMI_MCTS_PW_ALPHA", "0.25");
 		ScopedEnv keep("VCMI_MCTS_PW_KEEP", "0");
-		ScopedEnv bias("VCMI_MCTS_PW_BIAS", "0.125");
 		const Settings s = Settings::fromEnvironment();
 		EXPECT_EQ(s.selection, Settings::Selection::PROGRESSIVE_WIDENING);
 		EXPECT_EQ(s.widenC, 1.5);
 		EXPECT_EQ(s.widenAlpha, 0.25);
 		EXPECT_EQ(s.widenKeep, Settings::WidenKeep::NONE);
-		EXPECT_EQ(s.widenBias, 0.125);
 	}
 	{
 		ScopedEnv keep("VCMI_MCTS_PW_KEEP", "root");
@@ -618,7 +614,6 @@ TEST(MCTSSettingsTest, WideningVariablesReachTheSettings)
 		{"VCMI_MCTS_PW_C", "0"},
 		{"VCMI_MCTS_PW_ALPHA", "1.5"},
 		{"VCMI_MCTS_PW_KEEP", "false"},
-		{"VCMI_MCTS_PW_BIAS", "-0.1"},
 	};
 	for(const auto & [name, value] : wrong)
 	{

@@ -56,9 +56,6 @@
  *   VCMI_MCTS_PW_ALPHA  "pw": ALPHA of k(n), from 0 to 1 (default 0.5; 0: a fixed k = ceil(C))
  *   VCMI_MCTS_PW_KEEP  "pw": where the always-keep actions of rankActions are open besides the k(n) others: "1"
  *                     (default) at every node, "root" at the root only, "0" nowhere; where not, they count in k(n)
- *   VCMI_MCTS_PW_BIAS  "pw": weight w of progressive bias, w * prior / (1 + visits) added to UCB1 (default 0: off).
- *                     A top attack has a prior of about 0.3-0.45, a move about 0.002; with VCMI_MCTS_C = 0.1, w of
- *                     about 0.05-0.2 is of the size of the reward gaps
  *
  * License: GNU General Public License v2.0 or later
  */
@@ -251,7 +248,6 @@ public:
 			ROOT, ///< at the root; below it they count in k(n)
 			EVERY_NODE ///< at every node: each gets its child before UCB1 starts at the node
 		} widenKeep = WidenKeep::EVERY_NODE;
-		double widenBias = 0; ///< PROGRESSIVE_WIDENING: weight of the progressive bias term; 0 is off
 
 		static Settings fromEnvironment();
 	};
