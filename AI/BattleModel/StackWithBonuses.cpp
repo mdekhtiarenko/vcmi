@@ -699,11 +699,15 @@ void HypotheticBattle::collectEventTriggers(std::vector<EventTrigger> & pending,
 	};
 
 	// predefined reactions name the event in their subtype and declare no priority
-	for(const auto & bonus : *self->getBonusesOfType(BonusType::ON_COMBAT_EVENT, BonusCustomSubtype(static_cast<int>(event))))
+	// the list is built per call and its temporary pointer dies before the loop: keep the pointer in a local
+	const auto predefined = self->getBonusesOfType(BonusType::ON_COMBAT_EVENT, BonusCustomSubtype(static_cast<int>(event)));
+	for(const auto & bonus : *predefined)
 		if(bonus->parameters)
 			add(bonus, 0, nullptr);
 
-	for(const auto & bonus : *self->getBonusesOfType(BonusType::BATTLE_EVENT_TRIGGER))
+	// keep the list pointer alive for the loop (see collectEventTriggers)
+	const auto scripted = self->getBonusesOfType(BonusType::BATTLE_EVENT_TRIGGER);
+	for(const auto & bonus : *scripted)
 	{
 		ScriptID scriptID = bonus->subtype.as<ScriptID>();
 		if(!scriptID.hasValue())
@@ -1375,7 +1379,9 @@ void HypotheticBattle::castAfterAttack(uint32_t attackerId, uint32_t defenderId,
 			return;
 		bool castMe = false;
 		int32_t spellLevel = 0;
-		for(const auto & bonus : *attacker->getBonuses(Selector::typeSubtype(attackMode, BonusSubtypeID(spellID))))
+		// keep the list pointer alive for the loop (see collectEventTriggers)
+		const auto attackBonuses = attacker->getBonuses(Selector::typeSubtype(attackMode, BonusSubtypeID(spellID)));
+		for(const auto & bonus : *attackBonuses)
 		{
 			int meleeRanged = -1;
 			if(bonus->parameters)
@@ -1426,7 +1432,9 @@ bool bindingBroken(const HypotheticBattle & battle, const battle::Unit & unit)
 {
 	// as BattleFlowProcessor::tryUnbindStack: each binder must be alive and adjacent
 	const auto adjacent = battle.battleAdjacentUnits(&unit);
-	for(const auto & b : *unit.getBonusesOfType(BonusType::BIND_EFFECT))
+	// keep the list pointer alive for the loop (see collectEventTriggers)
+	const auto bindings = unit.getBonusesOfType(BonusType::BIND_EFFECT);
+	for(const auto & b : *bindings)
 	{
 		if(!b->parameters)
 			return false;

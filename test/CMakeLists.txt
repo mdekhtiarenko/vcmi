@@ -258,9 +258,11 @@ if(ENABLE_MCTS_AI)
 		battleModel/MagicModelTest.cpp
 		battleModel/EnemyHeroVisibilityTest.cpp
 		battleModel/WarMachineModelTest.cpp
+		battleModel/ModelBonusListLifetimeTest.cpp
 		mctsBattleAI/MCTSStateValueTest.cpp
 		mctsBattleAI/MCTSTreeReuseTest.cpp
 		mctsBattleAI/MCTSActionsTest.cpp
+		mctsBattleAI/MCTSBonusListLifetimeTest.cpp
 		mctsBattleAI/MCTSRankActionsTest.cpp
 	)
 endif()
