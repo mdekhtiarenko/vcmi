@@ -56,6 +56,9 @@
  *   VCMI_MCTS_PW_ALPHA  "pw": ALPHA of k(n), from 0 to 1 (default 0.5; 0: a fixed k = ceil(C))
  *   VCMI_MCTS_PW_KEEP  "pw": where the always-keep actions of rankActions are open besides the k(n) others: "1"
  *                     (default) at every node, "root" at the root only, "0" nowhere; where not, they count in k(n)
+ *   VCMI_MCTS_DMG_MEMO  "1": listing a unit's attacks computes each distinct damage estimate once and reuses it, with
+ *                     the same estimates, so the same decisions while the iteration budget ends the search (with the
+ *                     time cap, a faster search may run more iterations); "0" (default): every estimate is computed
  *
  * License: GNU General Public License v2.0 or later
  */
@@ -248,6 +251,7 @@ public:
 			ROOT, ///< at the root; below it they count in k(n)
 			EVERY_NODE ///< at every node: each gets its child before UCB1 starts at the node
 		} widenKeep = WidenKeep::EVERY_NODE;
+		bool damageMemo = false;
 
 		static Settings fromEnvironment();
 	};
@@ -286,6 +290,8 @@ public:
 		/// the most visited child's action at each node from the root down, while the node has a child (the first of
 		/// equals in the node's order); with tree reuse, the line along which the next decision keeps the most visits
 		std::vector<MCTSAction> principalLine;
+		int64_t memoHits = 0; // damage estimates the memo returned stored (VCMI_MCTS_DMG_MEMO)
+		int64_t memoMisses = 0; // damage estimates the memo computed
 	};
 
 	CMCTSBattleAI();

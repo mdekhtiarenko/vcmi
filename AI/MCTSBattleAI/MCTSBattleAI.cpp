@@ -1061,6 +1061,10 @@ CMCTSBattleAI::Settings CMCTSBattleAI::Settings::fromEnvironment()
 		else
 			throw std::runtime_error("VCMI_MCTS_PW_KEEP: unknown value '" + keep + "' (0, root or 1)");
 	}
+	const std::string damageMemo = envOr("VCMI_MCTS_DMG_MEMO", "0");
+	if(damageMemo != "0" && damageMemo != "1")
+		throw std::runtime_error("VCMI_MCTS_DMG_MEMO: unknown value '" + damageMemo + "' (0 or 1)");
+	s.damageMemo = damageMemo == "1";
 	return s;
 }
 
@@ -2730,6 +2734,7 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 	auto root = std::make_shared<HypotheticBattle>(env.get(), cb->getBattle(battleID));
 	DamageCache cache;
 	cache.buildDamageCache(root, side);
+	cache.memoDamage = settings.damageMemo;
 
 	double ownStart = std::max(1e-9, armyValue(*root, side, cache));
 	double enemyStart = std::max(1e-9, armyValue(*root, enemySide, cache));
@@ -3058,6 +3063,8 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 
 	stats.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
 	stats.nodes = static_cast<int>(tree.size());
+	stats.memoHits = cache.memoCounts.hits;
+	stats.memoMisses = cache.memoCounts.misses;
 
 	// most visited root action; the earliest one wins ties
 	int bestIndex = 0;
@@ -3176,7 +3183,8 @@ void CMCTSBattleAI::writeStats(const BattleID & battleID, const CStack * stack, 
 			<< " pwkeep=" << s.widenKept
 			<< " ties=" << s.ties;
 	}
-	out << "\n";
+	out << " memohits=" << s.memoHits
+		<< " memomisses=" << s.memoMisses << "\n";
 }
 
 void CMCTSBattleAI::activeStack(const BattleID & battleID, const CStack * stack)

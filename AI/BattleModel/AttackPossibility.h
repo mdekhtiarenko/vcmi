@@ -17,6 +17,67 @@
 namespace BattleModel
 {
 
+/// Lookups of DamageMemo: estimates found stored, and estimates computed
+struct DamageMemoCounts
+{
+	int64_t hits = 0;
+	int64_t misses = 0;
+};
+
+/// Damage estimates made against one battle state that does not change while the memo lives, so that an estimate
+/// asked for again returns the stored result instead of running the damage scripts again.
+/// The memo must not outlive that state. The key holds the units' ids with their count, health, bonus version and
+/// position, but it does not see every change of the state (retaliations or shots left, destroyed walls, bonuses of
+/// the whole battle), so those fields are no guard: use one memo for one PotentialTargets construction only.
+class DamageMemo
+{
+public:
+	explicit DamageMemo(DamageMemoCounts & lookups) : counts(lookups) {}
+
+	/// Same result as state.battleEstimateDamage(attackInfo, retaliation)
+	DamageEstimation estimate(const CBattleInfoCallback & state, const BattleAttackInfo & attackInfo, DamageEstimation * retaliation);
+
+private:
+	struct UnitKey
+	{
+		uint32_t id = 0;
+		int32_t count = 0;
+		int32_t firstHPleft = 0;
+		int32_t treeVersion = 0;
+		si16 position = 0;
+
+		auto operator<=>(const UnitKey &) const = default;
+	};
+
+	struct Key
+	{
+		UnitKey attacker;
+		UnitKey defender;
+		si16 attackerPos = 0;
+		si16 defenderPos = 0;
+		int chargeDistance = 0;
+		bool shooting = false;
+		bool luckyStrike = false;
+		bool unluckyStrike = false;
+		bool deathBlow = false;
+		bool doubleDamage = false;
+		bool withRetaliation = false;
+
+		auto operator<=>(const Key &) const = default;
+	};
+
+	struct Result
+	{
+		DamageEstimation damage;
+		DamageEstimation retaliation;
+	};
+
+	static UnitKey keyOf(const battle::Unit * unit);
+
+	std::map<Key, Result> results;
+	DamageMemoCounts & counts;
+};
+
 class DamageCache
 {
 private:
@@ -30,6 +91,10 @@ private:
 public:
 	/// Data of units opposing each side, computed once per cache so that all units use the same data
 	BattleSideArray<CombatValueContext> facing;
+	/// Whether PotentialTargets reuses identical damage estimates within one construction, with a DamageMemo
+	bool memoDamage = false;
+	/// Lookups of those memos, summed over every PotentialTargets built with this cache
+	DamageMemoCounts memoCounts;
 
 	DamageCache() : parent(nullptr) {}
 	DamageCache(DamageCache * parent) : parent(parent) {}
@@ -75,7 +140,8 @@ public:
 		const BattleAttackInfo & attackInfo,
 		BattleHex hex,
 		DamageCache & damageCache,
-		std::shared_ptr<CBattleInfoCallback> state);
+		std::shared_ptr<CBattleInfoCallback> state,
+		DamageMemo * memo = nullptr);
 
 	static float calculateDamageReduce(
 		const battle::Unit * defender,
@@ -87,7 +153,8 @@ private:
 		const BattleAttackInfo & attackInfo,
 		BattleHex hex,
 		DamageCache & damageCache,
-		std::shared_ptr<CBattleInfoCallback> state);
+		std::shared_ptr<CBattleInfoCallback> state,
+		DamageMemo * memo);
 };
 
 } // namespace BattleModel
