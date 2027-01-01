@@ -104,10 +104,12 @@ TEST_F(DamageMemoTest, SameAttacksWithAndWithoutMemo)
 	int64_t hits = 0;
 	for(const battle::Unit * unit : hb->battleGetUnitsIf([](const battle::Unit * u) { return u->alive(); }))
 	{
+		// built for our side, as the search builds its cache: the battle is seen through our player, who may not
+		// ask for the obstacles the enemy sees
 		DamageCache plainCache;
-		plainCache.buildDamageCache(hb, unit->unitSide());
+		plainCache.buildDamageCache(hb, BattleSide::ATTACKER);
 		DamageCache memoCache;
-		memoCache.buildDamageCache(hb, unit->unitSide());
+		memoCache.buildDamageCache(hb, BattleSide::ATTACKER);
 		memoCache.memoDamage = true;
 
 		const PotentialTargets expected(unit, plainCache, hb);
