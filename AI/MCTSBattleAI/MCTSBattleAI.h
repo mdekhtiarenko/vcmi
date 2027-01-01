@@ -325,8 +325,12 @@ public:
 		/// with heroNode: NO_CAST was the most visited, or the most visited cast was not clearly better than it (heroMargin,
 		/// heroMinGain), and the chosen is the unit's action under NO_CAST
 		bool chosenUnderNoCast = false;
-		/// with heroNode: the most visited root action was a cast that was not clearly better than NO_CAST
+		/// with heroNode: the most visited root action was a cast that was not clearly better than NO_CAST; the
+		/// principal line then still starts with that cast, though the unit's action under NO_CAST is sent
 		bool castBelowMargin = false;
+		/// visits of the actions of the list the sent action is in: the root's, or with chosenUnderNoCast the unit's
+		/// actions under the root's NO_CAST, in the order of that list (0: no child)
+		std::vector<int> chosenLevelVisits;
 	};
 
 	CMCTSBattleAI();
@@ -383,7 +387,8 @@ public:
 	/// The prior is a softmax of the quick estimates within groups of actions of one kind, each group with a fixed share
 	static std::vector<MCTSActionRank> rankActions(const HypotheticBattle & state, const std::vector<MCTSAction> & legal, const DamageCache & cache);
 	/// Positions in `ranks` in the order progressive widening adds children: the BEST and BASE tiers by rank (the best
-	/// attacks first, the always-keep actions among BASE), then the ATTACK, SPELL and MOVE tiers in turns, each by rank
+	/// attacks and NO_CAST first, then the other BEST and BASE actions, defend and wait among them), then the ATTACK,
+	/// SPELL and MOVE tiers in turns, each by rank
 	static std::vector<size_t> widenOrder(const std::vector<MCTSActionRank> & ranks);
 	/// Progressive widening at a node visited `visits` times, with `children` its child per action (-1: none), legalIndex
 	/// its actions legal in the descent's state and `ranks` their ranks: the position in legalIndex of the action to add a

@@ -2676,7 +2676,7 @@ std::vector<MCTSActionRank> CMCTSBattleAI::rankActions(const HypotheticBattle & 
 				r.tier = MCTSTier::ATTACK;
 			break;
 		case Kind::HERO_SPELL:
-			// not kept: whether the hero casts at all is to be a choice of its own
+			// not kept: with the hero level, whether the hero casts at all is the choice of NO_CAST in the hero's node
 			r.tier = a.spellScore > 0 ? MCTSTier::BEST : keptCast.at(a.spell.getNum()) == i ? MCTSTier::BASE : MCTSTier::SPELL;
 			break;
 		case Kind::MOVE:
@@ -2822,9 +2822,9 @@ std::vector<size_t> CMCTSBattleAI::widenOrder(const std::vector<MCTSActionRank> 
 	std::ranges::sort(byRank, [&ranks](size_t x, size_t y) { return ranks[x].rank < ranks[y].rank; });
 
 	// (group, turn, tier, rank): group 0 the BEST and BASE tiers by rank, so the best attacks lead and a new node, the
-	// enemy's too, is not first judged by its Defend and Wait (always-keep actions are BASE; NO_CAST is BEST and ranks first in it); group 1 the ATTACK, SPELL
-	// and MOVE tiers, which take turns so that the k(n) places a small budget gives are not all second hexes of the same
-	// attacks
+	// enemy's too, is not first judged by its Defend and Wait (always-keep actions are BASE; NO_CAST is BEST and ranks
+	// first in its hero's node); group 1 the ATTACK, SPELL and MOVE tiers, which take turns so that the k(n) places a
+	// small budget gives are not all second hexes of the same attacks
 	std::array<int, 5> passed{}; // actions of each tier already given a turn
 	std::vector<std::tuple<int, int, int, int>> key(ranks.size());
 	for(const size_t p : byRank)
@@ -2846,8 +2846,8 @@ int CMCTSBattleAI::widenStep(const std::vector<int> & children, const std::vecto
 		throw std::logic_error("progressive widening needs the rank of every legal action");
 	auto tried = [&](size_t p) { return children.at(legalIndex.at(p)) >= 0; };
 
-	// where widenKeep allows it, the always-keep actions (defend, wait, the unit's own spells, heals and catapult shots)
-	// are open besides the k(n) others and take no place in k; with keepHere each gets its child before UCB1 starts at
+	// where widenKeep allows it, the always-keep actions (defend, wait, the unit's own spells, heals and catapult shots,
+	// and NO_CAST in the hero's node) are open besides the k(n) others and take no place in k; with keepHere each gets its child before UCB1 starts at
 	// the node
 	const bool keepHere = settings.widenKeep == Settings::WidenKeep::EVERY_NODE || (settings.widenKeep == Settings::WidenKeep::ROOT && atRoot);
 	auto besidesK = [&](size_t p) { return keepHere && ranks[p].alwaysKeep; };
@@ -2941,6 +2941,9 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 		rootUnitActions = actionsOf(root, stack, true);
 	stats.heroNode = heroNode;
 	stats.unitActions = static_cast<int>(heroNode ? rootUnitActions.size() : tree[0].actions.size());
+	// the unit's node under the root's NO_CAST lists the decision's unit actions, so it counts as the root (ranks kept for
+	// it, and under VCMI_MCTS_PW_KEEP "root" its always-keep actions open besides k); the unit's node under a root cast is
+	// in the state after the cast and widens as any other node below the root
 	auto isRootUnitNode = [&](int node) { return heroNode && tree[node].parent == 0 && tree[node].action.kind == MCTSAction::Kind::NO_CAST; };
 	for(const auto * list : {&tree[0].actions, &rootUnitActions})
 		for(const auto & a : *list)
@@ -3316,8 +3319,12 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 	{
 		// under progressive widening the chosen action's position in widenOrder, else the rank rankActions gives it
 		const auto & chosenRanks = chosenList == &rootUnitActions ? rootUnitRanks : rootRanks;
-		if(widening && chosenRanks.size() == chosenList->size())
+		// only the Defend put in when the unit's list under NO_CAST was empty has no ranks
+		const bool defendFallback = chosenList == &rootUnitActions && chosenRanks.empty();
+		if(widening && !defendFallback)
 		{
+			if(chosenRanks.size() != chosenList->size())
+				throw std::logic_error("MCTS: the chosen list and its ranks differ in size");
 			const auto order = widenOrder(chosenRanks);
 			const auto position = std::ranges::find(order, chosenIndex);
 			if(position == order.end())
@@ -3329,6 +3336,7 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 	}
 	// with no child under NO_CAST the chosen action was not tried, so it ties with nothing
 	stats.ties = stats.chosenUnderNoCast && chosenNode < 0 ? 0 : static_cast<int>(std::ranges::count(chosenLevelVisits, stats.chosenVisits));
+	stats.chosenLevelVisits = chosenLevelVisits;
 	for(int node = 0;;)
 	{
 		int next = -1;

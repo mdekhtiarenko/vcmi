@@ -558,6 +558,30 @@ TEST(MCTSWidenStepTest, KeptActionsAndKOfNOthersOpenInWidenOrder)
 	}
 }
 
+/// widenStep at the hero's node (NO_CAST kept and first, then three casts) takes VCMI_MCTS_PW_HERO_C in place of
+/// VCMI_MCTS_PW_C: with C = 1 and the hero's C = 0.5, k(3) is 2 at another node and 1 at the hero's
+TEST(MCTSWidenStepTest, HeroNodeWidensWithItsOwnC)
+{
+	auto make = [](MCTSTier tier, bool keep, int rank)
+	{
+		MCTSActionRank r;
+		r.tier = tier;
+		r.alwaysKeep = keep;
+		r.rank = rank;
+		return r;
+	};
+	const std::vector<MCTSActionRank> ranks{make(MCTSTier::BEST, true, 0), make(MCTSTier::SPELL, false, 1), make(MCTSTier::SPELL, false, 2), make(MCTSTier::SPELL, false, 3)};
+	const std::vector<int> legalIndex{0, 1, 2, 3};
+	auto settings = widenStepSettings(CMCTSBattleAI::Settings::WidenKeep::EVERY_NODE);
+	settings.heroWidenC = 0.5;
+	// a new hero's node opens NO_CAST first
+	EXPECT_EQ(CMCTSBattleAI::widenStep({-1, -1, -1, -1}, legalIndex, ranks, 0, false, settings, true), 0);
+	// NO_CAST and one cast tried, 3 visits: k = ceil(1 * 2) = 2 opens the next cast, k = ceil(0.5 * 2) = 1 does not
+	const std::vector<int> children{1, 2, -1, -1};
+	EXPECT_EQ(CMCTSBattleAI::widenStep(children, legalIndex, ranks, 3, false, settings, false), 2);
+	EXPECT_EQ(CMCTSBattleAI::widenStep(children, legalIndex, ranks, 3, false, settings, true), -1);
+}
+
 /// widenStep: a child whose action is not legal in this descent's state takes no place in k(n)
 TEST(MCTSWidenStepTest, AChildNotLegalNowTakesNoPlaceInK)
 {
@@ -1170,6 +1194,40 @@ TEST(MCTSSettingsTest, WideningVariablesReachTheSettings)
 		ScopedEnv strategy("VCMI_MCTS_SELECT", "");
 		EXPECT_NO_THROW(Settings::fromEnvironment()) << name << "=" << value << " under expandall";
 	}
+}
+
+/// With VCMI_MCTS_PW_KEEP "root", the unit's node under the root's NO_CAST counts as the root: with k(n) held at 1 there
+/// (VCMI_MCTS_PW_C near 0), its always-keep actions still get children besides the one other action, and no other
+/// action of the unit does
+TEST_F(MCTSRankActionsTest, HeroLevelKeepRootOpensTheKeptUnitActionsUnderNoCast)
+{
+	setUpBattle();
+	CMCTSBattleAI::Settings settings;
+	settings.selection = CMCTSBattleAI::Settings::Selection::PROGRESSIVE_WIDENING;
+	settings.widenKeep = CMCTSBattleAI::Settings::WidenKeep::ROOT;
+	settings.widenC = 0.01;
+	settings.heroLevel = true;
+	settings.heroMargin = 1e9; // the unit's action under NO_CAST is sent, so the stats show the visits of its list
+	const auto stats = decide(settings, 40);
+	ASSERT_TRUE(stats.heroNode);
+	ASSERT_TRUE(stats.chosenUnderNoCast);
+	const auto unitActions = ai->treeActions(BattleID(0), griffin, true);
+	const auto ranks = rank(unitActions);
+	ASSERT_EQ(stats.chosenLevelVisits.size(), unitActions.size());
+	int kept = 0;
+	int others = 0;
+	for(size_t i = 0; i < unitActions.size(); ++i)
+	{
+		if(ranks[i].alwaysKeep)
+		{
+			kept++;
+			EXPECT_GT(stats.chosenLevelVisits[i], 0) << unitActions[i].toString();
+		}
+		else if(stats.chosenLevelVisits[i] > 0)
+			others++;
+	}
+	EXPECT_GE(kept, 2);
+	EXPECT_EQ(others, 1);
 }
 
 /// VCMI_MCTS_HERO_LEVEL: unset or 0 is off, 1 is on with VCMI_MCTS_SELECT pw and throws without it, anything else
