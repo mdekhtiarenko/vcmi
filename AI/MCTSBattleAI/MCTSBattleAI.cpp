@@ -2972,8 +2972,9 @@ MCTSAction CMCTSBattleAI::search(const BattleID & battleID, const CStack * stack
 			if(widening && node != 0)
 				innerRanks = rankActions(*hb, legal, cache);
 			const ChildChoice choice = chooseChild(tree, node, legalIndex, node == 0 ? rootRanks : innerRanks, active->unitSide() == side, settings);
-			assert(choice.legal >= 0);
-					if(choice.expand)
+			if(choice.legal < 0)
+				throw std::logic_error("MCTS: no child to take");
+			if(choice.expand)
 			{
 				const MCTSAction action = legal[choice.legal];
 				const int depth = tree[node].depth + 1;
