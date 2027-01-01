@@ -671,8 +671,8 @@ TEST_F(MCTSRankActionsTest, StatsFileChangesNoDecision)
 	std::filesystem::remove(path);
 }
 
-/// VCMI_MCTS_SELECT=pw and the VCMI_MCTS_PW_* variables reach the settings; a value that is not a number or out of
-/// range throws
+/// VCMI_MCTS_SELECT=pw and the VCMI_MCTS_PW_* variables reach the settings; under "pw" a value that is not a number or
+/// out of range throws, under "expandall" the VCMI_MCTS_PW_* variables are not read
 TEST(MCTSSettingsTest, WideningVariablesReachTheSettings)
 {
 	using Settings = CMCTSBattleAI::Settings;
@@ -699,11 +699,15 @@ TEST(MCTSSettingsTest, WideningVariablesReachTheSettings)
 		EXPECT_EQ(s.widenKeep, Settings::WidenKeep::NONE);
 	}
 	{
+		ScopedEnv strategy("VCMI_MCTS_SELECT", "pw");
 		ScopedEnv keep("VCMI_MCTS_PW_KEEP", "root");
 		EXPECT_EQ(Settings::fromEnvironment().widenKeep, Settings::WidenKeep::ROOT);
 	}
+	{
+		ScopedEnv strategy("VCMI_MCTS_SELECT", "widen");
+		EXPECT_THROW(Settings::fromEnvironment(), std::runtime_error);
+	}
 	const std::vector<std::pair<std::string, std::string>> wrong{
-		{"VCMI_MCTS_SELECT", "widen"},
 		{"VCMI_MCTS_PW_C", "2abc"},
 		{"VCMI_MCTS_PW_C", "0"},
 		{"VCMI_MCTS_PW_ALPHA", "1.5"},
@@ -712,7 +716,12 @@ TEST(MCTSSettingsTest, WideningVariablesReachTheSettings)
 	for(const auto & [name, value] : wrong)
 	{
 		ScopedEnv set(name, value);
-		EXPECT_THROW(Settings::fromEnvironment(), std::runtime_error) << name << "=" << value;
+		{
+			ScopedEnv strategy("VCMI_MCTS_SELECT", "pw");
+			EXPECT_THROW(Settings::fromEnvironment(), std::runtime_error) << name << "=" << value;
+		}
+		ScopedEnv strategy("VCMI_MCTS_SELECT", "");
+		EXPECT_NO_THROW(Settings::fromEnvironment()) << name << "=" << value << " under expandall";
 	}
 }
 

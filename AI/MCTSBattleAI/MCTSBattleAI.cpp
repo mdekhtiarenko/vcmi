@@ -1041,21 +1041,24 @@ CMCTSBattleAI::Settings CMCTSBattleAI::Settings::fromEnvironment()
 		s.selection = Settings::Selection::PROGRESSIVE_WIDENING;
 	else
 		throw std::runtime_error("VCMI_MCTS_SELECT: unknown strategy '" + selection + "'");
-	s.widenC = envNumber("VCMI_MCTS_PW_C", 1);
-	if(!(s.widenC > 0 && std::isfinite(s.widenC)))
-		throw std::runtime_error("VCMI_MCTS_PW_C: must be above 0");
-	s.widenAlpha = envNumber("VCMI_MCTS_PW_ALPHA", 0.5);
-	if(!(s.widenAlpha >= 0 && s.widenAlpha <= 1))
-		throw std::runtime_error("VCMI_MCTS_PW_ALPHA: must be from 0 to 1");
-	const std::string keep = envOr("VCMI_MCTS_PW_KEEP", "1");
-	if(keep == "0")
-		s.widenKeep = Settings::WidenKeep::NONE;
-	else if(keep == "root")
-		s.widenKeep = Settings::WidenKeep::ROOT;
-	else if(keep == "1")
-		s.widenKeep = Settings::WidenKeep::EVERY_NODE;
-	else
-		throw std::runtime_error("VCMI_MCTS_PW_KEEP: unknown value '" + keep + "' (0, root or 1)");
+	if(s.selection == Settings::Selection::PROGRESSIVE_WIDENING)
+	{
+		s.widenC = envNumber("VCMI_MCTS_PW_C", 1);
+		if(!(s.widenC > 0 && std::isfinite(s.widenC)))
+			throw std::runtime_error("VCMI_MCTS_PW_C: must be above 0");
+		s.widenAlpha = envNumber("VCMI_MCTS_PW_ALPHA", 0.5);
+		if(!(s.widenAlpha >= 0 && s.widenAlpha <= 1))
+			throw std::runtime_error("VCMI_MCTS_PW_ALPHA: must be from 0 to 1");
+		const std::string keep = envOr("VCMI_MCTS_PW_KEEP", "1");
+		if(keep == "0")
+			s.widenKeep = Settings::WidenKeep::NONE;
+		else if(keep == "root")
+			s.widenKeep = Settings::WidenKeep::ROOT;
+		else if(keep == "1")
+			s.widenKeep = Settings::WidenKeep::EVERY_NODE;
+		else
+			throw std::runtime_error("VCMI_MCTS_PW_KEEP: unknown value '" + keep + "' (0, root or 1)");
+	}
 	return s;
 }
 

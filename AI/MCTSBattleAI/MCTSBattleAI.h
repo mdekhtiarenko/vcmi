@@ -51,7 +51,7 @@
  *                     children of the actions legal in the descent's state besides the always-keep ones (defend, wait,
  *                     the unit's own spells, heals and catapult shots), which take no place in k; the next is the first
  *                     legal action without a child in widenOrder, else UCB1 with per-action availability over the
- *                     legal children
+ *                     legal children; the VCMI_MCTS_PW_* variables are read and checked only with "pw"
  *   VCMI_MCTS_PW_C    "pw": C of k(n), above 0 (default 1)
  *   VCMI_MCTS_PW_ALPHA  "pw": ALPHA of k(n), from 0 to 1 (default 0.5; 0: a fixed k = ceil(C))
  *   VCMI_MCTS_PW_KEEP  "pw": where the always-keep actions of rankActions are open besides the k(n) others: "1"
