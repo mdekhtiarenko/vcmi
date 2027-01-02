@@ -1614,18 +1614,19 @@ TEST_F(BattleSpellCastTest, affectedStacksComeInUnitIdOrder)
 
 	auto * battle = gameState->currentBattles.front().get();
 
-	// seven stacks on the centre hex and its neighbours, created in falling id order: the later a stack is created, the
-	// lower its id, so neither the creation order, the order in memory nor the hex order gives the ids
+	// seven stacks on the centre hex and its neighbours, created with their ids out of order, so neither the creation
+	// order, the order in memory nor the hex order gives the ids
 	const BattleHex centre(8, 5);
 	std::vector<BattleHex> hexes{centre};
 	for(const BattleHex & hex : centre.getNeighbouringTiles())
 		hexes.push_back(hex);
 	ASSERT_EQ(hexes.size(), 7u);
 	const uint32_t firstId = battle->battleNextUnitId();
+	const std::vector<uint32_t> idOffsets{3, 6, 0, 5, 1, 4, 2};
 	for(size_t i = 0; i < hexes.size(); ++i)
 	{
 		battle::UnitInfo info;
-		info.id = firstId + static_cast<uint32_t>(hexes.size() - 1 - i);
+		info.id = firstId + idOffsets[i];
 		info.count = 100;
 		info.type = pikeman;
 		info.side = BattleSide::DEFENDER;

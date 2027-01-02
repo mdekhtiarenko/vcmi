@@ -357,7 +357,7 @@ std::vector<const CStack *> BattleSpellMechanics::getAffectedStacks(const Target
 	std::sort(res.begin(), res.end(), [](const CStack * a, const CStack * b)
 	{
 		if(!a || !b)
-			return b != nullptr;
+			return !a && b; // a missing stack first
 		return a->unitId() < b->unitId();
 	});
 	return res;
