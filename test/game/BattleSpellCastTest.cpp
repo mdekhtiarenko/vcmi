@@ -1580,3 +1580,74 @@ TEST_P(MovementSpecialty, growsWithLevel)
 }
 
 INSTANTIATE_TEST_SUITE_P(Sylvia, MovementSpecialty, ::testing::Values(5, 20, 39));
+
+TEST_F(BattleSpellCastTest, affectedStacksComeInUnitIdOrder)
+{
+	using namespace ::testing;
+
+	// callers such as a magog's or a lich's area shot roll damage for the affected units in this order, so it must not
+	// depend on where in memory the stacks happen to live, which changes from run to run
+	const CreatureID pikeman(0);
+
+	TinyH3M::TinyH3MBuilder builder(EMapFormat::SOD);
+	builder
+		.size(36, false)
+		.name("AffectedStacksOrderTest")
+		.playerActive(PlayerColor(0))
+		.playerActive(PlayerColor(1))
+		.hero({5, 5, 0}, HeroTypeID(0), PlayerColor(0))
+			.heroPrimary(0, 0, 20, 20)
+			.heroEquipped({{ArtifactPosition::SPELLBOOK, ArtifactID::SPELLBOOK}})
+			.heroSpells({SpellID(SpellID::FIREBALL)})
+			.heroGarrison({{pikeman, 1}})
+		.hero({7, 7, 0}, HeroTypeID(1), PlayerColor(1))
+			.heroGarrison({{pikeman, 1}});
+
+	startTinyGame(builder);
+
+	auto attacker = getHeroByOwner(PlayerColor(0));
+	auto defender = getHeroByOwner(PlayerColor(1));
+	ASSERT_NE(attacker, nullptr);
+	ASSERT_NE(defender, nullptr);
+
+	startTestBattle(attacker, defender);
+
+	auto * battle = gameState->currentBattles.front().get();
+
+	// seven stacks on the centre hex and its neighbours, created in falling id order: the later a stack is created, the
+	// lower its id, so neither the creation order, the order in memory nor the hex order gives the ids
+	const BattleHex centre(8, 5);
+	std::vector<BattleHex> hexes{centre};
+	for(const BattleHex & hex : centre.getNeighbouringTiles())
+		hexes.push_back(hex);
+	ASSERT_EQ(hexes.size(), 7u);
+	const uint32_t firstId = battle->battleNextUnitId();
+	for(size_t i = 0; i < hexes.size(); ++i)
+	{
+		battle::UnitInfo info;
+		info.id = firstId + static_cast<uint32_t>(hexes.size() - 1 - i);
+		info.count = 100;
+		info.type = pikeman;
+		info.side = BattleSide::DEFENDER;
+		info.position = hexes[i];
+		info.summoned = true;
+		JsonNode data;
+		info.save(data);
+		battle->addUnit(info.id, data);
+	}
+
+	const CSpell * spell = SpellID(SpellID::FIREBALL).toSpell();
+	ASSERT_NE(spell, nullptr);
+	spells::BattleCast cast(battle, attacker, spells::Mode::HERO, spell);
+	cast.setSpellLevel(3);
+	spells::Target target;
+	target.emplace_back(centre);
+
+	const auto affected = spell->battleMechanics(&cast)->getAffectedStacks(target);
+	ASSERT_EQ(affected.size(), 7u);
+	for(size_t i = 0; i < affected.size(); ++i)
+	{
+		ASSERT_NE(affected[i], nullptr);
+		EXPECT_EQ(affected[i]->unitId(), firstId + i);
+	}
+}

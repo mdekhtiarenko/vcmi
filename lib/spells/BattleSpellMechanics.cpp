@@ -353,6 +353,13 @@ std::vector<const CStack *> BattleSpellMechanics::getAffectedStacks(const Target
 
 	std::vector<const CStack *> res;
 	std::copy(stacks.begin(), stacks.end(), std::back_inserter(res));
+	// the set orders stacks by their address, which changes from run to run; callers roll damage in this order
+	std::sort(res.begin(), res.end(), [](const CStack * a, const CStack * b)
+	{
+		if(!a || !b)
+			return b != nullptr;
+		return a->unitId() < b->unitId();
+	});
 	return res;
 }
 
